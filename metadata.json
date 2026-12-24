@@ -1,0 +1,6 @@
+{
+  "name": "Escenario de Prototipos 3D",
+  "description": "Escenario plano estilo Unreal Engine 5 para prototipos rápidos con maniquí articulado que camina, corre y salta con animaciones fluidas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
