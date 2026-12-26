@@ -6,8 +6,11 @@ interface GymHudProps {
   hud: GymHudSnapshot;
   onMove: (x: number, y: number) => void;
   onSprintToggle: (active: boolean) => void;
+  onCrouch: () => void;
   onJump: (pressed: boolean) => void;
   onPunch: () => void;
+  onKick: () => void;
+  onSpinKick: () => void;
   onClimb: () => void;
   onLedgeClimbUp: () => void;
   onLedgeDrop: () => void;
@@ -20,8 +23,11 @@ export const GymHud: React.FC<GymHudProps> = ({
   hud,
   onMove,
   onSprintToggle,
+  onCrouch,
   onJump,
   onPunch,
+  onKick,
+  onSpinKick,
   onClimb,
   onLedgeClimbUp,
   onLedgeDrop,
@@ -70,9 +76,11 @@ export const GymHud: React.FC<GymHudProps> = ({
           data-testid="state-debug"
         >
           <span>
-            Estado: {hud.state}
+            Estado:{' '}
+            {hud.state === 'CROUCH_WALK' ? hud.crouchDirLabel : hud.state}
             {hud.state === 'JUMP' ? ` · ${hud.jumpVariant}` : ''}
             {hud.state === 'PUNCH' ? ` (${hud.punchMove})` : ''}
+            {hud.state === 'KICK' ? ` (${hud.kickMove.replace('KICK_', '')})` : ''}
           </span>
           <span className="text-slate-400">|</span>
           <span className="text-teal-300" data-testid="steps-debug">
@@ -176,53 +184,116 @@ export const GymHud: React.FC<GymHudProps> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            aria-pressed={hud.sprinting}
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              onSprintToggle(!hud.sprinting);
-            }}
-            className={`flex h-14 w-14 touch-none items-center justify-center rounded-full border-2 text-[10px] font-extrabold tracking-wide text-white transition active:scale-95 ${
-              hud.sprinting ? 'border-sky-300' : 'border-white/40'
-            }`}
-            style={{
-              backgroundColor: hud.sprinting
-                ? 'rgba(14, 165, 233, 0.86)'
-                : 'rgba(15, 23, 42, 0.56)',
-            }}
-          >
-            CORRER
-          </button>
+          <div className="flex flex-col items-end gap-2">
+            <button
+              type="button"
+              aria-label={hud.sprinting || hud.sliding ? 'Deslizarse' : 'Agacharse'}
+              aria-pressed={hud.crouching || hud.sliding}
+              data-testid="btn-crouch"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                onCrouch();
+              }}
+              className={`flex h-14 w-14 touch-none items-center justify-center rounded-full border-2 text-[9px] font-extrabold tracking-wide text-white transition active:scale-95 ${
+                hud.sliding
+                  ? 'border-amber-200'
+                  : hud.crouching
+                    ? 'border-emerald-300'
+                    : 'border-white/40'
+              }`}
+              style={{
+                backgroundColor: hud.sliding
+                  ? 'rgba(217, 119, 6, 0.92)'
+                  : hud.crouching
+                    ? 'rgba(16, 185, 129, 0.86)'
+                    : 'rgba(15, 23, 42, 0.56)',
+              }}
+            >
+              {hud.sprinting || hud.sliding ? 'SLIDE' : 'AGACHAR'}
+            </button>
 
-          <button
-            type="button"
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              onJump(true);
-            }}
-            onPointerUp={(e) => {
-              e.stopPropagation();
-              onJump(false);
-            }}
-            onPointerCancel={() => onJump(false)}
-            className="flex h-16 w-16 touch-none items-center justify-center rounded-full border-2 border-white/50 text-[11px] font-extrabold tracking-wide text-white transition active:scale-95"
-            style={{ backgroundColor: 'rgba(30, 41, 59, 0.72)' }}
-          >
-            SALTAR
-          </button>
+            <button
+              type="button"
+              aria-pressed={hud.sprinting}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                onSprintToggle(!hud.sprinting);
+              }}
+              className={`flex h-14 w-14 touch-none items-center justify-center rounded-full border-2 text-[10px] font-extrabold tracking-wide text-white transition active:scale-95 ${
+                hud.sprinting ? 'border-sky-300' : 'border-white/40'
+              }`}
+              style={{
+                backgroundColor: hud.sprinting
+                  ? 'rgba(14, 165, 233, 0.86)'
+                  : 'rgba(15, 23, 42, 0.56)',
+              }}
+            >
+              CORRER
+            </button>
+          </div>
 
-          <button
-            type="button"
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              onPunch();
-            }}
-            className="flex h-20 w-20 touch-none items-center justify-center rounded-full border-2 border-red-200/80 text-xs font-black tracking-wide text-white transition active:scale-95"
-            style={{ backgroundColor: 'rgba(185, 28, 28, 0.84)' }}
-          >
-            GOLPE
-          </button>
+          <div className="flex flex-col items-end gap-2">
+            <div className="flex items-end gap-2">
+              <button
+                type="button"
+                aria-label="Patada giratoria"
+                data-testid="btn-spin-kick"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onSpinKick();
+                }}
+                className="flex h-14 w-14 touch-none items-center justify-center rounded-full border-2 border-amber-200/90 text-[10px] font-black tracking-wide text-slate-950 transition active:scale-95"
+                style={{ backgroundColor: 'rgba(245, 158, 11, 0.90)' }}
+              >
+                GIRO
+              </button>
+
+              <button
+                type="button"
+                aria-label="Combo de patadas"
+                data-testid="btn-kick"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onKick();
+                }}
+                className="flex h-16 w-16 touch-none items-center justify-center rounded-full border-2 border-teal-200/90 text-[10px] font-black tracking-wide text-white transition active:scale-95"
+                style={{ backgroundColor: 'rgba(13, 148, 136, 0.88)' }}
+              >
+                PATADA
+              </button>
+            </div>
+
+            <div className="flex items-end gap-2.5">
+              <button
+                type="button"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onJump(true);
+                }}
+                onPointerUp={(e) => {
+                  e.stopPropagation();
+                  onJump(false);
+                }}
+                onPointerCancel={() => onJump(false)}
+                className="flex h-16 w-16 touch-none items-center justify-center rounded-full border-2 border-white/50 text-[11px] font-extrabold tracking-wide text-white transition active:scale-95"
+                style={{ backgroundColor: 'rgba(30, 41, 59, 0.72)' }}
+              >
+                SALTAR
+              </button>
+
+              <button
+                type="button"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onPunch();
+                }}
+                className="flex h-20 w-20 touch-none items-center justify-center rounded-full border-2 border-red-200/80 text-xs font-black tracking-wide text-white transition active:scale-95"
+                style={{ backgroundColor: 'rgba(185, 28, 28, 0.84)' }}
+              >
+                GOLPE
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     </div>

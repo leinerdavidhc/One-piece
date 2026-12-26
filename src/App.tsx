@@ -9,11 +9,15 @@ const INITIAL_HUD: GymHudSnapshot = {
   state: 'IDLE',
   jumpVariant: 'JUMP_IDLE',
   punchMove: 'JAB',
+  kickMove: 'KICK_ROUND_L',
   nearLadder: false,
   onLadder: false,
   ladderExiting: false,
   onLedge: false,
   sprinting: false,
+  crouching: false,
+  crouchDirLabel: 'CROUCH_IDLE',
+  sliding: false,
   stanceFoot: 'L',
   footSlip: 0,
   anchorBlend: 1,
@@ -84,8 +88,11 @@ export function App() {
         hud={hud}
         onMove={(x, y) => sceneRef.current?.setVirtualMove(x, y)}
         onSprintToggle={(active) => sceneRef.current?.setVirtualSprint(active)}
+        onCrouch={() => sceneRef.current?.triggerCrouchToggle()}
         onJump={(pressed) => sceneRef.current?.triggerJump(pressed)}
         onPunch={() => sceneRef.current?.triggerPunch()}
+        onKick={() => sceneRef.current?.triggerKick()}
+        onSpinKick={() => sceneRef.current?.triggerSpinKick()}
         onClimb={() => sceneRef.current?.triggerClimb()}
         onLedgeClimbUp={() => sceneRef.current?.triggerLedgeClimbUp()}
         onLedgeDrop={() => sceneRef.current?.triggerLedgeDrop()}

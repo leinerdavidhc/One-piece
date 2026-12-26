@@ -53,7 +53,8 @@ export interface UeMannequinRig {
   dispose: () => void;
 }
 
-const HIPS_REST_Y = 0.94; // 0.02 socket + 0.44 thigh + 0.42 shin + 0.06 foot bottom = 0.94m exact!
+export const FOOT_SOLE_HEIGHT = 0.06; // exact distance from ankle pivot (leftFoot/rightFoot) to bottom of heel/toe mesh
+const HIPS_REST_Y = 0.94; // 0.02 socket + 0.44 thigh + 0.42 shin + FOOT_SOLE_HEIGHT(0.06) = 0.94m exact!
 const CHEST_REST_Y = 0.16; // chest sits atop waist inside hips (0.11 + 0.16 = 0.27 above hips)
 
 function makeLatheProfile(
@@ -529,6 +530,7 @@ export function buildUeMannequin(): UeMannequinRig {
 export function applyUeMannequinPose(rig: UeMannequinRig, pose: GymPose): void {
   rig.hips.position.x = pose.hipsX;
   rig.hips.position.y = HIPS_REST_Y + pose.hipsY;
+  rig.hips.position.z = pose.hipsZ;
   rig.hips.rotation.set(pose.hipsPitch, pose.hipsYaw, pose.hipsRoll);
 
   rig.spine.rotation.set(pose.spinePitch, pose.spineYaw, pose.spineRoll);
@@ -549,15 +551,16 @@ export function applyUeMannequinPose(rig: UeMannequinRig, pose: GymPose): void {
   rig.rightHand.rotation.set(pose.rightHandX, 0, 0);
 
   // Leg flexion signs (X axis, +Z forward): kneeX > 0 bends shin backward;
-  // footX < 0 lifts toes (heel strike), footX > 0 points toes down (push-off);
-  // toeX < 0 bends toes upward against ground during push-off.
-  rig.leftHip.rotation.set(pose.leftHipX, 0, pose.leftHipZ);
+  // hipY rotates thigh externally/internally for open-hip roundhouse sweeps;
+  // footX < 0 lifts toes (heel strike), footX > 0 points instep/toes (sweep/push-off);
+  // footZ aligns striking edge/instep; toeX < 0 bends toes upward during push-off.
+  rig.leftHip.rotation.set(pose.leftHipX, pose.leftHipY, pose.leftHipZ);
   rig.leftKnee.rotation.set(pose.leftKneeX, 0, 0);
-  rig.leftFoot.rotation.set(pose.leftFootX, 0, 0);
+  rig.leftFoot.rotation.set(pose.leftFootX, 0, pose.leftFootZ);
   rig.leftToe.rotation.set(pose.leftToeX, 0, 0);
 
-  rig.rightHip.rotation.set(pose.rightHipX, 0, pose.rightHipZ);
+  rig.rightHip.rotation.set(pose.rightHipX, pose.rightHipY, pose.rightHipZ);
   rig.rightKnee.rotation.set(pose.rightKneeX, 0, 0);
-  rig.rightFoot.rotation.set(pose.rightFootX, 0, 0);
+  rig.rightFoot.rotation.set(pose.rightFootX, 0, pose.rightFootZ);
   rig.rightToe.rotation.set(pose.rightToeX, 0, 0);
 }

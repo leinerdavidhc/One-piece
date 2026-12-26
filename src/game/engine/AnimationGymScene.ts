@@ -1,8 +1,10 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
+  FOOT_SOLE_HEIGHT,
   GYM_PHYSICS,
   GYM_PROPS,
+  STAIR_FLOOR_SOLE_OFFSET,
   STAIR_SOLE_OFFSET,
   applyPerFootStepIK,
   computeDummyHitCheck,
@@ -12,11 +14,12 @@ import {
   damp,
   dampGymPose,
   evaluateGymPose,
-  queryStairSurfaceAt,
+  getSurfaceHeightAt,
   requestClimbToggle,
   requestGymAttack,
   requestLedgeClimbUp,
   requestLedgeDrop,
+  requestSpinKick,
   smoothStep01,
   solveTwoBoneLegIK,
   stepDummy,
@@ -27,6 +30,7 @@ import {
   type GymPose,
   type GymState,
   type JumpVariant,
+  type KickMove,
   type PunchMove,
   type TestDummyState,
 } from '../systems/gymKinematics';
@@ -38,11 +42,15 @@ export interface GymHudSnapshot {
   state: GymState;
   jumpVariant: JumpVariant;
   punchMove: PunchMove;
+  kickMove: KickMove;
   nearLadder: boolean;
   onLadder: boolean;
   ladderExiting: boolean;
   onLedge: boolean;
   sprinting: boolean;
+  crouching: boolean;
+  crouchDirLabel: string;
+  sliding: boolean;
   stanceFoot: 'L' | 'R';
   footSlip: number;
   anchorBlend: number;
@@ -79,7 +87,9 @@ export class AnimationGymScene {
   private camera: THREE.PerspectiveCamera;
   private textures: GymTextureSet;
   private rig: UeMannequinRig;
-  private contactShadow: THREE.Mesh;
+  private keyLight: THREE.DirectionalLight;
+  private readonly keyLightOffset = new THREE.Vector3(11, 13, 4);
+  private shadowTexelSize = 18 / 2048;
   private dummyPivot: THREE.Group;
   private dummyBodyMat: THREE.MeshStandardMaterial;
   private disposables: Array<{ dispose: () => void }> = [];
@@ -96,6 +106,8 @@ export class AnimationGymScene {
     sprint: false,
     jumpHeld: false,
     jumpJustPressed: false,
+    crouchHeld: false,
+    crouchJustPressed: false,
     cameraYaw: 0,
   };
 
@@ -126,11 +138,16 @@ export class AnimationGymScene {
   private virtualSprint = false;
   private virtualJumpHeld = false;
   private queuedJump = false;
+  private virtualCrouch = false;
+  private queuedCrouch = false;
 
-  // Pre-allocated scratch vectors for zero-GC matrix-world stair sole sampling & clamping
+  // Pre-allocated scratch vectors & Box3s for zero-GC world-space sole sampling & grounding
   private _footLWorld = new THREE.Vector3();
   private _footRWorld = new THREE.Vector3();
-  private _soleCheckTmp = new THREE.Vector3();
+  private _footBoxL = new THREE.Box3();
+  private _footBoxR = new THREE.Box3();
+  private _boxCenterL = new THREE.Vector3();
+  private _boxCenterR = new THREE.Vector3();
   private sampledFeetWorld = { lx: 0, lz: 0, rx: 0, rz: 0 };
   private hasSampledFeetWorld = false;
   private stairHipClampOffset = 0;
@@ -156,8 +173,8 @@ export class AnimationGymScene {
     this.renderer.setPixelRatio(
       this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2)
     );
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
 
     const w = Math.max(1, container.clientWidth || window.innerWidth);
     const h = Math.max(1, container.clientHeight || window.innerHeight);
@@ -176,30 +193,39 @@ export class AnimationGymScene {
     this.scene.background = new THREE.Color(0xcfd8e3);
     this.scene.fog = new THREE.Fog(0xcfd8e3, 42, 110);
     this.scene.environment = envTex;
+    this.scene.environmentIntensity = 0.28;
 
     this.camera = new THREE.PerspectiveCamera(52, w / h, 0.1, 200);
     this.textures = createGymTextures(this.renderer.capabilities.getMaxAnisotropy());
 
-    // === Studio 3-point lighting rig ===
-    const hemi = new THREE.HemisphereLight(0xf1f5f9, 0x64748b, 0.88);
+    // === Studio 3-point lighting rig with real directional shadow mapping ===
+    const hemi = new THREE.HemisphereLight(0xf1f5f9, 0x64748b, 0.52);
     this.scene.add(hemi);
 
-    const keyLight = new THREE.DirectionalLight(0xfff5e4, 2.05);
-    keyLight.position.set(12, 20, 14);
-    keyLight.castShadow = !this.isSoftwareGl;
-    keyLight.shadow.mapSize.set(1024, 1024);
-    const sd = 14;
-    keyLight.shadow.camera.left = -sd;
-    keyLight.shadow.camera.right = sd;
-    keyLight.shadow.camera.top = sd;
-    keyLight.shadow.camera.bottom = -sd;
-    keyLight.shadow.camera.near = 2;
-    keyLight.shadow.camera.far = 56;
-    keyLight.shadow.bias = -0.0005;
-    keyLight.shadow.normalBias = 0.02;
-    this.scene.add(keyLight);
+    const isMobile =
+      window.matchMedia?.('(pointer: coarse)').matches ||
+      /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
+    const shadowMapSize = isMobile || this.isSoftwareGl ? 1024 : 2048;
+    const sd = 9;
+    this.shadowTexelSize = (sd * 2) / shadowMapSize;
 
-    const rimLight = new THREE.DirectionalLight(0xbae6fd, 0.65);
+    this.keyLight = new THREE.DirectionalLight(0xfff5e4, 2.65);
+    this.keyLight.castShadow = true;
+    this.keyLight.shadow.mapSize.set(shadowMapSize, shadowMapSize);
+    this.keyLight.shadow.camera.left = -sd;
+    this.keyLight.shadow.camera.right = sd;
+    this.keyLight.shadow.camera.top = sd;
+    this.keyLight.shadow.camera.bottom = -sd;
+    this.keyLight.shadow.camera.near = 2;
+    this.keyLight.shadow.camera.far = 48;
+    this.keyLight.shadow.bias = -0.00035;
+    this.keyLight.shadow.normalBias = 0.025;
+    this.keyLight.shadow.radius = 2;
+    this.scene.add(this.keyLight);
+    this.scene.add(this.keyLight.target);
+    this.updateKeyLightShadow(this.sim.x, this.sim.y, this.sim.z);
+
+    const rimLight = new THREE.DirectionalLight(0xbae6fd, 0.42);
     rimLight.position.set(-14, 10, -16);
     this.scene.add(rimLight);
 
@@ -241,19 +267,6 @@ export class AnimationGymScene {
     this.rig.root.position.set(this.sim.x, this.sim.y, this.sim.z);
     this.rig.root.rotation.y = this.sim.yaw;
     this.scene.add(this.rig.root);
-
-    // Soft grounded contact shadow decal
-    const csGeo = new THREE.CircleGeometry(0.58, 20).rotateX(-Math.PI / 2);
-    const csMat = new THREE.MeshBasicMaterial({
-      map: this.textures.contactShadow,
-      transparent: true,
-      depthWrite: false,
-      opacity: 0.72,
-    });
-    this.contactShadow = new THREE.Mesh(csGeo, csMat);
-    this.contactShadow.position.set(this.sim.x, 0.015, this.sim.z);
-    this.scene.add(this.contactShadow);
-    this.disposables.push(csGeo, csMat);
 
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
@@ -302,6 +315,7 @@ export class AnimationGymScene {
     const pole = new THREE.Mesh(poleGeo, poleMat);
     pole.position.y = 0.36;
     pole.castShadow = true;
+    pole.receiveShadow = true;
     pivot.add(pole);
 
     const bagGeo = new THREE.CapsuleGeometry(0.28, 0.86, 8, 16);
@@ -314,6 +328,8 @@ export class AnimationGymScene {
     const bandGeo = new THREE.CylinderGeometry(0.29, 0.29, 0.14, 16);
     const band = new THREE.Mesh(bandGeo, bandMat);
     band.position.y = 1.1;
+    band.castShadow = true;
+    band.receiveShadow = true;
     pivot.add(band);
 
     group.add(pivot);
@@ -464,6 +480,7 @@ export class AnimationGymScene {
       const rail = new THREE.Mesh(railGeo, railMat);
       rail.position.set(rx, railH / 2, l.z);
       rail.castShadow = true;
+      rail.receiveShadow = true;
       group.add(rail);
     }
 
@@ -473,6 +490,7 @@ export class AnimationGymScene {
       const rung = new THREE.Mesh(rungGeo, rungMat);
       rung.position.set(l.x, i * l.rungSpacing - 0.05, l.z);
       rung.castShadow = true;
+      rung.receiveShadow = true;
       group.add(rung);
     }
 
@@ -516,6 +534,10 @@ export class AnimationGymScene {
       color: 0xfbbf24, // high-contrast amber nosing line at each step front edge
       roughness: 0.4,
       metalness: 0.12,
+      depthWrite: true,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
     });
     this.disposables.push(bodyMat, treadMat, landingMat, noseMat);
 
@@ -541,9 +563,15 @@ export class AnimationGymScene {
       cap.receiveShadow = true;
       group.add(cap);
 
-      const noseGeo = new THREE.BoxGeometry(w + 0.04, 0.022, 0.045);
+      // Non-coplanar amber nosing: +0.005m above cap top, +0.006m proud of front/side cap faces -> zero z-fighting
+      const noseH = 0.026;
+      const noseD = 0.052;
+      const noseTopOffset = 0.005;
+      const noseGeo = new THREE.BoxGeometry(w + 0.042, noseH, noseD);
       const nose = new THREE.Mesh(noseGeo, noseMat);
-      nose.position.set(cx, st.topY - 0.011, st.maxZ - 0.012);
+      nose.position.set(cx, st.topY + noseTopOffset - noseH * 0.5, st.maxZ - 0.01);
+      nose.castShadow = true;
+      nose.receiveShadow = true;
       group.add(nose);
 
       this.disposables.push(bodyGeo, capGeo, noseGeo);
@@ -599,6 +627,29 @@ export class AnimationGymScene {
 
   public setVirtualSprint(active: boolean): void {
     this.virtualSprint = active;
+    if (active) this.virtualCrouch = false;
+    this.emitHud(true);
+  }
+
+  public triggerCrouchToggle(): void {
+    this.audio.unlock();
+    if (this.sim.ledgeActive) {
+      this.triggerLedgeDrop();
+      return;
+    }
+    const isSprintingNow =
+      this.virtualSprint ||
+      this.heldKeys.has('ShiftLeft') ||
+      this.heldKeys.has('ShiftRight') ||
+      this.sim.state === 'SPRINT' ||
+      this.sim.horizontalSpeed >= GYM_PHYSICS.slideMinSpeed;
+    if (isSprintingNow && this.sim.slideTimer <= 0 && !this.sim.crouching) {
+      this.queuedCrouch = true;
+      this.virtualCrouch = false;
+    } else {
+      this.virtualCrouch = !this.virtualCrouch;
+      if (this.virtualCrouch) this.queuedCrouch = true;
+    }
     this.emitHud(true);
   }
 
@@ -619,6 +670,16 @@ export class AnimationGymScene {
   public triggerPunch(): void {
     this.audio.unlock();
     requestGymAttack(this.sim, 'PUNCH', this.dummy);
+  }
+
+  public triggerKick(): void {
+    this.audio.unlock();
+    requestGymAttack(this.sim, 'KICK', this.dummy);
+  }
+
+  public triggerSpinKick(side?: 'L' | 'R'): void {
+    this.audio.unlock();
+    requestSpinKick(this.sim, side);
   }
 
   public triggerClimb(): void {
@@ -682,6 +743,8 @@ export class AnimationGymScene {
     this.virtualSprint = false;
     this.virtualJumpHeld = false;
     this.queuedJump = false;
+    this.virtualCrouch = false;
+    this.queuedCrouch = false;
   }
 
   private handleKeyDown = (e: KeyboardEvent): void => {
@@ -708,7 +771,16 @@ export class AnimationGymScene {
       }
     }
     if (e.code === 'Space' && !e.repeat) this.triggerJump(true);
+    if (
+      (e.code === 'KeyC' || e.code === 'ControlLeft' || e.code === 'ControlRight') &&
+      !e.repeat
+    ) {
+      this.audio.unlock();
+      this.queuedCrouch = true;
+    }
     if (e.code === 'KeyJ' && !e.repeat) this.triggerPunch();
+    if (e.code === 'KeyK' && !e.repeat) this.triggerKick();
+    if (e.code === 'KeyL' && !e.repeat) this.triggerSpinKick();
     if (e.code === 'KeyE' && !e.repeat) this.triggerClimb();
     if (e.code === 'KeyR' && !e.repeat) this.resetPosition();
     this.heldKeys.add(e.code);
@@ -747,18 +819,29 @@ export class AnimationGymScene {
     const jumpVariant = this.sim.jumpPhase === 'land'
       ? this.sim.jumpLandingVariant
       : this.sim.jumpVariant;
-    const key = `${this.sim.state}|${jumpVariant}|${this.sim.punchMove}|${this.sim.nearLadder}|${this.sim.ladderActive}|${this.sim.ladderCresting}|${this.sim.ledgeActive}|${sprinting}|${this.sim.leftStepIndex}|${this.sim.rightStepIndex}`;
+    const crouching = this.sim.crouching || this.virtualCrouch;
+    const sliding =
+      this.sim.state === 'SLIDE' ||
+      this.sim.slideTimer > 0 ||
+      this.sim.state === 'SLIDE_EXIT' ||
+      this.sim.slideExitTimer > 0;
+    const crouchDirLabel = this.sim.crouchDirLabel;
+    const key = `${this.sim.state}|${crouchDirLabel}|${jumpVariant}|${this.sim.punchMove}|${this.sim.kickMove}|${this.sim.nearLadder}|${this.sim.ladderActive}|${this.sim.ladderCresting}|${this.sim.ledgeActive}|${sprinting}|${crouching}|${sliding}|${this.sim.leftStepIndex}|${this.sim.rightStepIndex}`;
     if (!force && key === this.lastHudKey) return;
     this.lastHudKey = key;
     this.onHudUpdate({
       state: this.sim.state,
       jumpVariant,
       punchMove: this.sim.punchMove,
+      kickMove: this.sim.kickMove,
       nearLadder: this.sim.nearLadder,
       onLadder: this.sim.ladderActive,
       ladderExiting: this.sim.ladderCresting,
       onLedge: this.sim.ledgeActive,
       sprinting,
+      crouching,
+      crouchDirLabel,
+      sliding,
       stanceFoot,
       footSlip: footSlipRounded,
       anchorBlend: anchorBlendRounded,
@@ -780,14 +863,21 @@ export class AnimationGymScene {
     const { mx, my } = this.getAxes();
     const keySprint =
       this.heldKeys.has('ShiftLeft') || this.heldKeys.has('ShiftRight');
+    const keyCrouch =
+      this.heldKeys.has('KeyC') ||
+      this.heldKeys.has('ControlLeft') ||
+      this.heldKeys.has('ControlRight');
 
     this.input.moveX = mx;
     this.input.moveY = my;
     this.input.sprint = keySprint || this.virtualSprint;
     this.input.jumpHeld = this.heldKeys.has('Space') || this.virtualJumpHeld;
     this.input.jumpJustPressed = this.queuedJump;
+    this.input.crouchHeld = keyCrouch || this.virtualCrouch;
+    this.input.crouchJustPressed = this.queuedCrouch;
     this.input.cameraYaw = this.camYaw;
     this.queuedJump = false;
+    this.queuedCrouch = false;
 
     stepGymCharacter(this.sim, this.input, dt);
 
@@ -802,9 +892,13 @@ export class AnimationGymScene {
     if (this.sim.punchHitEvent) {
       const hitCheck = computeDummyHitCheck(this.sim, this.dummy);
       if (hitCheck.hit) {
-        triggerDummyHit(this.dummy, this.sim.x, this.sim.z);
+        const isKick = this.sim.attackMode === 'KICK';
+        const isSpinKick =
+          isKick && (this.sim.kickMove === 'KICK_SPIN_R' || this.sim.kickMove === 'KICK_SPIN_L');
+        const power = isSpinKick ? 1.55 : isKick ? 1.25 : 1.0;
+        triggerDummyHit(this.dummy, this.sim.x, this.sim.z, power);
         this.audio.playPunchHit();
-        this.shakeTrauma = Math.min(0.32, this.shakeTrauma + 0.18);
+        this.shakeTrauma = Math.min(0.36, this.shakeTrauma + 0.18 * power);
       }
     }
 
@@ -823,19 +917,20 @@ export class AnimationGymScene {
       this.dummyBodyMat.emissiveIntensity = 0;
     }
 
-    // Ensure rig matrices reflect current transform before sampling world feet against stair steps
-    const prevRenderRootY = this.sim.grounded ? this.sim.stairVisualY : this.sim.y;
-    this.rig.root.position.set(this.sim.x, prevRenderRootY, this.sim.z);
-    this.rig.root.rotation.y = this.sim.yaw;
-    this.rig.root.updateMatrixWorld(true);
-    if (
+    // Use matrix-world foot XZ only at low speed / IDLE (avoids 1-frame stale lag during SPRINT!)
+    const useSampledFeetWorld =
       this.sim.grounded &&
+      this.sim.horizontalSpeed < 0.35 &&
       !this.sim.ladderActive &&
       !this.sim.ladderCresting &&
       !this.sim.ledgeActive &&
       !this.sim.ledgeClimbing &&
-      this.sim.jumpPhase === 'none'
-    ) {
+      this.sim.jumpPhase === 'none';
+    if (useSampledFeetWorld) {
+      const prevRenderRootY = this.sim.grounded ? this.sim.stairVisualY : this.sim.y;
+      this.rig.root.position.set(this.sim.x, prevRenderRootY, this.sim.z);
+      this.rig.root.rotation.y = this.sim.yaw;
+      this.rig.root.updateMatrixWorld(true);
       this.rig.leftFoot.getWorldPosition(this._footLWorld);
       this.rig.rightFoot.getWorldPosition(this._footRWorld);
       this.sampledFeetWorld.lx = this._footLWorld.x;
@@ -871,7 +966,8 @@ export class AnimationGymScene {
           this.sim.jumpPhase === 'airborne' ||
           this.sim.jumpPhase === 'land') &&
           (this.sim.jumpVariant === 'JUMP_IDLE' || this.sim.jumpLandingVariant === 'JUMP_IDLE')),
-      onStairs
+      onStairs,
+      this.sim.state === 'SLIDE' || this.sim.slideTimer > 0
     );
     const renderRootY = this.sim.grounded ? this.sim.stairVisualY : this.sim.y;
     applyUeMannequinPose(this.rig, this.pose);
@@ -886,15 +982,6 @@ export class AnimationGymScene {
         `[gym] state=${this.sim.state} jump=${this.sim.jumpPhase}/${this.sim.airSubPhase} atk=${this.sim.attackPhase} rShX=${deg(this.pose.rightShoulderX)}° rElX=${deg(this.pose.rightElbowX)}° lElX=${deg(this.pose.leftElbowX)}°`
       );
     }
-
-    // Contact shadow grounding (tracks smooth stairVisualY when climbing/descending)
-    const groundRef = this.sim.grounded ? this.sim.stairVisualY : this.sim.groundY;
-    this.contactShadow.position.set(this.sim.x, groundRef + 0.015, this.sim.z);
-    const airH = Math.max(0, this.sim.y - this.sim.groundY);
-    const shadowScale = 1 + airH * 0.14;
-    this.contactShadow.scale.setScalar(shadowScale);
-    (this.contactShadow.material as THREE.MeshBasicMaterial).opacity =
-      0.72 * THREE.MathUtils.clamp(1 - airH * 0.24, 0.35, 1);
 
     // Smooth third-person orbital camera + damped sprint FOV/distance impulse
     const jogRef = GYM_PHYSICS.jogSpeed / GYM_PHYSICS.sprintSpeed;
@@ -937,14 +1024,37 @@ export class AnimationGymScene {
     }
     this.camera.lookAt(this.camCurrentLook);
 
+    this.updateKeyLightShadow(this.sim.x, renderRootY + 0.5, this.sim.z);
     this.emitHud(false);
     this.renderer.render(this.scene, this.camera);
     this.scheduleNextFrame();
   };
 
+  /** Keeps the directional shadow frustum tightly centered on the mannequin with texel-snapped coordinates. */
+  private updateKeyLightShadow(targetX: number, targetY: number, targetZ: number): void {
+    const texel = this.shadowTexelSize;
+    const sx = Math.round(targetX / texel) * texel;
+    const sy = Math.round(targetY / texel) * texel;
+    const sz = Math.round(targetZ / texel) * texel;
+    this.keyLight.target.position.set(sx, sy, sz);
+    this.keyLight.position.set(
+      sx + this.keyLightOffset.x,
+      sy + this.keyLightOffset.y,
+      sz + this.keyLightOffset.z
+    );
+    this.keyLight.target.updateMatrixWorld();
+    this.keyLight.updateMatrixWorld();
+  }
+
   /**
-   * Forces matrix world sync and clamps left/right rendered soles strictly above
-   * each hysteresis-stabilized stair step topY + STAIR_SOLE_OFFSET without bouncing hips.
+   * FINAL post-animation grounding pass (runs after updateMatrixWorld(true), right before rendering):
+   * - Measures exact world-space sole min Y via Box3().setFromObject(leftFoot / rightFoot)
+   *   (naturally captures full ankle-pivot -> sole offset FOOT_SOLE_HEIGHT = 0.060m under ALL rotations).
+   * - Queries the unified walkableSurfaces array via getSurfaceHeightAt(x, z, sim.y) for obstacles
+   *   (hurdle_low, block_knee, block_mid, wall_ledge, platform) and floor.
+   * - Keeps strictly decoupled leftSupport / rightSupport planes on stairs (never drags trailFoot upward).
+   * - NEVER mutates leftFoot/rightFoot local position.y; compensates via hips.position.y (or thigh/calf IK)
+   *   and calls root.updateMatrixWorld(true) immediately before rendering.
    */
   private clampRigFeetToStairs(dt: number): void {
     this.rig.root.updateMatrixWorld(true);
@@ -956,7 +1066,8 @@ export class AnimationGymScene {
       this.sim.ledgeClimbing ||
       this.sim.jumpPhase !== 'none'
     ) {
-      this.stairHipClampOffset = damp(this.stairHipClampOffset, 0, 18, dt);
+      // Immediately release any residual stair hip clamp when falling off an edge, jumping, or climbing
+      this.stairHipClampOffset = 0;
       return;
     }
 
@@ -966,88 +1077,226 @@ export class AnimationGymScene {
       this.sim.landTimer <= 0 &&
       this.sim.attackPhase === 'NONE';
 
-    const measureFootFloorPenetration = (
-      footObj: THREE.Group,
-      stableStepIdx: number,
-      stableStepY: number
-    ): number => {
-      if (stableStepIdx <= 0) return 0;
-      let maxPen = 0;
-      const zPts = isIdleStop ? ([-0.03, 0.05] as const) : ([-0.03, 0.05, 0.12] as const);
-      for (let i = 0; i < zPts.length; i++) {
-        this._soleCheckTmp.set(0, -0.06, zPts[i]);
-        footObj.localToWorld(this._soleCheckTmp);
-        const minAllowedY = stableStepY + STAIR_SOLE_OFFSET;
-        const pen = minAllowedY - this._soleCheckTmp.y;
-        if (pen > maxPen) {
-          maxPen = pen;
-        }
+    // Exact ankle-pivot -> sole-bottom distance (0.060m matching ueMannequin.ts)
+    void FOOT_SOLE_HEIGHT;
+
+    // Exact world-space bounding boxes of the full ankle -> heel -> toe foot hierarchies
+    this._footBoxL.setFromObject(this.rig.leftFoot);
+    this._footBoxR.setFromObject(this.rig.rightFoot);
+    const leftSoleMinY = this._footBoxL.min.y;
+    const rightSoleMinY = this._footBoxR.min.y;
+    this._footBoxL.getCenter(this._boxCenterL);
+    this._footBoxR.getCenter(this._boxCenterR);
+
+    // Query unified walkableSurfaces at each foot's exact world (x, z) after updateMatrixWorld(true)
+    const lSurf = getSurfaceHeightAt(
+      this._boxCenterL.x,
+      this._boxCenterL.z,
+      this.sim.y,
+      0.04,
+      0.48,
+      true
+    );
+    const rSurf = getSurfaceHeightAt(
+      this._boxCenterR.x,
+      this._boxCenterR.z,
+      this.sim.y,
+      0.04,
+      0.48,
+      true
+    );
+
+    const lSup = this.sim.leftSupport;
+    const rSup = this.sim.rightSupport;
+    const onStairs = lSup.stepIndex > 0 || rSup.stepIndex > 0;
+
+    // === NON-STAIR SURFACES: hurdle_low, block_knee, block_mid, wall_ledge, platform, floor ===
+    if (!onStairs) {
+      // Guard against toe overhanging slightly off an obstacle rim while player.y stands on top
+      const lTopY =
+        lSurf.id === 'floor' && this.sim.groundY > 0.05 ? this.sim.groundY : lSurf.topY;
+      const rTopY =
+        rSurf.id === 'floor' && this.sim.groundY > 0.05 ? this.sim.groundY : rSurf.topY;
+
+      const useCrouchPad =
+        this.sim.crouching ||
+        this.sim.crouchExitTimer > 0 ||
+        this.sim.state === 'SLIDE' ||
+        this.sim.state === 'SLIDE_EXIT';
+      const lPad = lTopY > 0 || useCrouchPad ? STAIR_FLOOR_SOLE_OFFSET : 0;
+      const rPad = rTopY > 0 || useCrouchPad ? STAIR_FLOOR_SOLE_OFFSET : 0;
+      const lPen = Math.max(0, lTopY + lPad - leftSoleMinY);
+      const rPen = Math.max(0, rTopY + rPad - rightSoleMinY);
+      const maxPen = Math.max(lPen, rPen);
+
+      if (maxPen <= 0.0005 && this.sim.groundY <= 0.01) {
+        this.stairHipClampOffset = 0;
+        return;
       }
-      return maxPen;
+
+      const maxLift =
+        this.sim.state === 'SLIDE' || this.sim.state === 'SLIDE_EXIT' ? 0.5 : 0.28;
+      const targetHipLift = Math.min(maxLift, maxPen);
+      this.stairHipClampOffset = damp(this.stairHipClampOffset, targetHipLift, 20, dt);
+      // Immediate same-frame lift on hips.position.y guarantees ZERO pixels sink into obstacle top slabs
+      const effectiveLift = Math.max(this.stairHipClampOffset, maxPen);
+      if (effectiveLift > 0.0005) {
+        this.rig.hips.position.y = 0.94 + this.pose.hipsY + effectiveLift;
+        this.rig.root.updateMatrixWorld(true);
+      }
+      return;
+    }
+
+    // === STAIRS (strictly decoupled per-foot StepAnchor + walkableSurfaces check in world XZ) ===
+    // In IDLE (both level 1/1..6/6 and split 2/1, 3/2, 0/1) sit FLUSH (+0.004m) with zero float!
+    const stairPad = isIdleStop ? STAIR_FLOOR_SOLE_OFFSET : STAIR_SOLE_OFFSET;
+
+    const measureStairPenetration = (
+      soleMinY: number,
+      support: {
+        stepIndex: number;
+        stepY: number;
+        anchorStepIndex: number;
+        anchorY: number;
+        lockedUntilRelease: boolean;
+      },
+      surf: { topY: number; isStair: boolean; stepIndex: number }
+    ): number => {
+      const aIdx = support.anchorStepIndex;
+      const aY = support.anchorY;
+      // Out-of-bounds in XZ relative to anchor step: fall back to actual walkable surface underneath (gravity, no air-float!)
+      const footOverAnchor = aIdx > 0 ? surf.isStair && surf.stepIndex === aIdx : !surf.isStair;
+      const isIdleSplit = isIdleStop && lSup.anchorStepIndex !== rSup.anchorStepIndex;
+      const refTopY = isIdleSplit
+        ? aIdx > 0
+          ? aY
+          : !surf.isStair
+            ? surf.topY
+            : 0
+        : !footOverAnchor && isIdleStop
+          ? surf.topY
+          : support.lockedUntilRelease
+            ? footOverAnchor
+              ? aY
+              : surf.topY
+            : Math.max(
+                aIdx > 0 && footOverAnchor ? aY : 0,
+                surf.isStair && surf.stepIndex <= Math.max(1, aIdx + 1) ? surf.topY : 0
+              );
+      if (refTopY <= 0) return 0;
+      const minAllowedY = refTopY + stairPad;
+      return Math.max(0, minAllowedY - soleMinY);
     };
 
-    const liftLeg = (
-      isLeft: boolean,
-      footObj: THREE.Group,
+    const liftLegImmediate = (
       hipObj: THREE.Group,
       kneeObj: THREE.Group,
+      footObj: THREE.Group,
       pen: number
     ): void => {
-      const hipXCur = isLeft ? this.pose.leftHipX : this.pose.rightHipX;
-      const kneeXCur = isLeft ? this.pose.leftKneeX : this.pose.rightKneeX;
-      const footXCur = isLeft ? this.pose.leftFootX : this.pose.rightFootX;
-      const a1 = this.pose.hipsPitch + hipXCur;
-      const a2 = a1 + kneeXCur;
+      const hipsPitch = this.rig.hips.rotation.x;
+      const a1 = hipsPitch + hipObj.rotation.x;
+      const a2 = a1 + kneeObj.rotation.x;
       const reachZ = -(0.44 * Math.sin(a1) + 0.42 * Math.sin(a2));
       const ankleRelY = -0.44 * Math.cos(a1) - 0.42 * Math.cos(a2);
       const targetY = ankleRelY + pen + 0.002;
-      const worldFoot = Math.max(-0.2, Math.min(0.2, a2 + footXCur)) * 0.55;
+      const worldFoot = Math.max(-0.2, Math.min(0.2, a2 + footObj.rotation.x)) * 0.5;
       const ik = solveTwoBoneLegIK(reachZ, targetY, worldFoot);
-      hipObj.rotation.x = ik.hipX - this.pose.hipsPitch;
+      hipObj.rotation.x = ik.hipX - hipsPitch;
       kneeObj.rotation.x = ik.kneeX;
       footObj.rotation.x = ik.footX;
     };
 
+    // === SURGICAL IDLE POST-PASS ===
+    // - Level steps (1/1..6/6): flush hips lift only if needed (zero knee flexion, zero float).
+    // - Split steps (L !== R): resolve each foot independently via liftLegImmediate so upper foot never floats lower foot!
+    if (isIdleStop) {
+      const lPenIdle = measureStairPenetration(leftSoleMinY, lSup, lSurf);
+      const rPenIdle = measureStairPenetration(rightSoleMinY, rSup, rSurf);
+      if (lSup.anchorStepIndex !== rSup.anchorStepIndex) {
+        this.stairHipClampOffset = 0;
+        let splitAdjusted = false;
+        if (lPenIdle > 0.0005) {
+          liftLegImmediate(this.rig.leftHip, this.rig.leftKnee, this.rig.leftFoot, lPenIdle);
+          splitAdjusted = true;
+        }
+        if (rPenIdle > 0.0005) {
+          liftLegImmediate(this.rig.rightHip, this.rig.rightKnee, this.rig.rightFoot, rPenIdle);
+          splitAdjusted = true;
+        }
+        if (splitAdjusted) {
+          this.rig.root.updateMatrixWorld(true);
+        }
+        return;
+      }
+      const maxIdlePen = Math.max(lPenIdle, rPenIdle);
+      const targetHipLift = Math.min(0.32, Math.max(0, maxIdlePen));
+      this.stairHipClampOffset =
+        maxIdlePen <= 0.0005 ? 0 : damp(this.stairHipClampOffset, targetHipLift, 18, dt);
+      const effectiveLift = Math.max(this.stairHipClampOffset, maxIdlePen);
+      if (effectiveLift > 0.0005) {
+        this.rig.hips.position.y = 0.94 + this.pose.hipsY + effectiveLift;
+        this.rig.root.updateMatrixWorld(true);
+      }
+      return;
+    }
+
+    // Pass 1: elevate each foot strictly relative to its OWN support plane using real Box3 soleMinY + walkableSurfaces
+    const lPen = measureStairPenetration(leftSoleMinY, lSup, lSurf);
+    const rPen = measureStairPenetration(rightSoleMinY, rSup, rSurf);
+
     let adjusted = false;
-    const lPen = measureFootFloorPenetration(
-      this.rig.leftFoot,
-      this.sim.leftStepIndex,
-      this.sim.leftFootStepY
-    );
-    if (lPen > 0.001) {
-      liftLeg(true, this.rig.leftFoot, this.rig.leftHip, this.rig.leftKnee, lPen);
+    if (lPen > 0.0005) {
+      liftLegImmediate(this.rig.leftHip, this.rig.leftKnee, this.rig.leftFoot, lPen);
       adjusted = true;
     }
-    const rPen = measureFootFloorPenetration(
-      this.rig.rightFoot,
-      this.sim.rightStepIndex,
-      this.sim.rightFootStepY
-    );
-    if (rPen > 0.001) {
-      liftLeg(false, this.rig.rightFoot, this.rig.rightHip, this.rig.rightKnee, rPen);
+    if (rPen > 0.0005) {
+      liftLegImmediate(this.rig.rightHip, this.rig.rightKnee, this.rig.rightFoot, rPen);
       adjusted = true;
     }
 
-    let residualTarget = 0;
+    // Smoothly compensate hips.y with damp to absorb |leftStepY - rightStepY| cleanly
+    let hipLiftTarget = 0;
     if (adjusted) {
+      const peakInitialPen = Math.max(lPen, rPen);
       this.rig.root.updateMatrixWorld(true);
-      const lRes = measureFootFloorPenetration(
-        this.rig.leftFoot,
-        this.sim.leftStepIndex,
-        this.sim.leftFootStepY
-      );
-      const rRes = measureFootFloorPenetration(
-        this.rig.rightFoot,
-        this.sim.rightStepIndex,
-        this.sim.rightFootStepY
-      );
-      residualTarget = Math.min(0.08, Math.max(lRes, rRes));
+      this._footBoxL.setFromObject(this.rig.leftFoot);
+      this._footBoxR.setFromObject(this.rig.rightFoot);
+      const lRes = measureStairPenetration(this._footBoxL.min.y, lSup, lSurf);
+      const rRes = measureStairPenetration(this._footBoxR.min.y, rSup, rSurf);
+      const residualPen = Math.max(lRes, rRes);
+      const kneeRelief = peakInitialPen > 0.14 ? (peakInitialPen - 0.14) * 0.45 : 0;
+      hipLiftTarget = Math.min(0.12, residualPen + kneeRelief);
     }
 
-    // Smoothly damp any tiny residual hip lift (zero 1-frame vertical pop!)
-    this.stairHipClampOffset = damp(this.stairHipClampOffset, residualTarget, 16, dt);
+    const baseHipsY = 0.94 + this.pose.hipsY;
+    this.stairHipClampOffset = damp(this.stairHipClampOffset, hipLiftTarget, 16, dt);
     if (this.stairHipClampOffset > 0.0005) {
-      this.rig.hips.position.y += this.stairHipClampOffset;
+      this.rig.hips.position.y = baseHipsY + this.stairHipClampOffset;
+      this.rig.root.updateMatrixWorld(true);
+    } else if (adjusted) {
+      this.rig.root.updateMatrixWorld(true);
+    }
+
+    // Pass 2 (Zero-Sink Guarantee): re-check Box3 soleMinY against walkableSurfaces at refreshed world (x, z)
+    this._footBoxL.setFromObject(this.rig.leftFoot);
+    this._footBoxR.setFromObject(this.rig.rightFoot);
+    this._footBoxL.getCenter(this._boxCenterL);
+    this._footBoxR.getCenter(this._boxCenterR);
+    const lSurfFinal = getSurfaceHeightAt(this._boxCenterL.x, this._boxCenterL.z, this.sim.y, 0.04, 0.48, true);
+    const rSurfFinal = getSurfaceHeightAt(this._boxCenterR.x, this._boxCenterR.z, this.sim.y, 0.04, 0.48, true);
+    let finalAdjusted = false;
+    const lFinal = measureStairPenetration(this._footBoxL.min.y, lSup, lSurfFinal);
+    if (lFinal > 0.0005) {
+      liftLegImmediate(this.rig.leftHip, this.rig.leftKnee, this.rig.leftFoot, lFinal);
+      finalAdjusted = true;
+    }
+    const rFinal = measureStairPenetration(this._footBoxR.min.y, rSup, rSurfFinal);
+    if (rFinal > 0.0005) {
+      liftLegImmediate(this.rig.rightHip, this.rig.rightKnee, this.rig.rightFoot, rFinal);
+      finalAdjusted = true;
+    }
+    if (finalAdjusted) {
       this.rig.root.updateMatrixWorld(true);
     }
   }

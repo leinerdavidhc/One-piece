@@ -3,7 +3,6 @@ import * as THREE from 'three';
 export interface GymTextureSet {
   floorGrid: THREE.CanvasTexture;
   blockoutGrid: THREE.CanvasTexture;
-  contactShadow: THREE.CanvasTexture;
   dispose: () => void;
 }
 
@@ -110,30 +109,12 @@ export function createGymTextures(maxAnisotropy: number): GymTextureSet {
   blockoutGrid.repeat.set(2, 2);
   blockoutGrid.anisotropy = aniso;
 
-  // 3. Soft radial contact shadow decal
-  const sc = document.createElement('canvas');
-  sc.width = 128;
-  sc.height = 128;
-  const sctx = sc.getContext('2d');
-  if (sctx) {
-    const grad = sctx.createRadialGradient(64, 64, 6, 64, 64, 62);
-    grad.addColorStop(0, 'rgba(15, 23, 42, 0.72)');
-    grad.addColorStop(0.5, 'rgba(15, 23, 42, 0.34)');
-    grad.addColorStop(1, 'rgba(15, 23, 42, 0)');
-    sctx.fillStyle = grad;
-    sctx.fillRect(0, 0, 128, 128);
-  }
-  const contactShadow = new THREE.CanvasTexture(sc);
-  contactShadow.colorSpace = THREE.SRGBColorSpace;
-
   return {
     floorGrid,
     blockoutGrid,
-    contactShadow,
     dispose() {
       floorGrid.dispose();
       blockoutGrid.dispose();
-      contactShadow.dispose();
     },
   };
 }

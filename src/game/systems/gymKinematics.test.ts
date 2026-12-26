@@ -1,31 +1,43 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  FOOT_SOLE_HEIGHT,
   GYM_PHYSICS,
   GYM_PROPS,
   JOG_CONFIG,
+  KICK_BAG_REACH,
+  KICK_COMBO_SEQUENCE,
+  KICK_COMBO_WINDOW,
   RUN_CONFIG,
   TORSO_LEAN_RATIOS,
   PUNCH_BAG_REACH,
+  STAIR_FLOOR_SOLE_OFFSET,
   STAIR_SOLE_OFFSET,
   applyPerFootStepIK,
   classifyObstacleJump,
   computeDummyHitCheck,
   computeFullSoleWorld,
+  computeStairAscentLead,
   computeStairFootSoleWorldY,
   computeTorsoLeanTarget,
   computeWalkFootRoll,
   createInitialDummy,
   createInitialGymCharacter,
   createZeroGymPose,
+  dampGymPose,
   evaluateGymPose,
   getRootBasis,
+  getSurfaceHeightAt,
+  hasOverheadClearance,
+  walkableSurfaces,
+  queryStairClampTargetAt,
   queryStairSurfaceAt,
   queryStairSurfaceWithHysteresis,
   requestClimbToggle,
   requestGymAttack,
   requestLedgeClimbUp,
   requestLedgeDrop,
+  requestSpinKick,
   sampleJogSprintPose,
   sampleLocomotionFromConfig,
   softClampUpper,
@@ -34,6 +46,7 @@ import {
   stepGymCharacter,
   triggerDummyHit,
   type GymInput,
+  type OverheadBox,
 } from './gymKinematics';
 
 const idleInput: GymInput = {
@@ -42,6 +55,8 @@ const idleInput: GymInput = {
   sprint: false,
   jumpHeld: false,
   jumpJustPressed: false,
+  crouchHeld: false,
+  crouchJustPressed: false,
   cameraYaw: 0,
 };
 
@@ -244,11 +259,11 @@ test('PUNCH runs 5-hit boxing combo (JAB -> CROSS -> HOOK_L -> HOOK_R -> UPPERCU
   assert.equal(sim.punchMove, 'CROSS', 'queued tap must auto-chain into CROSS after impact hold');
   for (let i = 0; i < 80; i++) stepGymCharacter(sim, idleInput, 0.016);
 
-  // Verify modular KICK mode works cleanly
+  // Verify modular controlled-abduction explosive-extension KICK mode works cleanly
   assert.equal(requestGymAttack(sim, 'KICK'), true);
   for (let i = 0; i < 16; i++) stepGymCharacter(sim, idleInput, 0.016);
   evaluateGymPose(sim, pose);
-  assert.ok(Math.min(pose.leftHipX, pose.rightHipX) < -0.9, 'KICK raises leg forward');
+  assert.ok(Math.abs(pose.leftHipZ) > 0.45 && Math.abs(pose.leftHipZ) <= 0.70 && pose.leftKneeX <= 0.25 && pose.leftFootX > 0.4, 'KICK opens hip cleanly (~30–40°), extends knee explosively, and points instep');
 
   // Dummy spring-damper recoil reacts cleanly to hit
   triggerDummyHit(dummy, dummy.x, dummy.z + 1.2);
@@ -1376,16 +1391,19 @@ test('Walkable staircase supports smooth ascent/descent and independent per-foot
     applyPerFootStepIK(levelIdleSim, levelIdlePose, 1 / 60);
   }
   assert.ok(
-    Math.abs(levelIdleSim.stairPelvisShiftY) < 0.005,
-    `IDLE on level step 1/1 must release leftover hip drop to 0, got ${levelIdleSim.stairPelvisShiftY.toFixed(4)}`
+    Math.abs(levelIdleSim.stairPelvisShiftY - STAIR_FLOOR_SOLE_OFFSET) < 0.005,
+    `IDLE on level step 1/1 must settle flush to supportTopY (+${STAIR_FLOOR_SOLE_OFFSET}m, zero float/crouch), got ${levelIdleSim.stairPelvisShiftY.toFixed(4)}`
   );
+  assert.equal(levelIdleSim.leftFootCompY, 0, 'IDLE must zero residual leftFootCompY');
+  assert.equal(levelIdleSim.rightFootCompY, 0, 'IDLE must zero residual rightFootCompY');
   assert.ok(
     levelIdlePose.leftKneeX <= 0.06 && levelIdlePose.rightKneeX <= 0.06,
     `IDLE on level step 1/1 must straighten both knees, got L=${levelIdlePose.leftKneeX.toFixed(3)} R=${levelIdlePose.rightKneeX.toFixed(3)}`
   );
   assert.ok(Math.abs(levelIdleSim.stairEffortPitch) < 0.0005, 'IDLE must decay stair effort tremor to 0');
 
-  // 5. IDLE on uneven split step (Steps L/R: 0/1) extends lower supporting leg naturally (NO double-squat!)
+  // 5. IDLE on uneven split steps (0/1 AND 3/2): lower supporting leg stays straight flush on its OWN anchorY,
+  //    while IK flexes ONLY the upper leg onto its higher anchorY — real visible vertical step between feet!
   for (const baseY of [0.22, 0.0]) {
     const idleSplit = createInitialGymCharacter();
     idleSplit.x = GYM_PROPS.stairs.x;
@@ -1395,13 +1413,20 @@ test('Walkable staircase supports smooth ascent/descent and independent per-foot
     idleSplit.yaw = Math.PI; // facing -Z toward Step 1
     idleSplit.state = 'IDLE';
     idleSplit.horizontalSpeed = 0;
+    idleSplit.leftFootCompY = -0.2;
+    idleSplit.rightFootCompY = 0.04;
+    idleSplit.stairPelvisShiftY = -0.22; // simulate leftover JOG crouch
     const spPose = createZeroGymPose();
     for (let i = 0; i < 40; i++) {
       evaluateGymPose(idleSplit, spPose);
       applyPerFootStepIK(idleSplit, spPose, 1 / 60, { leftZ: -0.2, rightZ: 0.2 });
     }
-    assert.equal(idleSplit.leftStepIndex, 0);
-    assert.equal(idleSplit.rightStepIndex, 1);
+    assert.equal(idleSplit.leftSupport.anchorStepIndex, 0);
+    assert.equal(idleSplit.leftSupport.anchorY, 0);
+    assert.equal(idleSplit.rightSupport.anchorStepIndex, 1);
+    assert.equal(idleSplit.rightSupport.anchorY, 0.22);
+    assert.equal(idleSplit.leftFootCompY, 0);
+    assert.equal(idleSplit.rightFootCompY, 0);
     const lSoleY = computeStairFootSoleWorldY(
       idleSplit.y,
       spPose.hipsY,
@@ -1419,16 +1444,72 @@ test('Walkable staircase supports smooth ascent/descent and independent per-foot
       spPose.rightFootX
     );
     assert.ok(
-      spPose.leftKneeX < 0.24,
-      `IDLE 0/1 (sim.y=${baseY}) lower leg on Floor must stand naturally straight (no squat), got kneeX=${spPose.leftKneeX.toFixed(3)}`
+      spPose.leftKneeX <= 0.06,
+      `IDLE 0/1 (sim.y=${baseY}) lower supporting leg must stay straight, got L=${spPose.leftKneeX.toFixed(3)}`
     );
     assert.ok(
-      lSoleY >= -0.002 && lSoleY <= 0.02,
-      `IDLE 0/1 (sim.y=${baseY}) lower foot must touch Floor cleanly, got soleY=${lSoleY.toFixed(4)}`
+      spPose.rightKneeX > 0.35,
+      `IDLE 0/1 (sim.y=${baseY}) upper leg must bend naturally to reach Step 1, got R=${spPose.rightKneeX.toFixed(3)}`
     );
     assert.ok(
-      rSoleY >= 0.22 + STAIR_SOLE_OFFSET - 0.003,
-      `IDLE 0/1 (sim.y=${baseY}) upper foot must not sink into Step 1, got soleY=${rSoleY.toFixed(4)}`
+      lSoleY >= -0.004 && lSoleY <= 0.02,
+      `IDLE 0/1 (sim.y=${baseY}) lower foot must sit flush on Floor (0m), got soleY=${lSoleY.toFixed(4)}`
+    );
+    assert.ok(
+      rSoleY >= 0.22 + STAIR_FLOOR_SOLE_OFFSET - 0.005,
+      `IDLE 0/1 (sim.y=${baseY}) upper foot must sit flush on Step 1 without sinking, got soleY=${rSoleY.toFixed(4)}`
+    );
+    assert.ok(
+      rSoleY - lSoleY >= 0.18,
+      `IDLE 0/1 must show real vertical step separation between soles, got Δ=${(rSoleY - lSoleY).toFixed(4)}m`
+    );
+  }
+
+  // Exact regression: IDLE | Steps L/R: 3/2 preserves real 0.22m separation between Step 3 (0.66m) and Step 2 (0.44m)!
+  for (const baseY of [0.66, 0.44]) {
+    const idle32 = createInitialGymCharacter();
+    idle32.x = GYM_PROPS.stairs.x;
+    idle32.z = -1.92; // right on riser between Step 2 ([-1.92,-1.36]) and Step 3 ([-2.48,-1.92])
+    idle32.y = baseY;
+    idle32.groundY = baseY;
+    idle32.yaw = Math.PI;
+    idle32.state = 'IDLE';
+    idle32.horizontalSpeed = 0;
+    idle32.stairPelvisShiftY = -0.256; // residual JOG stair crouch
+    idle32.leftFootCompY = -0.22;
+    idle32.rightFootCompY = 0.02;
+    const p32 = createZeroGymPose();
+    for (let i = 0; i < 45; i++) {
+      evaluateGymPose(idle32, p32);
+      applyPerFootStepIK(idle32, p32, 1 / 60, { leftZ: 0.2, rightZ: -0.2 });
+    }
+    assert.equal(idle32.leftSupport.anchorStepIndex, 3);
+    assert.equal(idle32.leftSupport.anchorY, 0.66);
+    assert.equal(idle32.rightSupport.anchorStepIndex, 2);
+    assert.equal(idle32.rightSupport.anchorY, 0.44);
+    assert.equal(idle32.leftFootCompY, 0, 'IDLE 3/2 must zero residual leftFootCompY');
+    assert.equal(idle32.rightFootCompY, 0, 'IDLE 3/2 must zero residual rightFootCompY');
+    assert.ok(
+      p32.rightKneeX <= 0.06,
+      `IDLE 3/2 (sim.y=${baseY}) lower leg on Step 2 must stay straight (zero double squat!), got R=${p32.rightKneeX.toFixed(3)}`
+    );
+    const l32Sole = computeStairFootSoleWorldY(
+      idle32.y, p32.hipsY, p32.hipsPitch, p32.leftHipX, p32.leftKneeX, p32.leftFootX
+    );
+    const r32Sole = computeStairFootSoleWorldY(
+      idle32.y, p32.hipsY, p32.hipsPitch, p32.rightHipX, p32.rightKneeX, p32.rightFootX
+    );
+    assert.ok(
+      r32Sole >= 0.44 - 0.004 && r32Sole <= 0.46,
+      `IDLE 3/2 lower foot must sit flush on Step 2 (0.44m), got ${r32Sole.toFixed(4)}`
+    );
+    assert.ok(
+      l32Sole >= 0.66 + STAIR_FLOOR_SOLE_OFFSET - 0.005,
+      `IDLE 3/2 upper foot must sit flush on Step 3 (0.66m), got ${l32Sole.toFixed(4)}`
+    );
+    assert.ok(
+      l32Sole - r32Sole >= 0.18,
+      `IDLE 3/2 must show real vertical step separation between soles, got Δ=${(l32Sole - r32Sole).toFixed(4)}m`
     );
   }
 
@@ -1446,6 +1527,785 @@ test('Walkable staircase supports smooth ascent/descent and independent per-foot
   assert.equal(flatPose.hipsY, basePose.hipsY, 'flat floor pose must stay completely unmodified');
   assert.equal(flatSim.stairEffortPitch, 0);
   assert.equal(flatSim.stairEffortRoll, 0);
+});
+
+test('Surgical stair patch enforces 0.025m sole padding, front-edge look-ahead on JOG/SPRINT ascent, and zero debounce sink stepping up', () => {
+  assert.equal(STAIR_SOLE_OFFSET, 0.025, 'elevated stair solePadding must be 0.025m');
+  assert.ok(STAIR_FLOOR_SOLE_OFFSET <= 0.006, 'base floor offset must stay flush');
+
+  // 1. Front-edge look-ahead scales proportionally on ascent (-Z) and stays minimal when idle/descending
+  const idleLead = computeStairAscentLead(0, 0);
+  const descLead = computeStairAscentLead(4.0, 4.0);
+  const jogLead = computeStairAscentLead(-7.45, 7.45);
+  const sprintLead = computeStairAscentLead(-11.2, 11.2);
+  assert.ok(idleLead <= 0.02, `idle lead must only clear nosing, got ${idleLead}`);
+  assert.ok(descLead <= 0.02, `descent lead must only clear nosing, got ${descLead}`);
+  assert.ok(jogLead >= 0.14 && jogLead <= 0.2, `JOG lead should anticipate riser edge, got ${jogLead}`);
+  assert.ok(sprintLead >= jogLead && sprintLead <= 0.2, `SPRINT lead must be >= JOG lead, got ${sprintLead}`);
+
+  // Foot approaching Step 2 front edge (maxZ = -1.36) in JOG/SPRINT detects Step 2 BEFORE crossing -1.36
+  const preEdge = queryStairClampTargetAt(GYM_PROPS.stairs.x, -1.25, 0.22, jogLead);
+  assert.equal(preEdge.stepIndex, 2, 'look-ahead must detect Step 2 before toe crosses riser plane');
+  assert.equal(preEdge.topY, 0.44);
+  // Idle check at the same spot stays on Step 1 (no false pull when standing still)
+  assert.equal(queryStairClampTargetAt(GYM_PROPS.stairs.x, -1.25, 0.22, 0.004).stepIndex, 1);
+
+  // 2. SPRINT ascent commits upward step transitions immediately (zero 45ms debounce lag!) and clears stepTopY + 0.025m
+  const sprintSim = createInitialGymCharacter();
+  sprintSim.x = GYM_PROPS.stairs.x;
+  sprintSim.z = -0.1;
+  sprintSim.y = 0;
+  sprintSim.yaw = Math.PI;
+  const spPose = createZeroGymPose();
+  let worstSprintPen = 0;
+  let reachedTop = false;
+  for (let i = 0; i < 60 && sprintSim.z > -4.4; i++) {
+    stepGymCharacter(sprintSim, { ...idleInput, moveY: 1, sprint: true }, 1 / 60);
+    evaluateGymPose(sprintSim, spPose);
+    applyPerFootStepIK(sprintSim, spPose, 1 / 60);
+    assert.equal(sprintSim.stairEffortPitch, 0, 'zero tremor pitch during SPRINT stair ascent');
+    assert.equal(sprintSim.stairEffortRoll, 0, 'zero tremor roll during SPRINT stair ascent');
+    if (sprintSim.leftStepIndex > 0) {
+      const lSole = computeStairFootSoleWorldY(
+        sprintSim.stairVisualY,
+        spPose.hipsY,
+        spPose.hipsPitch,
+        spPose.leftHipX,
+        spPose.leftKneeX,
+        spPose.leftFootX
+      );
+      worstSprintPen = Math.max(worstSprintPen, sprintSim.leftFootStepY + STAIR_SOLE_OFFSET - lSole);
+    }
+    if (sprintSim.rightStepIndex > 0) {
+      const rSole = computeStairFootSoleWorldY(
+        sprintSim.stairVisualY,
+        spPose.hipsY,
+        spPose.hipsPitch,
+        spPose.rightHipX,
+        spPose.rightKneeX,
+        spPose.rightFootX
+      );
+      worstSprintPen = Math.max(worstSprintPen, sprintSim.rightFootStepY + STAIR_SOLE_OFFSET - rSole);
+    }
+    if (sprintSim.y >= 1.31) reachedTop = true;
+  }
+  assert.equal(reachedTop, true, 'SPRINT must reach top landing cleanly');
+  assert.ok(
+    worstSprintPen < 0.006,
+    `SPRINT ascent soles must stay >= stepTopY + 0.025m with zero sinking, worstPen=${worstSprintPen.toFixed(4)}m`
+  );
+});
+
+test('Decoupled leftSupport/rightSupport alternate leadFoot and trailFoot on stairs (never jump onto same step simultaneously)', () => {
+  for (const sprint of [false, true]) {
+    const label = sprint ? 'SPRINT' : 'JOG';
+    const sim = createInitialGymCharacter();
+    sim.x = GYM_PROPS.stairs.x;
+    sim.z = -0.15;
+    sim.y = 0;
+    sim.yaw = Math.PI;
+    const pose = createZeroGymPose();
+
+    let prevL = 0;
+    let prevR = 0;
+    let simultaneousSameStepClimbs = 0;
+    let maxStepSpread = 0;
+    let sawSplitFrame = false;
+    let sawTrailLock = false;
+    let worstOwnSolePen = 0;
+
+    for (let i = 0; i < 80 && sim.z > -4.6; i++) {
+      stepGymCharacter(sim, { ...idleInput, moveY: 1, sprint }, 1 / 60);
+      evaluateGymPose(sim, pose);
+      applyPerFootStepIK(sim, pose, 1 / 60);
+
+      const curL = sim.leftSupport.stepIndex;
+      const curR = sim.rightSupport.stepIndex;
+
+      // Both feet must stay strictly mirrored to legacy telemetry fields
+      assert.equal(sim.leftStepIndex, curL);
+      assert.equal(sim.rightStepIndex, curR);
+      assert.equal(sim.leftFootStepY, sim.leftSupport.stepY);
+      assert.equal(sim.rightFootStepY, sim.rightSupport.stepY);
+
+      maxStepSpread = Math.max(maxStepSpread, Math.abs(curL - curR));
+      if (curL > prevL && curR > prevR && curL === curR) {
+        simultaneousSameStepClimbs++;
+      }
+      if (curL !== curR && (curL > 0 || curR > 0)) {
+        sawSplitFrame = true;
+        if (sim.leftSupport.lockedUntilRelease || sim.rightSupport.lockedUntilRelease) {
+          sawTrailLock = true;
+        }
+      }
+
+      // Check each foot strictly against its OWN support.stepY + STAIR_SOLE_OFFSET
+      if (curL > 0) {
+        const lSole = computeStairFootSoleWorldY(
+          sim.stairVisualY, pose.hipsY, pose.hipsPitch, pose.leftHipX, pose.leftKneeX, pose.leftFootX
+        );
+        worstOwnSolePen = Math.max(worstOwnSolePen, sim.leftSupport.stepY + STAIR_SOLE_OFFSET - lSole);
+      }
+      if (curR > 0) {
+        const rSole = computeStairFootSoleWorldY(
+          sim.stairVisualY, pose.hipsY, pose.hipsPitch, pose.rightHipX, pose.rightKneeX, pose.rightFootX
+        );
+        worstOwnSolePen = Math.max(worstOwnSolePen, sim.rightSupport.stepY + STAIR_SOLE_OFFSET - rSole);
+      }
+
+      prevL = curL;
+      prevR = curR;
+    }
+
+    assert.equal(
+      simultaneousSameStepClimbs,
+      0,
+      `${label} must NEVER step both feet from k-1 to k on the exact same frame`
+    );
+    assert.ok(
+      maxStepSpread <= 1,
+      `${label} must keep |leftStepIndex - rightStepIndex| <= 1 (no 0/2 skip!), got maxSpread=${maxStepSpread}`
+    );
+    assert.equal(sawSplitFrame, true, `${label} must exhibit visible alternating split frames (k / k-1)`);
+    assert.equal(sawTrailLock, true, `${label} must lock trailing foot via lockedUntilRelease while leader climbs`);
+    assert.ok(
+      worstOwnSolePen < 0.006,
+      `${label} each foot must stay above its OWN stepY + STAIR_SOLE_OFFSET, worstPen=${worstOwnSolePen.toFixed(4)}m`
+    );
+  }
+});
+
+test('Unified walkableSurfaces, FOOT_SOLE_HEIGHT (0.06m), and getSurfaceHeightAt cover every obstacle, platform, wall, and stair step', () => {
+  assert.equal(FOOT_SOLE_HEIGHT, 0.06, 'FOOT_SOLE_HEIGHT must match ankle pivot -> sole bottom (0.06m)');
+
+  const ids = new Set(walkableSurfaces.map((s) => s.id));
+  for (const requiredId of [
+    'hurdle_low',
+    'block_knee',
+    'block_mid',
+    'wall_ledge',
+    'platform',
+    'stair_step_1',
+    'stair_step_2',
+    'stair_step_3',
+    'stair_step_4',
+    'stair_step_5',
+    'stair_step_6',
+  ]) {
+    assert.ok(ids.has(requiredId), `walkableSurfaces must include ${requiredId}`);
+  }
+
+  // Exact topY queries when standing atop each obstacle
+  const knee = GYM_PROPS.obstacles.find((o) => o.id === 'block_knee')!;
+  const mid = GYM_PROPS.obstacles.find((o) => o.id === 'block_mid')!;
+  const hurdle = GYM_PROPS.obstacles.find((o) => o.id === 'hurdle_low')!;
+  const wall = GYM_PROPS.ledgeWalls[0];
+  const plat = GYM_PROPS.platform;
+
+  assert.equal(getSurfaceHeightAt(hurdle.x, hurdle.z, hurdle.height).topY, hurdle.height);
+  assert.equal(getSurfaceHeightAt(knee.x, knee.z, knee.height).topY, knee.height);
+  assert.equal(getSurfaceHeightAt(mid.x, mid.z, mid.height).topY, mid.height);
+  assert.equal(getSurfaceHeightAt(wall.x, wall.z, wall.height).topY, wall.height);
+  assert.equal(getSurfaceHeightAt(plat.x, plat.z, plat.height).topY, plat.height);
+
+  // Standing on ground next to or beneath a tall wall/platform MUST return floor (0), never snap up
+  assert.equal(getSurfaceHeightAt(wall.x, wall.z, 0).topY, 0);
+  assert.equal(getSurfaceHeightAt(plat.x, plat.z, 0).topY, 0);
+
+  // Visual cap overhang check catches foot standing on overhanging cyan/emerald/orange rims
+  assert.equal(
+    getSurfaceHeightAt(knee.maxX + 0.015, knee.z, knee.height, 0, 0.36, true).topY,
+    knee.height
+  );
+  assert.equal(
+    getSurfaceHeightAt(plat.maxX + 0.03, plat.z, plat.height, 0, 0.36, true).topY,
+    plat.height
+  );
+
+  // Exact stepGymCharacter grounding parity on block_knee and block_mid
+  for (const obs of [knee, mid]) {
+    const sim = createInitialGymCharacter();
+    sim.x = obs.x;
+    sim.z = obs.z;
+    sim.y = obs.height;
+    sim.groundY = obs.height;
+    stepGymCharacter(sim, idleInput, 1 / 60);
+    assert.equal(sim.groundY, obs.height, `groundY must match walkableSurfaces topY for ${obs.id}`);
+    const p = createZeroGymPose();
+    evaluateGymPose(sim, p);
+    const lSole = computeStairFootSoleWorldY(sim.y, p.hipsY, p.hipsPitch, p.leftHipX, p.leftKneeX, p.leftFootX);
+    const rSole = computeStairFootSoleWorldY(sim.y, p.hipsY, p.hipsPitch, p.rightHipX, p.rightKneeX, p.rightFootX);
+    assert.ok(lSole >= obs.height - 0.005, `${obs.id} left sole must not sink into top slab, got ${lSole.toFixed(4)}`);
+    assert.ok(rSole >= obs.height - 0.005, `${obs.id} right sole must not sink into top slab, got ${rSole.toFixed(4)}`);
+  }
+});
+
+test('Stair exit clears 6/6->0/0 without candIndex deadlock, sits flush in IDLE 6/6, and drops off edge with real gravity', () => {
+  const sim = createInitialGymCharacter();
+  const pose = createZeroGymPose();
+  const cur = createZeroGymPose();
+  sim.x = GYM_PROPS.stairs.x;
+  sim.z = -0.1;
+  sim.y = 0;
+  sim.yaw = Math.PI;
+
+  const up = { ...idleInput, moveY: 1 };
+  const down = { ...idleInput, moveY: -1 };
+  const right = { ...idleInput, moveX: 1 };
+
+  const tick = (inp: typeof idleInput) => {
+    stepGymCharacter(sim, inp, 1 / 60);
+    evaluateGymPose(sim, pose);
+    applyPerFootStepIK(sim, pose, 1 / 60);
+    const onStairs = sim.leftStepIndex > 0 || sim.rightStepIndex > 0;
+    dampGymPose(cur, pose, 1 / 60, false, false, null, false, onStairs);
+  };
+
+  // 1. Ascend to top landing (6/6) and stop in IDLE -> must sit flush (no +3cm float!)
+  for (let i = 0; i < 120 && sim.z > -4.4; i++) tick(up);
+  for (let i = 0; i < 60; i++) tick(idleInput);
+  assert.equal(sim.y, 1.32, 'must reach top landing y=1.32');
+  assert.equal(sim.leftStepIndex, 6);
+  assert.equal(sim.rightStepIndex, 6);
+  const topSoleL = computeStairFootSoleWorldY(
+    sim.stairVisualY, cur.hipsY, cur.hipsPitch, cur.leftHipX, cur.leftKneeX, cur.leftFootX
+  );
+  assert.ok(
+    topSoleL >= 1.32 && topSoleL <= 1.335,
+    `IDLE 6/6 must sit flush on top landing without floating, got ${topSoleL.toFixed(4)}`
+  );
+
+  // 2. Descend all the way back to Floor -> MUST cleanly commit 6/6 -> ... -> 0/0 (zero candIndex deadlock!)
+  for (let i = 0; i < 120 && sim.z < 0.45; i++) tick(down);
+  for (let i = 0; i < 45; i++) tick(idleInput);
+  assert.equal(sim.y, 0, 'descending stairs must return cleanly to floor y=0');
+  assert.equal(sim.groundY, 0);
+  assert.equal(sim.leftStepIndex, 0, 'leftSupport must reach 0 after descending stairs (no 6/6 lock!)');
+  assert.equal(sim.rightStepIndex, 0, 'rightSupport must reach 0 after descending stairs (no 6/6 lock!)');
+  assert.equal(sim.stairPelvisShiftY, 0, 'stairPelvisShiftY must be zero on flat floor 0/0');
+  const floorSoleL = computeStairFootSoleWorldY(
+    sim.stairVisualY, cur.hipsY, cur.hipsPitch, cur.leftHipX, cur.leftKneeX, cur.leftFootX
+  );
+  assert.ok(
+    floorSoleL >= -0.004 && floorSoleL <= 0.015,
+    `IDLE 0/0 after stair descent must rest flush on floor, got ${floorSoleL.toFixed(4)}`
+  );
+
+  // 3. Walk off side edge of step 6 -> real gravity drops player immediately and resets 6/6 -> 0/0
+  const edge = createInitialGymCharacter();
+  edge.x = 7.62;
+  edge.z = -4.4;
+  edge.y = 1.32;
+  edge.groundY = 1.32;
+  edge.grounded = true;
+  edge.leftSupport = { stepIndex: 6, stepY: 1.32, anchorStepIndex: 6, anchorY: 1.32, lockedUntilRelease: false, candIndex: 6, candTimer: 0 };
+  edge.rightSupport = { stepIndex: 6, stepY: 1.32, anchorStepIndex: 6, anchorY: 1.32, lockedUntilRelease: false, candIndex: 6, candTimer: 0 };
+  let sawFall = false;
+  for (let i = 0; i < 60; i++) {
+    stepGymCharacter(edge, right, 1 / 60);
+    evaluateGymPose(edge, pose);
+    applyPerFootStepIK(edge, pose, 1 / 60);
+    if (!edge.grounded && edge.y < 1.3) {
+      sawFall = true;
+      assert.equal(edge.leftSupport.stepIndex, 0, 'falling off stair edge must clear leftSupport immediately');
+      assert.equal(edge.rightSupport.stepIndex, 0, 'falling off stair edge must clear rightSupport immediately');
+      assert.equal(edge.stairPelvisShiftY, 0, 'falling off stair edge must zero stairPelvisShiftY');
+    }
+  }
+  assert.equal(sawFall, true, 'walking past step 6 side edge must drop with real gravity');
+  assert.equal(edge.y, 0, 'edge drop must land cleanly on floor y=0');
+  assert.equal(edge.leftStepIndex, 0);
+  assert.equal(edge.rightStepIndex, 0);
+
+  // 4. Stale 6/6 injected on flat floor in IDLE must be purged immediately on next frame
+  const stale = createInitialGymCharacter();
+  stale.x = 0;
+  stale.z = 2.0;
+  stale.y = 0;
+  stale.groundY = 0;
+  stale.grounded = true;
+  stale.state = 'IDLE';
+  stale.leftSupport = { stepIndex: 6, stepY: 1.32, anchorStepIndex: 6, anchorY: 1.32, lockedUntilRelease: true, candIndex: 6, candTimer: 0 };
+  stale.rightSupport = { stepIndex: 6, stepY: 1.32, anchorStepIndex: 6, anchorY: 1.32, lockedUntilRelease: true, candIndex: 6, candTimer: 0 };
+  stale.stairPelvisShiftY = 0.36;
+  evaluateGymPose(stale, pose);
+  applyPerFootStepIK(stale, pose, 1 / 60);
+  assert.equal(stale.leftStepIndex, 0, 'stale 6/6 on floor must reset leftStepIndex to 0');
+  assert.equal(stale.rightStepIndex, 0, 'stale 6/6 on floor must reset rightStepIndex to 0');
+  assert.equal(stale.stairPelvisShiftY, 0, 'stale stairPelvisShiftY on floor must reset to 0');
+
+  // 5. Out-of-bounds XZ foot hanging outside Step 1 drops its StepAnchor to Floor (0m) instead of floating!
+  const oob = createInitialGymCharacter();
+  oob.x = 5.42; // left foot overhanging outside minX=5.5, right foot still inside Step 1
+  oob.z = -1.08;
+  oob.y = 0.22;
+  oob.groundY = 0.22;
+  oob.grounded = true;
+  oob.state = 'IDLE';
+  oob.yaw = Math.PI;
+  oob.leftSupport = { stepIndex: 1, stepY: 0.22, anchorStepIndex: 1, anchorY: 0.22, lockedUntilRelease: true, candIndex: 1, candTimer: 0 };
+  oob.rightSupport = { stepIndex: 1, stepY: 0.22, anchorStepIndex: 1, anchorY: 0.22, lockedUntilRelease: false, candIndex: 1, candTimer: 0 };
+  evaluateGymPose(oob, pose);
+  applyPerFootStepIK(oob, pose, 1 / 60, undefined, { lx: 5.32, lz: -1.08, rx: 5.56, rz: -1.08 });
+  assert.equal(oob.leftSupport.anchorStepIndex, 0, 'out-of-bounds left foot must release anchor to Floor (0)');
+  assert.equal(oob.leftSupport.anchorY, 0);
+  assert.equal(oob.rightSupport.anchorStepIndex, 1, 'in-bounds right foot must retain Step 1 anchor');
+  assert.equal(oob.rightSupport.anchorY, 0.22);
+});
+
+test('KICK runs 5-hit open-hip cross-body sweep combo (ROUND_L -> ROUND_R -> ROUND_L -> SPIN_R -> SPIN_L) with bent knee, pointed instep, mirror symmetry, yaw wrap, and realistic bag reach', () => {
+  assert.deepEqual(KICK_COMBO_SEQUENCE, [
+    'KICK_ROUND_L',
+    'KICK_ROUND_R',
+    'KICK_ROUND_L',
+    'KICK_SPIN_R',
+    'KICK_SPIN_L',
+  ]);
+  assert.ok(
+    KICK_COMBO_WINDOW >= 0.45 && KICK_COMBO_WINDOW <= 0.65,
+    `KICK_COMBO_WINDOW should be ~0.45–0.65s, got ${KICK_COMBO_WINDOW}`
+  );
+
+  const sim = createInitialGymCharacter();
+  const pose = createZeroGymPose();
+  const supportSoleY = (p: ReturnType<typeof createZeroGymPose>, side: 'LEFT' | 'RIGHT'): number => {
+    const hipX = side === 'LEFT' ? p.leftHipX : p.rightHipX;
+    const kneeX = side === 'LEFT' ? p.leftKneeX : p.rightKneeX;
+    const footX = side === 'LEFT' ? p.leftFootX : p.rightFootX;
+    const a1 = p.hipsPitch + hipX;
+    const a2 = a1 + kneeX;
+    const a3 = a2 + footX;
+    const drop = 0.02 + 0.44 * Math.cos(a1) + 0.42 * Math.cos(a2) + 0.060 * Math.cos(a3);
+    return 0.94 + p.hipsY - drop;
+  };
+
+  const seenMoves: string[] = [];
+  const spinPeaks: Record<string, number> = {};
+
+  for (let idx = 0; idx < KICK_COMBO_SEQUENCE.length; idx++) {
+    const expected: (typeof KICK_COMBO_SEQUENCE)[number] = KICK_COMBO_SEQUENCE[idx];
+    const isLeftKick: boolean = expected === 'KICK_ROUND_L' || expected === 'KICK_SPIN_L';
+    const supportSide: 'LEFT' | 'RIGHT' = isLeftKick ? 'RIGHT' : 'LEFT';
+
+    assert.equal(requestGymAttack(sim, 'KICK'), true, `request KICK #${idx + 1}`);
+    assert.equal(sim.state, 'KICK');
+    assert.equal(sim.kickMove, expected);
+    seenMoves.push(sim.kickMove);
+
+    let maxAbsYaw = 0;
+    let hitAbsYaw = 0;
+    let maxHipOpen = 0;
+    let maxChamberKnee = 0;
+    let hitKneeFlex = 0;
+    let hitFootInstep = 0;
+    let sawGuard = false;
+    let sawHoldPhase = false;
+    let hitCrossYawSign = 0;
+    const startX = sim.x;
+    const startZ = sim.z;
+    let guard = 0;
+    while (sim.punchTimer > 0 && guard++ < 80) {
+      stepGymCharacter(sim, idleInput, 0.016);
+      evaluateGymPose(sim, pose);
+      if (sim.attackPhase === 'hold') sawHoldPhase = true;
+      const kickHipZ = isLeftKick ? pose.leftHipZ : pose.rightHipZ;
+      const kickKneeX = isLeftKick ? pose.leftKneeX : pose.rightKneeX;
+      const kickFootX = isLeftKick ? pose.leftFootX : pose.rightFootX;
+      const kickHipY = isLeftKick ? pose.leftHipY : pose.rightHipY;
+      maxHipOpen = Math.max(maxHipOpen, isLeftKick ? kickHipZ : -kickHipZ);
+      maxChamberKnee = Math.max(maxChamberKnee, kickKneeX);
+
+      if (sim.punchHitEvent) {
+        hitAbsYaw = Math.abs(pose.hipsYaw);
+        hitKneeFlex = kickKneeX;
+        hitFootInstep = kickFootX;
+        hitCrossYawSign = Math.sign(kickHipY); // LEFT kick sweeps -Y, RIGHT kick sweeps +Y
+      }
+      const sY = supportSoleY(pose, supportSide);
+      assert.ok(
+        sY >= -0.01 && sY <= 0.02,
+        `${expected} standing ${supportSide} sole must stay grounded, got ${sY.toFixed(4)}m`
+      );
+      maxAbsYaw = Math.max(maxAbsYaw, Math.abs(pose.hipsYaw));
+      // Lead/guard arm stays tucked (never T-pose)
+      if (pose.leftElbowX < -1.5 || pose.rightElbowX < -1.5) {
+        sawGuard = true;
+      }
+    }
+    const forwardDrive = Math.hypot(sim.x - startX, sim.z - startZ);
+    const isSpinMove = expected === 'KICK_SPIN_R' || expected === 'KICK_SPIN_L';
+    assert.ok(
+      forwardDrive >= (isSpinMove ? 0.12 : 0.05),
+      `${expected} must transfer body mass forward into strike, got ${forwardDrive.toFixed(3)}m`
+    );
+    assert.equal(sawHoldPhase, true, `${expected} must include brief impact micro-hold phase`);
+    assert.ok(
+      maxHipOpen >= 0.48 && maxHipOpen <= 0.70,
+      `${expected} thigh abduction must stay natural (~30°–40°, no split/"V"), got ${maxHipOpen.toFixed(2)} rad`
+    );
+    assert.ok(maxChamberKnee > 1.2, `${expected} must chamber with bent knee (>1.2 rad), got ${maxChamberKnee.toFixed(2)}`);
+    assert.ok(
+      hitKneeFlex >= 0.05 && hitKneeFlex <= 0.25 && maxChamberKnee - hitKneeFlex > 1.15,
+      `${expected} must snap knee forcefully into near-full extension at impact (chamber=${maxChamberKnee.toFixed(2)}, hit=${hitKneeFlex.toFixed(2)})`
+    );
+    assert.ok(hitFootInstep > 0.45, `${expected} must point instep/toes along sweep arc (got ${hitFootInstep.toFixed(2)})`);
+    assert.equal(hitCrossYawSign, isLeftKick ? -1 : 1, `${expected} must rotate hip inward across midline at impact`);
+    assert.equal(sawGuard, true, `${expected} must hold defensive guard arm (non-T-pose)`);
+    assert.ok(
+      sim.kickComboWindow >= 0.45 && sim.kickComboWindow <= 0.65,
+      `${expected} must open ~0.45–0.65s chaining window (got ${sim.kickComboWindow.toFixed(3)})`
+    );
+    if (isSpinMove) {
+      spinPeaks[expected] = maxAbsYaw;
+      assert.ok(
+        hitAbsYaw > 5.0 && hitAbsYaw < 6.2,
+        `${expected} must spin through roundhouse sweep facing at impact peak, got ${hitAbsYaw.toFixed(2)} rad`
+      );
+    }
+  }
+
+  // Verify stronger dummy recoil on spin kicks than normal punches
+  const dPunch = createInitialDummy();
+  const dSpin = createInitialDummy();
+  triggerDummyHit(dPunch, dPunch.x, dPunch.z + 1.2, 1.0);
+  triggerDummyHit(dSpin, dSpin.x, dSpin.z + 1.2, 1.55);
+  stepDummy(dPunch, 0.09);
+  stepDummy(dSpin, 0.09);
+  assert.ok(dSpin.angle > dPunch.angle + 0.1, `spin kick must recoil dummy harder (${dSpin.angle.toFixed(2)} vs ${dPunch.angle.toFixed(2)})`);
+
+  assert.deepEqual(seenMoves, [...KICK_COMBO_SEQUENCE]);
+  assert.ok(spinPeaks.KICK_SPIN_R > 5.8, `KICK_SPIN_R must execute full CW ~2pi spin, got ${spinPeaks.KICK_SPIN_R.toFixed(2)}`);
+  assert.ok(spinPeaks.KICK_SPIN_L > 5.8, `KICK_SPIN_L must execute full CCW ~2pi spin, got ${spinPeaks.KICK_SPIN_L.toFixed(2)}`);
+
+  // Exact mirror symmetry + ~60%-75% spine/chest coupling + head compensation between ROUND_L and ROUND_R
+  const simL = createInitialGymCharacter();
+  const simR = createInitialGymCharacter();
+  const pL = createZeroGymPose();
+  const pR = createZeroGymPose();
+  requestGymAttack(simL, 'KICK', undefined, 'KICK_ROUND_L');
+  requestGymAttack(simR, 'KICK', undefined, 'KICK_ROUND_R');
+  for (let i = 0; i < 16; i++) {
+    stepGymCharacter(simL, idleInput, 0.016);
+    stepGymCharacter(simR, idleInput, 0.016);
+  }
+  evaluateGymPose(simL, pL);
+  evaluateGymPose(simR, pR);
+  const torsoRatioL = (pL.spineYaw + pL.chestYaw) / pL.hipsYaw;
+  const torsoRatioR = (pR.spineYaw + pR.chestYaw) / pR.hipsYaw;
+  assert.ok(
+    torsoRatioL >= 0.60 && torsoRatioL <= 0.75 && torsoRatioR >= 0.60 && torsoRatioR <= 0.75,
+    `spine+chest must couple to ~60%-75% of hipsYaw, got L=${torsoRatioL.toFixed(2)} R=${torsoRatioR.toFixed(2)}`
+  );
+  assert.equal(Math.sign(pL.headYaw), -Math.sign(pL.hipsYaw), 'headYaw must counter-rotate toward front/target');
+  assert.equal(Math.sign(pR.headYaw), -Math.sign(pR.hipsYaw), 'headYaw must counter-rotate toward front/target');
+  assert.ok(Math.abs(pL.hipsYaw + pR.hipsYaw) < 1e-5, 'ROUND_L and ROUND_R hipsYaw must mirror exactly');
+  assert.ok(Math.abs(pL.leftHipZ + pR.rightHipZ) < 1e-5, 'ROUND_L and ROUND_R abduction must mirror exactly');
+  assert.ok(Math.abs(pL.leftHipY + pR.rightHipY) < 1e-5, 'ROUND_L and ROUND_R hipY sweep must mirror exactly');
+  assert.ok(Math.abs(pL.leftFootZ + pR.rightFootZ) < 1e-5, 'ROUND_L and ROUND_R ankle roll must mirror exactly');
+
+  // Expired window resets cleanly to KICK_ROUND_L
+  for (let i = 0; i < 60; i++) stepGymCharacter(sim, idleInput, 0.016);
+  assert.equal(sim.kickComboWindow, 0);
+  assert.equal(sim.state, 'IDLE');
+  assert.equal(requestGymAttack(sim, 'KICK'), true);
+  assert.equal(sim.kickMove, 'KICK_ROUND_L');
+  for (let i = 0; i < 80; i++) stepGymCharacter(sim, idleInput, 0.016);
+
+  // Mid-strike queued tap chains cleanly into KICK_ROUND_R
+  assert.equal(requestGymAttack(sim, 'KICK'), true);
+  assert.equal(sim.kickMove, 'KICK_ROUND_L');
+  for (let i = 0; i < 14; i++) stepGymCharacter(sim, idleInput, 0.016);
+  assert.equal(requestGymAttack(sim, 'KICK'), true, 'tap during active kick queues next hit');
+  for (let i = 0; i < 20; i++) stepGymCharacter(sim, idleInput, 0.016);
+  assert.equal(sim.kickMove, 'KICK_ROUND_R', 'queued tap must auto-chain into KICK_ROUND_R');
+  for (let i = 0; i < 80; i++) stepGymCharacter(sim, idleInput, 0.016);
+
+  // Direct spin-kick toggle alternates KICK_SPIN_R <-> KICK_SPIN_L and explicit side overrides
+  const spinSim = createInitialGymCharacter();
+  assert.equal(requestSpinKick(spinSim), true);
+  assert.equal(spinSim.kickMove, 'KICK_SPIN_R');
+  // Test dampGymPose shortest-arc wrap after spin (no backward unwind > pi!)
+  const curSpin = createZeroGymPose();
+  const targetIdle = createZeroGymPose();
+  curSpin.hipsYaw = -Math.PI * 1.9;
+  targetIdle.hipsYaw = 0;
+  dampGymPose(curSpin, targetIdle, 1 / 60, false, false);
+  assert.ok(
+    Math.abs(curSpin.hipsYaw) < 0.5,
+    `dampGymPose must wrap spin hipsYaw via shortest arc, got ${curSpin.hipsYaw.toFixed(3)}`
+  );
+
+  for (let i = 0; i < 80; i++) stepGymCharacter(spinSim, idleInput, 0.016);
+  assert.equal(requestSpinKick(spinSim), true);
+  assert.equal(spinSim.kickMove, 'KICK_SPIN_L');
+  for (let i = 0; i < 80; i++) stepGymCharacter(spinSim, idleInput, 0.016);
+  assert.equal(requestSpinKick(spinSim, 'R'), true);
+  assert.equal(spinSim.kickMove, 'KICK_SPIN_R');
+
+  // Punching bag reach & frontal cone checks (spin kicks > punch reach, no rear/long-range hits)
+  assert.ok(
+    KICK_BAG_REACH.KICK_SPIN_R > PUNCH_BAG_REACH.CROSS &&
+      KICK_BAG_REACH.KICK_SPIN_L > PUNCH_BAG_REACH.CROSS,
+    'Spin kicks must have slightly longer reach than punches'
+  );
+  const dummy = createInitialDummy();
+  const hitter = createInitialGymCharacter();
+  hitter.attackMode = 'KICK';
+  hitter.kickMove = 'KICK_SPIN_R';
+  hitter.x = dummy.x;
+  hitter.yaw = Math.PI; // facing -Z toward dummy at z = dummy.z
+  hitter.z = dummy.z + GYM_PROPS.dummy.bagRadius + 0.25 + 1.08;
+  assert.equal(computeDummyHitCheck(hitter, dummy).hit, true, 'spin kick hits bag inside reach & frontal cone');
+
+  // Too far away misses
+  hitter.z = dummy.z + 3.0;
+  assert.equal(computeDummyHitCheck(hitter, dummy).hit, false, 'kick out of reach must miss');
+
+  // Facing away (from behind) misses even up close
+  hitter.z = dummy.z + GYM_PROPS.dummy.bagRadius + 0.7;
+  hitter.yaw = 0; // facing +Z away from dummy
+  assert.equal(computeDummyHitCheck(hitter, dummy).hit, false, 'kick facing away must NOT hit bag');
+});
+
+test('CROUCH_IDLE, 4-way crouch walk, CROUCH_EXIT, ceiling block, baseball SLIDE, and SLIDE_EXIT maintain realistic biomechanics and cooldown', () => {
+  const dt = 1 / 60;
+  const sim = createInitialGymCharacter();
+  sim.z = 8.0;
+  const pose = createZeroGymPose();
+
+  // 1. IDLE -> CROUCH_IDLE (52-58% standing height, staggered open base, asymmetric knees, rear metatarsal)
+  stepGymCharacter(sim, { ...idleInput, crouchHeld: true, crouchJustPressed: true }, dt);
+  for (let i = 0; i < 30; i++) {
+    stepGymCharacter(sim, { ...idleInput, crouchHeld: true }, dt);
+  }
+  assert.equal(sim.state, 'CROUCH_IDLE');
+  assert.equal(sim.crouching, true);
+  assert.equal(sim.colliderHeight, GYM_PHYSICS.crouchHeight);
+  evaluateGymPose(sim, pose);
+  const hipsWorldY = 0.94 + pose.hipsY;
+  assert.ok(
+    hipsWorldY >= 0.94 * 0.51 && hipsWorldY <= 0.94 * 0.59,
+    `CROUCH_IDLE hips.y should sit at ~52-58% standing height, got ${hipsWorldY.toFixed(3)}`
+  );
+  assert.ok(pose.hipsZ < -0.03, `CROUCH_IDLE must shift pelvis slightly backward, got hipsZ=${pose.hipsZ.toFixed(3)}`);
+  assert.ok(
+    pose.leftHipZ >= 0.19 && pose.rightHipZ <= -0.19,
+    `CROUCH_IDLE must keep shoulder-width open feet, got Lz=${pose.leftHipZ.toFixed(2)} Rz=${pose.rightHipZ.toFixed(2)}`
+  );
+  const lKneeDeg = (pose.leftKneeX * 180) / Math.PI;
+  const rKneeDeg = (pose.rightKneeX * 180) / Math.PI;
+  assert.ok(
+    lKneeDeg >= 95 && lKneeDeg <= 126 && rKneeDeg >= 95 && rKneeDeg <= 128 && rKneeDeg > lKneeDeg + 4,
+    `CROUCH_IDLE knees must be deep and asymmetric (rear lower), got L=${lKneeDeg.toFixed(1)}° R=${rKneeDeg.toFixed(1)}°`
+  );
+  assert.ok(pose.rightToeX < -0.4, `CROUCH_IDLE rear foot must dorsiflex on metatarsal, got rightToeX=${pose.rightToeX.toFixed(2)}`);
+  const torsoDeg = ((pose.hipsPitch + pose.spinePitch + pose.chestPitch) * 180) / Math.PI;
+  assert.ok(torsoDeg >= 22 && torsoDeg <= 31, `CROUCH_IDLE torso lean should be ~22-30°, got ${torsoDeg.toFixed(1)}°`);
+  assert.ok(pose.leftElbowX <= -1.85 && pose.rightElbowX <= -1.85, 'CROUCH_IDLE arms stay in compact guard');
+
+  // 1b. Camera yaw is completely decoupled from mannequin yaw in CROUCH_IDLE (free 360° orbit to inspect face)
+  const initialCrouchYaw = sim.yaw;
+  for (const testCamYaw of [Math.PI * 0.5, Math.PI, -Math.PI * 0.5, 0]) {
+    for (let i = 0; i < 12; i++) {
+      stepGymCharacter(sim, { ...idleInput, crouchHeld: true, cameraYaw: testCamYaw }, dt);
+    }
+    assert.ok(
+      Math.abs(Math.atan2(Math.sin(sim.yaw - initialCrouchYaw), Math.cos(sim.yaw - initialCrouchYaw))) < 0.001,
+      `CROUCH_IDLE must keep yaw decoupled from cameraYaw=${testCamYaw.toFixed(2)}, got ${sim.yaw.toFixed(3)}`
+    );
+  }
+
+  // 2. 4-way directional crouch blend space (FWD, BWD, STRAFE_L, STRAFE_R) with <=0.02m bob & alternating L/R strafe
+  for (const [label, mx, my] of [
+    ['CROUCH_WALK_FWD', 0, 1],
+    ['CROUCH_WALK_BWD', 0, -1],
+    ['CROUCH_STRAFE_L', -1, 0],
+    ['CROUCH_STRAFE_R', 1, 0],
+  ] as const) {
+    const dSim = createInitialGymCharacter();
+    dSim.z = 8.0;
+    stepGymCharacter(dSim, { ...idleInput, crouchHeld: true, crouchJustPressed: true }, dt);
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let minHipsX = Infinity;
+    let maxHipsX = -Infinity;
+    let minLeadAbd = Infinity;
+    let maxLeadAbd = -Infinity;
+    let minLKnee = Infinity;
+    let maxLKnee = -Infinity;
+    let minRKnee = Infinity;
+    let maxRKnee = -Infinity;
+    let sawCounterRoll = false;
+    const stepSides: Array<'L' | 'R'> = [];
+    for (let i = 0; i < 65; i++) {
+      stepGymCharacter(dSim, { ...idleInput, moveX: mx, moveY: my, crouchHeld: true }, dt);
+      evaluateGymPose(dSim, pose);
+      if (i >= 18) {
+        minY = Math.min(minY, pose.hipsY);
+        maxY = Math.max(maxY, pose.hipsY);
+        minHipsX = Math.min(minHipsX, pose.hipsX);
+        maxHipsX = Math.max(maxHipsX, pose.hipsX);
+        minLKnee = Math.min(minLKnee, pose.leftKneeX);
+        maxLKnee = Math.max(maxLKnee, pose.leftKneeX);
+        minRKnee = Math.min(minRKnee, pose.rightKneeX);
+        maxRKnee = Math.max(maxRKnee, pose.rightKneeX);
+        if (stepSides[stepSides.length - 1] !== dSim.crouchStepSide) {
+          stepSides.push(dSim.crouchStepSide);
+        }
+        if (label === 'CROUCH_STRAFE_L') {
+          minLeadAbd = Math.min(minLeadAbd, pose.leftHipZ);
+          maxLeadAbd = Math.max(maxLeadAbd, pose.leftHipZ);
+          if (Math.abs(pose.hipsRoll) > 0.01 && Math.sign(pose.spineRoll) === -Math.sign(pose.hipsRoll)) {
+            sawCounterRoll = true;
+          }
+        } else if (label === 'CROUCH_STRAFE_R') {
+          minLeadAbd = Math.min(minLeadAbd, Math.abs(pose.rightHipZ));
+          maxLeadAbd = Math.max(maxLeadAbd, Math.abs(pose.rightHipZ));
+          if (Math.abs(pose.hipsRoll) > 0.01 && Math.sign(pose.spineRoll) === -Math.sign(pose.hipsRoll)) {
+            sawCounterRoll = true;
+          }
+        }
+      }
+      assert.ok(
+        dSim.horizontalSpeed <= GYM_PHYSICS.crouchSpeed + 0.05,
+        `${label} speed must not exceed crouchSpeed`
+      );
+    }
+    assert.equal(dSim.state, 'CROUCH_WALK', `${label} should be in CROUCH_WALK`);
+    assert.equal(dSim.crouchDirLabel, label, `expected sub-state ${label}, got ${dSim.crouchDirLabel}`);
+    assert.ok(
+      maxY - minY <= 0.02,
+      `${label} vertical bob must stay <= 0.02m, got ${(maxY - minY).toFixed(4)}m`
+    );
+    if (label === 'CROUCH_STRAFE_L' || label === 'CROUCH_STRAFE_R') {
+      assert.ok(
+        stepSides.length >= 3,
+        `${label} must alternate L/R steps across cycle, got ${stepSides.join('->')}`
+      );
+      assert.ok(
+        stepSides.includes('L') && stepSides.includes('R'),
+        `${label} must alternate both L and R steps`
+      );
+      assert.ok(
+        maxLeadAbd - minLeadAbd >= 0.18,
+        `${label} must actively step and open lead leg laterally (range=${(maxLeadAbd - minLeadAbd).toFixed(3)})`
+      );
+      assert.ok(
+        maxHipsX - minHipsX >= 0.1 && maxHipsX - minHipsX <= 0.19,
+        `${label} must transfer hipsX ±0.05-0.09m across stride (range=${(maxHipsX - minHipsX).toFixed(3)})`
+      );
+      assert.ok(
+        maxLKnee - minLKnee >= 0.18 && maxRKnee - minRKnee >= 0.18,
+        `${label} must show lively knee flexion/extension on both legs (L=${(maxLKnee - minLKnee).toFixed(2)}, R=${(maxRKnee - minRKnee).toFixed(2)})`
+      );
+      assert.equal(sawCounterRoll, true, `${label} must counter-roll spine/chest against hipsRoll`);
+    } else {
+      assert.ok(
+        pose.leftHipZ >= 0.17 && pose.rightHipZ <= -0.17,
+        `${label} must maintain open shoulder-width stance`
+      );
+    }
+  }
+
+  // 3. Overhead ceiling blocks standing up until clearance opens; release triggers leg-first CROUCH_EXIT
+  const lowCeiling: readonly OverheadBox[] = [
+    {
+      id: 'low_beam',
+      minX: sim.x - 1.5,
+      maxX: sim.x + 1.5,
+      minY: 1.3,
+      maxY: 2.2,
+      minZ: sim.z - 1.5,
+      maxZ: sim.z + 1.5,
+    },
+  ];
+  assert.equal(hasOverheadClearance(sim, lowCeiling), false, 'low beam blocks standing');
+  stepGymCharacter(sim, { ...idleInput, crouchHeld: false }, dt, lowCeiling);
+  assert.equal(sim.crouching, true, 'must stay crouched under low beam');
+  assert.equal(sim.crouchBlockedByCeiling, true);
+  assert.equal(sim.colliderHeight, GYM_PHYSICS.crouchHeight);
+
+  // Clear ceiling -> CROUCH_EXIT extends legs slightly before torso, then settles cleanly at IDLE
+  stepGymCharacter(sim, { ...idleInput, crouchHeld: false }, dt, []);
+  assert.equal(sim.state, 'CROUCH_EXIT');
+  for (let i = 0; i < 6; i++) stepGymCharacter(sim, { ...idleInput, crouchHeld: false }, dt, []);
+  evaluateGymPose(sim, pose);
+  const midExitHipsRatio = Math.abs(pose.hipsY) / 0.42;
+  const midExitTorsoRatio = (pose.hipsPitch + pose.spinePitch + pose.chestPitch) / 0.47;
+  assert.ok(
+    midExitHipsRatio < midExitTorsoRatio,
+    `CROUCH_EXIT must extend legs before torso unfolds (hipsRem=${midExitHipsRatio.toFixed(2)} torsoRem=${midExitTorsoRatio.toFixed(2)})`
+  );
+  for (let i = 0; i < 25; i++) {
+    stepGymCharacter(sim, { ...idleInput, crouchHeld: false }, dt, []);
+  }
+  assert.equal(sim.state, 'IDLE');
+  assert.equal(sim.colliderHeight, GYM_PHYSICS.standingHeight);
+  evaluateGymPose(sim, pose);
+  assert.ok(pose.hipsY >= 0, `IDLE must have zero residual crouch drop, got ${pose.hipsY.toFixed(4)}`);
+
+  // 4. SPRINT -> SLIDE (baseball figure-4) -> SLIDE_EXIT -> JOG/STAND & cooldown
+  const slideSim = createInitialGymCharacter();
+  slideSim.x = 0;
+  slideSim.z = 10.0;
+  for (let i = 0; i < 45; i++) {
+    stepGymCharacter(slideSim, { ...idleInput, moveY: 1, sprint: true }, dt);
+  }
+  assert.equal(slideSim.state, 'SPRINT');
+
+  stepGymCharacter(
+    slideSim,
+    { ...idleInput, moveY: 1, sprint: true, crouchHeld: false, crouchJustPressed: true },
+    dt
+  );
+  assert.equal(slideSim.state, 'SLIDE');
+  assert.equal(slideSim.colliderHeight, GYM_PHYSICS.slideHeight);
+  const peakSlideSpeed = slideSim.horizontalSpeed;
+  assert.ok(peakSlideSpeed >= GYM_PHYSICS.sprintSpeed * 0.98, 'SLIDE starts with sprint impulse');
+
+  for (let i = 0; i < 18; i++) {
+    stepGymCharacter(slideSim, { ...idleInput, moveY: 1, sprint: true }, dt);
+  }
+  assert.equal(slideSim.state, 'SLIDE');
+  assert.ok(slideSim.horizontalSpeed < peakSlideSpeed, 'SLIDE friction decays speed');
+  evaluateGymPose(slideSim, pose);
+  assert.ok(pose.hipsY < -0.5, `SLIDE hips must sit very low, got ${pose.hipsY.toFixed(3)}`);
+  const pelvisYawDeg = Math.abs((pose.hipsYaw * 180) / Math.PI);
+  assert.ok(pelvisYawDeg >= 25 && pelvisYawDeg <= 40, `SLIDE pelvis yaw expected 25-40°, got ${pelvisYawDeg.toFixed(1)}°`);
+  const slideReclineDeg = Math.abs(((pose.hipsPitch + pose.spinePitch + pose.chestPitch) * 180) / Math.PI);
+  assert.ok(slideReclineDeg >= 30 && slideReclineDeg <= 42, `SLIDE torso recline expected 30-42°, got ${slideReclineDeg.toFixed(1)}°`);
+  const leadKneeDeg = ((slideSim.slideLeadLeft ? pose.leftKneeX : pose.rightKneeX) * 180) / Math.PI;
+  const trailKneeDeg = ((slideSim.slideLeadLeft ? pose.rightKneeX : pose.leftKneeX) * 180) / Math.PI;
+  assert.ok(leadKneeDeg >= 8 && leadKneeDeg <= 18, `SLIDE lead knee micro-bend expected ~12°, got ${leadKneeDeg.toFixed(1)}°`);
+  assert.ok(trailKneeDeg >= 88, `SLIDE trail leg must tuck in figure-4, got ${trailKneeDeg.toFixed(1)}°`);
+
+  // Slide finishes -> enters SLIDE_EXIT cleanly before restoring standing height
+  let sawSlideExit = false;
+  for (let i = 0; i < 40; i++) {
+    stepGymCharacter(slideSim, { ...idleInput, moveY: 1, sprint: true }, dt);
+    if (slideSim.state === 'SLIDE_EXIT') sawSlideExit = true;
+  }
+  assert.equal(sawSlideExit, true, 'must transition through SLIDE_EXIT');
+  assert.equal(slideSim.slideTimer, 0);
+  assert.equal(slideSim.slideExitTimer, 0);
+  assert.equal(slideSim.colliderHeight, GYM_PHYSICS.standingHeight);
+
+  // SLIDE_EXIT holding crouch lands in CROUCH_IDLE
+  const slideCrouch = createInitialGymCharacter();
+  slideCrouch.z = 10.0;
+  for (let i = 0; i < 45; i++) {
+    stepGymCharacter(slideCrouch, { ...idleInput, moveY: 1, sprint: true }, dt);
+  }
+  stepGymCharacter(
+    slideCrouch,
+    { ...idleInput, moveY: 1, sprint: true, crouchHeld: true, crouchJustPressed: true },
+    dt
+  );
+  for (let i = 0; i < 60; i++) {
+    stepGymCharacter(slideCrouch, { ...idleInput, moveY: 0, sprint: false, crouchHeld: true }, dt);
+  }
+  assert.equal(slideCrouch.crouching, true, 'holding crouch through SLIDE_EXIT must land in CROUCH_IDLE');
+  assert.equal(slideCrouch.colliderHeight, GYM_PHYSICS.crouchHeight);
 });
 
 
