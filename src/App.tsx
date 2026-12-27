@@ -26,6 +26,43 @@ const INITIAL_HUD: GymHudSnapshot = {
   rightDriftX: 0,
   leftStepIndex: 0,
   rightStepIndex: 0,
+  hp: 100,
+  maxHp: 100,
+  dead: false,
+  staggered: false,
+  lastFallDistance: 0,
+  lastFallDamage: 0,
+  lastFallSeverity: 0,
+  lastFallDamageRatio: 0,
+  deaths: 0,
+  npcName: 'Mateo',
+  npcRole: 'GUARD',
+  npcRoutinePhase: 'ROAM',
+  npcEnergy: 90,
+  npcSocial: 58,
+  npcBoredom: 32,
+  npcAiState: 'IDLE',
+  npcBehaviorMode: 'AUTO',
+  npcCombatPhase: 'NONE',
+  npcAttackType: 'PUNCH',
+  npcFear: 0,
+  npcAnger: 0,
+  npcTrust: 50,
+  npcHp: 100,
+  npcMaxHp: 100,
+  npcNear: false,
+  npcJumping: false,
+  npcKnockedOut: false,
+  npcDialogOpen: false,
+  npcDialogText: '',
+  npcLineToast: '',
+  lockedNpcId: null,
+  lockedNpcName: '',
+  lockedNpcDistance: 0,
+  npcCount: 3,
+  npcChatSpeaker: '',
+  npcChatText: '',
+  farmHarvestCount: 0,
 };
 
 export function App() {
@@ -76,7 +113,7 @@ export function App() {
 
   return (
     <main
-      className="relative h-dvh w-screen overflow-hidden bg-[#cfd8e3] select-none touch-none"
+      className="relative h-[100dvh] w-[100vw] overflow-hidden bg-[#cfd8e3] select-none touch-none"
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
@@ -96,6 +133,9 @@ export function App() {
         onClimb={() => sceneRef.current?.triggerClimb()}
         onLedgeClimbUp={() => sceneRef.current?.triggerLedgeClimbUp()}
         onLedgeDrop={() => sceneRef.current?.triggerLedgeDrop()}
+        onNpcTalk={() => sceneRef.current?.triggerNpcTalk()}
+        onNpcDialogClose={() => sceneRef.current?.closeNpcDialog()}
+        onNpcBehaviorModeChange={(mode) => sceneRef.current?.setNpcBehaviorMode(mode)}
         onReset={() => sceneRef.current?.resetPosition()}
       />
     </main>

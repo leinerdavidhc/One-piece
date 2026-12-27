@@ -67,7 +67,13 @@ function makeLatheProfile(
   return geo;
 }
 
-export function buildUeMannequin(): UeMannequinRig {
+export interface MannequinColorOptions {
+  bodyColor?: number;
+  bodyShadeColor?: number;
+  jointColor?: number;
+}
+
+export function buildUeMannequin(options?: MannequinColorOptions): UeMannequinRig {
   const geometries: THREE.BufferGeometry[] = [];
   const materials: THREE.Material[] = [];
 
@@ -83,21 +89,21 @@ export function buildUeMannequin(): UeMannequinRig {
   // Clean studio mannequin palette: matte light/medium gray body + soft dark metallic joints
   const bodyMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0xc2c8d1,
+      color: options?.bodyColor ?? 0xc2c8d1,
       roughness: 0.72,
       metalness: 0.05,
     })
   );
   const bodyShadeMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0xaab2be,
+      color: options?.bodyShadeColor ?? 0xaab2be,
       roughness: 0.68,
       metalness: 0.08,
     })
   );
   const jointMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x3a414c,
+      color: options?.jointColor ?? 0x3a414c,
       roughness: 0.36,
       metalness: 0.56,
     })
@@ -536,7 +542,7 @@ export function applyUeMannequinPose(rig: UeMannequinRig, pose: GymPose): void {
   rig.spine.rotation.set(pose.spinePitch, pose.spineYaw, pose.spineRoll);
   rig.chest.position.y = CHEST_REST_Y + pose.chestLift;
   rig.chest.rotation.set(pose.chestPitch, pose.chestYaw, pose.chestRoll);
-  rig.head.rotation.set(pose.headPitch, pose.headYaw, 0);
+  rig.head.rotation.set(pose.headPitch, pose.headYaw, pose.headRoll);
 
   rig.leftClavicle.rotation.set(0, 0, pose.leftClavicleZ);
   rig.leftShoulder.position.z = -0.012 + pose.leftShoulderPushZ;

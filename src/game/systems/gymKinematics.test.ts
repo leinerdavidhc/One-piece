@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as THREE from 'three';
+import { applyUeMannequinPose, buildUeMannequin } from '../engine/ueMannequin';
+import { evaluateFallDamage, FALL_MODEL_CONFIG } from './fallDamageModel';
 import {
+  FALL_CONFIG,
   FOOT_SOLE_HEIGHT,
   GYM_PHYSICS,
   GYM_PROPS,
@@ -10,12 +14,14 @@ import {
   KICK_COMBO_WINDOW,
   RUN_CONFIG,
   TORSO_LEAN_RATIOS,
+  TURN_CONFIG,
   PUNCH_BAG_REACH,
   STAIR_FLOOR_SOLE_OFFSET,
   STAIR_SOLE_OFFSET,
   applyPerFootStepIK,
   classifyObstacleJump,
   computeDummyHitCheck,
+  computeFallOutcome,
   computeFullSoleWorld,
   computeStairAscentLead,
   computeStairFootSoleWorldY,
@@ -2084,8 +2090,8 @@ test('CROUCH_IDLE, 4-way crouch walk, CROUCH_EXIT, ceiling block, baseball SLIDE
   evaluateGymPose(sim, pose);
   const hipsWorldY = 0.94 + pose.hipsY;
   assert.ok(
-    hipsWorldY >= 0.94 * 0.51 && hipsWorldY <= 0.94 * 0.59,
-    `CROUCH_IDLE hips.y should sit at ~52-58% standing height, got ${hipsWorldY.toFixed(3)}`
+    hipsWorldY >= 0.39 && hipsWorldY <= 0.46,
+    `CROUCH_IDLE 3-point crouch hips.y should sit low (~0.42m), got ${hipsWorldY.toFixed(3)}`
   );
   assert.ok(pose.hipsZ < -0.03, `CROUCH_IDLE must shift pelvis slightly backward, got hipsZ=${pose.hipsZ.toFixed(3)}`);
   assert.ok(
@@ -2095,13 +2101,16 @@ test('CROUCH_IDLE, 4-way crouch walk, CROUCH_EXIT, ceiling block, baseball SLIDE
   const lKneeDeg = (pose.leftKneeX * 180) / Math.PI;
   const rKneeDeg = (pose.rightKneeX * 180) / Math.PI;
   assert.ok(
-    lKneeDeg >= 95 && lKneeDeg <= 126 && rKneeDeg >= 95 && rKneeDeg <= 128 && rKneeDeg > lKneeDeg + 4,
+    lKneeDeg >= 112 && lKneeDeg <= 136 && rKneeDeg >= 122 && rKneeDeg <= 145 && rKneeDeg > lKneeDeg + 4,
     `CROUCH_IDLE knees must be deep and asymmetric (rear lower), got L=${lKneeDeg.toFixed(1)}° R=${rKneeDeg.toFixed(1)}°`
   );
   assert.ok(pose.rightToeX < -0.4, `CROUCH_IDLE rear foot must dorsiflex on metatarsal, got rightToeX=${pose.rightToeX.toFixed(2)}`);
   const torsoDeg = ((pose.hipsPitch + pose.spinePitch + pose.chestPitch) * 180) / Math.PI;
-  assert.ok(torsoDeg >= 22 && torsoDeg <= 31, `CROUCH_IDLE torso lean should be ~22-30°, got ${torsoDeg.toFixed(1)}°`);
-  assert.ok(pose.leftElbowX <= -1.85 && pose.rightElbowX <= -1.85, 'CROUCH_IDLE arms stay in compact guard');
+  assert.ok(torsoDeg >= 55 && torsoDeg <= 70, `CROUCH_IDLE 3-point torso lean should be ~55–70°, got ${torsoDeg.toFixed(1)}°`);
+  assert.ok(pose.leftShoulderZ >= 0.18 && pose.rightShoulderZ <= -0.22, 'CROUCH_IDLE shoulders stay abducted without chest bunching');
+  assert.ok(pose.leftShoulderY >= 0 && pose.rightShoulderY <= 0, 'CROUCH_IDLE forearms must not rotate inward toward chest');
+  assert.equal(pose.leftHandX, 0, 'CROUCH_IDLE left balance wrist stays aligned');
+  assert.ok(pose.rightHandX < -0.1 && pose.rightHandX > -0.45, `CROUCH_IDLE right support wrist angles onto surface, got ${pose.rightHandX.toFixed(3)}`);
 
   // 1b. Camera yaw is completely decoupled from mannequin yaw in CROUCH_IDLE (free 360° orbit to inspect face)
   const initialCrouchYaw = sim.yaw;
@@ -2153,14 +2162,16 @@ test('CROUCH_IDLE, 4-way crouch walk, CROUCH_EXIT, ceiling block, baseball SLIDE
           stepSides.push(dSim.crouchStepSide);
         }
         if (label === 'CROUCH_STRAFE_L') {
-          minLeadAbd = Math.min(minLeadAbd, pose.leftHipZ);
-          maxLeadAbd = Math.max(maxLeadAbd, pose.leftHipZ);
+          const latOpen = Math.abs(pose.leftHipZ) + Math.abs(pose.leftHipY);
+          minLeadAbd = Math.min(minLeadAbd, latOpen);
+          maxLeadAbd = Math.max(maxLeadAbd, latOpen);
           if (Math.abs(pose.hipsRoll) > 0.01 && Math.sign(pose.spineRoll) === -Math.sign(pose.hipsRoll)) {
             sawCounterRoll = true;
           }
         } else if (label === 'CROUCH_STRAFE_R') {
-          minLeadAbd = Math.min(minLeadAbd, Math.abs(pose.rightHipZ));
-          maxLeadAbd = Math.max(maxLeadAbd, Math.abs(pose.rightHipZ));
+          const latOpen = Math.abs(pose.rightHipZ) + Math.abs(pose.rightHipY);
+          minLeadAbd = Math.min(minLeadAbd, latOpen);
+          maxLeadAbd = Math.max(maxLeadAbd, latOpen);
           if (Math.abs(pose.hipsRoll) > 0.01 && Math.sign(pose.spineRoll) === -Math.sign(pose.hipsRoll)) {
             sawCounterRoll = true;
           }
@@ -2279,6 +2290,53 @@ test('CROUCH_IDLE, 4-way crouch walk, CROUCH_EXIT, ceiling block, baseball SLIDE
   assert.ok(leadKneeDeg >= 8 && leadKneeDeg <= 18, `SLIDE lead knee micro-bend expected ~12°, got ${leadKneeDeg.toFixed(1)}°`);
   assert.ok(trailKneeDeg >= 88, `SLIDE trail leg must tuck in figure-4, got ${trailKneeDeg.toFixed(1)}°`);
 
+  // Verify FK geometry & floor clearance for both lead legs (no V-sprawl, no flailing arm)
+  const slideRig = buildUeMannequin();
+  const savedLead = slideSim.slideLeadLeft;
+  const tmpV = new THREE.Vector3();
+  const tmpBox = new THREE.Box3();
+  for (const leadLeft of [true, false]) {
+    slideSim.slideLeadLeft = leadLeft;
+    evaluateGymPose(slideSim, pose);
+    applyUeMannequinPose(slideRig, pose);
+    slideRig.root.updateMatrixWorld(true);
+
+    const hipsPos = slideRig.hips.getWorldPosition(new THREE.Vector3());
+    const leadFootObj = leadLeft ? slideRig.leftFoot : slideRig.rightFoot;
+    const trailKneeObj = leadLeft ? slideRig.rightKnee : slideRig.leftKnee;
+    const trailFootObj = leadLeft ? slideRig.rightFoot : slideRig.leftFoot;
+    const supHandObj = leadLeft ? slideRig.rightHand : slideRig.leftHand;
+    const oppHandObj = leadLeft ? slideRig.leftHand : slideRig.rightHand;
+
+    const leadFootPos = leadFootObj.getWorldPosition(new THREE.Vector3());
+    const trailKneePos = trailKneeObj.getWorldPosition(new THREE.Vector3());
+    const supHandPos = supHandObj.getWorldPosition(new THREE.Vector3());
+    const oppHandPos = oppHandObj.getWorldPosition(new THREE.Vector3());
+
+    const leadFootMinY = tmpBox.setFromObject(leadFootObj).min.y;
+    const trailFootMinY = tmpBox.setFromObject(trailFootObj).min.y;
+    const supHandMinY = tmpBox.setFromObject(supHandObj).min.y;
+    const tag = leadLeft ? 'lead=L' : 'lead=R';
+
+    assert.ok(Math.abs(leadFootPos.x) <= 0.18, `SLIDE (${tag}) lead foot must track forward, got x=${leadFootPos.x.toFixed(2)}`);
+    assert.ok(leadFootPos.z >= 0.75, `SLIDE (${tag}) lead foot must extend along +Z, got z=${leadFootPos.z.toFixed(2)}`);
+    assert.ok(leadFootMinY >= 0, `SLIDE (${tag}) lead sole must clear ground, got minY=${leadFootMinY.toFixed(3)}`);
+
+    assert.ok(Math.abs(trailKneePos.x) <= 0.42, `SLIDE (${tag}) trail knee must not sprawl in V, got x=${trailKneePos.x.toFixed(2)}`);
+    assert.ok(trailKneePos.z >= 0.18, `SLIDE (${tag}) trail knee must fold forward in figure-4, got z=${trailKneePos.z.toFixed(2)}`);
+    assert.ok(trailKneePos.y <= hipsPos.y + 0.05, `SLIDE (${tag}) trail knee must stay low, got y=${trailKneePos.y.toFixed(2)} vs hips=${hipsPos.y.toFixed(2)}`);
+    assert.ok(trailFootMinY >= 0, `SLIDE (${tag}) trail foot must clear ground, got minY=${trailFootMinY.toFixed(3)}`);
+
+    assert.ok(Math.abs(oppHandPos.x) <= 0.30, `SLIDE (${tag}) guard hand must stay tucked, got x=${oppHandPos.x.toFixed(2)}`);
+    assert.ok(oppHandPos.y <= 0.80, `SLIDE (${tag}) guard hand must not flail high, got y=${oppHandPos.y.toFixed(2)}`);
+    assert.ok(Math.abs(supHandPos.x) <= 0.45 && supHandPos.y <= 0.38, `SLIDE (${tag}) support hand must stay low beside hip, got ${supHandPos.x.toFixed(2)},${supHandPos.y.toFixed(2)}`);
+    assert.ok(supHandMinY >= 0.05, `SLIDE (${tag}) support hand must clear ground, got minY=${supHandMinY.toFixed(3)}`);
+    void tmpV;
+  }
+  slideSim.slideLeadLeft = savedLead;
+  evaluateGymPose(slideSim, pose);
+
+
   // Slide finishes -> enters SLIDE_EXIT cleanly before restoring standing height
   let sawSlideExit = false;
   for (let i = 0; i < 40; i++) {
@@ -2307,5 +2365,713 @@ test('CROUCH_IDLE, 4-way crouch walk, CROUCH_EXIT, ceiling block, baseball SLIDE
   assert.equal(slideCrouch.crouching, true, 'holding crouch through SLIDE_EXIT must land in CROUCH_IDLE');
   assert.equal(slideCrouch.colliderHeight, GYM_PHYSICS.crouchHeight);
 });
+
+test('CROUCH_STRAFE_L and CROUCH_STRAFE_R alternate real stanceLeg (L->R->L->R / R->L->R->L) with planted support foot and full lateral stride', () => {
+  const dt = 1 / 60;
+  const vL = new THREE.Vector3();
+  const vR = new THREE.Vector3();
+  const bL = new THREE.Box3();
+  const bR = new THREE.Box3();
+
+  for (const [label, moveX] of [
+    ['CROUCH_STRAFE_L', -1],
+    ['CROUCH_STRAFE_R', 1],
+  ] as const) {
+    const sim = createInitialGymCharacter();
+    sim.z = 8.0;
+    const rig = buildUeMannequin();
+    const target = createZeroGymPose();
+    const cur = createZeroGymPose();
+
+    stepGymCharacter(sim, { ...idleInput, crouchHeld: true, crouchJustPressed: true }, dt);
+    for (let i = 0; i < 24; i++) {
+      stepGymCharacter(sim, { ...idleInput, crouchHeld: true, moveX }, dt);
+      evaluateGymPose(sim, target);
+      dampGymPose(cur, target, dt, false, false, null, false, false, false, true);
+    }
+
+    let prevLX = 0;
+    let prevRX = 0;
+    let minLocL = Infinity;
+    let maxLocL = -Infinity;
+    let minLocR = Infinity;
+    let maxLocR = -Infinity;
+    let minSoleL = Infinity;
+    let minSoleR = Infinity;
+    let maxLiftL = 0;
+    let maxLiftR = 0;
+    let maxMidStanceSlipL = 0;
+    let maxMidStanceSlipR = 0;
+    let maxSwingSpeedL = 0;
+    let maxSwingSpeedR = 0;
+    let minFootSepX = Infinity;
+    let minKneeSepX = Infinity;
+    let minLeftHipZ = Infinity;
+    let maxRightHipZ = -Infinity;
+    let minLeftHipY = Infinity;
+    let maxRightHipY = -Infinity;
+    let minLeftToeX = Infinity;
+    let maxRightToeX = -Infinity;
+    let minHipsWorldY = Infinity;
+    let maxHipsWorldY = -Infinity;
+    const seq: Array<'L' | 'R'> = [];
+    const vLK = new THREE.Vector3();
+    const vRK = new THREE.Vector3();
+    const qLF = new THREE.Quaternion();
+    const qRF = new THREE.Quaternion();
+    const fDir = new THREE.Vector3();
+
+    for (let i = 0; i < 60; i++) {
+      stepGymCharacter(sim, { ...idleInput, crouchHeld: true, moveX }, dt);
+      evaluateGymPose(sim, target);
+      dampGymPose(cur, target, dt, false, false, null, false, false, false, true);
+
+      // Rig-local knee/foot lane separation & outward toe check (zero valgus pinch!)
+      rig.root.position.set(0, 0, 0);
+      rig.root.rotation.set(0, 0, 0);
+      applyUeMannequinPose(rig, cur);
+      rig.root.updateMatrixWorld(true);
+      rig.leftKnee.getWorldPosition(vLK);
+      rig.rightKnee.getWorldPosition(vRK);
+      rig.leftFoot.getWorldPosition(vL);
+      rig.rightFoot.getWorldPosition(vR);
+      rig.leftFoot.getWorldQuaternion(qLF);
+      rig.rightFoot.getWorldQuaternion(qRF);
+      minKneeSepX = Math.min(minKneeSepX, vLK.x - vRK.x);
+      minFootSepX = Math.min(minFootSepX, vL.x - vR.x);
+      minLeftHipZ = Math.min(minLeftHipZ, cur.leftHipZ);
+      maxRightHipZ = Math.max(maxRightHipZ, cur.rightHipZ);
+      minLeftHipY = Math.min(minLeftHipY, cur.leftHipY);
+      maxRightHipY = Math.max(maxRightHipY, cur.rightHipY);
+      minLeftToeX = Math.min(minLeftToeX, fDir.set(0, 0, 1).applyQuaternion(qLF).x);
+      maxRightToeX = Math.max(maxRightToeX, fDir.set(0, 0, 1).applyQuaternion(qRF).x);
+
+      // World-space slip, stride span, and sole height check
+      rig.root.position.set(sim.x, sim.y, sim.z);
+      rig.root.rotation.set(0, sim.yaw, 0);
+      rig.root.updateMatrixWorld(true);
+      rig.leftFoot.getWorldPosition(vL);
+      rig.rightFoot.getWorldPosition(vR);
+      bL.setFromObject(rig.leftFoot);
+      bR.setFromObject(rig.rightFoot);
+
+      const locL = vL.x - sim.x;
+      const locR = vR.x - sim.x;
+      minLocL = Math.min(minLocL, locL);
+      maxLocL = Math.max(maxLocL, locL);
+      minLocR = Math.min(minLocR, locR);
+      maxLocR = Math.max(maxLocR, locR);
+      minSoleL = Math.min(minSoleL, bL.min.y);
+      minSoleR = Math.min(minSoleR, bR.min.y);
+      maxLiftL = Math.max(maxLiftL, bL.min.y);
+      maxLiftR = Math.max(maxLiftR, bR.min.y);
+      minHipsWorldY = Math.min(minHipsWorldY, 0.94 + cur.hipsY);
+      maxHipsWorldY = Math.max(maxHipsWorldY, 0.94 + cur.hipsY);
+
+      if (seq[seq.length - 1] !== sim.crouchStepSide) {
+        seq.push(sim.crouchStepSide);
+      }
+
+      if (i > 0) {
+        const dLw = Math.abs(vL.x - prevLX);
+        const dRw = Math.abs(vR.x - prevRX);
+        const pNorm = ((sim.gaitPhase % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+        const u = pNorm / (Math.PI * 2);
+        const bt = u < 0.5 ? u * 2 : (u - 0.5) * 2;
+        if (bt > 0.25 && bt < 0.75) {
+          if (sim.crouchStepSide === 'L') {
+            maxSwingSpeedL = Math.max(maxSwingSpeedL, dLw);
+            maxMidStanceSlipR = Math.max(maxMidStanceSlipR, dRw);
+          } else {
+            maxSwingSpeedR = Math.max(maxSwingSpeedR, dRw);
+            maxMidStanceSlipL = Math.max(maxMidStanceSlipL, dLw);
+          }
+        }
+      }
+      prevLX = vL.x;
+      prevRX = vR.x;
+    }
+
+    const spanL = maxLocL - minLocL;
+    const spanR = maxLocR - minLocR;
+    assert.ok(spanL >= 0.16 && spanR >= 0.16, `${label} both feet must travel full lateral stride (L=${spanL.toFixed(3)}, R=${spanR.toFixed(3)})`);
+    assert.ok(Math.abs(spanL - spanR) <= 0.03, `${label} L/R stride spans must stay balanced (L=${spanL.toFixed(3)}, R=${spanR.toFixed(3)})`);
+    assert.ok(maxMidStanceSlipL <= 0.015 && maxMidStanceSlipR <= 0.015, `${label} planted stance foot must hold world ground (slip L=${maxMidStanceSlipL.toFixed(4)}, R=${maxMidStanceSlipR.toFixed(4)})`);
+    assert.ok(maxSwingSpeedL >= 0.03 && maxSwingSpeedR >= 0.03, `${label} both swinging feet must advance faster than root (L=${maxSwingSpeedL.toFixed(4)}, R=${maxSwingSpeedR.toFixed(4)})`);
+    assert.ok(maxLiftL >= 0.06 && maxLiftR >= 0.06, `${label} both feet must clear ground during swing (L=${maxLiftL.toFixed(3)}, R=${maxLiftR.toFixed(3)})`);
+    assert.ok(minSoleL >= -0.002 && minSoleR >= -0.002, `${label} soles must never sink below floor (L=${minSoleL.toFixed(3)}, R=${minSoleR.toFixed(3)})`);
+    assert.ok(minKneeSepX >= 0.24, `${label} knees must stay separated (no pinch/valgus), got minKneeSepX=${minKneeSepX.toFixed(3)}`);
+    assert.ok(minFootSepX >= 0.24, `${label} feet must stay separated in their own lanes, got minFootSepX=${minFootSepX.toFixed(3)}`);
+    assert.ok(minLeftHipZ > 0 && maxRightHipZ < 0, `${label} hips must abduct outward (L>=${minLeftHipZ.toFixed(3)}, R<=${maxRightHipZ.toFixed(3)})`);
+    assert.ok(minLeftHipY >= 0 && maxRightHipY <= 0, `${label} hips must NOT turn inward (LhipY>=${minLeftHipY.toFixed(3)}, RhipY<=${maxRightHipY.toFixed(3)})`);
+    assert.ok(minLeftToeX >= -0.02 && maxRightToeX <= 0.02, `${label} toes must NOT point inward (L=${minLeftToeX.toFixed(3)}, R=${maxRightToeX.toFixed(3)})`);
+    assert.ok(minHipsWorldY >= 0.5 && maxHipsWorldY <= 0.6, `${label} hips.y must stay crouched (got [${minHipsWorldY.toFixed(3)}, ${maxHipsWorldY.toFixed(3)}])`);
+    assert.ok(seq.length >= 3 && seq.includes('L') && seq.includes('R'), `${label} must alternate steps, got ${seq.join('->')}`);
+    assert.equal(sim.crouchDirLabel, label);
+    rig.dispose();
+  }
+});
+
+test('Fall height system triggers LAND_SOFT_ABSORB, LAND_HEAVY_DAMAGE (damage + stun locks), and FALL_DEATH prone DEAD pose without bounce or floor sink', () => {
+  const dt = 1 / 60;
+  const pose = createZeroGymPose();
+
+  // 1. Threshold classification
+  assert.deepEqual(computeFallOutcome(1.4, 7.5), { severity: 'NONE', damage: 0 });
+  assert.equal(computeFallOutcome(2.6, 10.7).severity, 'HARD');
+  const staggerOut = computeFallOutcome(4.6, 14.2);
+  assert.equal(staggerOut.severity, 'STAGGER');
+  assert.ok(staggerOut.damage >= FALL_CONFIG.staggerMinDamage && staggerOut.damage <= FALL_CONFIG.staggerMaxDamage);
+  assert.equal(computeFallOutcome(8.4, 19.2).severity, 'DEAD');
+
+  const rig = buildUeMannequin();
+  const fullBox = new THREE.Box3();
+  const footBoxL = new THREE.Box3();
+  const footBoxR = new THREE.Box3();
+
+  // 2. Walking off the 2.4m platform -> LAND_ABSORB (0 HP, light progressive cushion, no action lock, zero sink)
+  const hardSim = createInitialGymCharacter();
+  hardSim.x = GYM_PROPS.platform.x;
+  hardSim.z = GYM_PROPS.platform.maxZ - 0.15;
+  hardSim.y = GYM_PROPS.platform.height;
+  hardSim.groundY = GYM_PROPS.platform.height;
+  hardSim.grounded = true;
+  let sawHard = false;
+  let minHardHipsY = 0;
+  let maxHardKnee = 0;
+  let minHardFootY = Infinity;
+  let hardImpactHipsY = 0;
+  for (let i = 0; i < 120; i++) {
+    stepGymCharacter(hardSim, { ...idleInput, moveY: -1, sprint: false }, dt);
+    if (hardSim.state === 'LAND_ABSORB') {
+      evaluateGymPose(hardSim, pose);
+      applyPerFootStepIK(hardSim, pose, dt);
+      if (!sawHard) {
+        sawHard = true;
+        hardImpactHipsY = pose.hipsY;
+        assert.equal(hardSim.landActionLocked, false, 'LAND_ABSORB (0 HP) must not lock actions');
+      }
+      minHardHipsY = Math.min(minHardHipsY, pose.hipsY);
+      maxHardKnee = Math.max(maxHardKnee, pose.leftKneeX, pose.rightKneeX);
+      applyUeMannequinPose(rig, pose);
+      rig.root.position.set(0, 0, 0);
+      rig.root.updateMatrixWorld(true);
+      footBoxL.setFromObject(rig.leftFoot);
+      footBoxR.setFromObject(rig.rightFoot);
+      minHardFootY = Math.min(minHardFootY, footBoxL.min.y, footBoxR.min.y);
+    }
+  }
+  assert.equal(sawHard, true, 'walking off 2.4m platform must trigger LAND_ABSORB');
+  assert.equal(hardSim.hp, hardSim.maxHp, 'LAND_ABSORB must deal 0 HP damage');
+  assert.ok(hardImpactHipsY <= -0.005, `LAND_ABSORB must compress immediately on impact, got ${hardImpactHipsY.toFixed(3)}`);
+  assert.ok(minHardHipsY <= -0.045 && maxHardKnee >= 0.78, `LAND_ABSORB must cushion knees/hips, got hipsY=${minHardHipsY.toFixed(3)}, knee=${maxHardKnee.toFixed(2)}`);
+  assert.ok(minHardFootY >= -0.002, `LAND_ABSORB feet must stay flush on floor without sinking, got ${minHardFootY.toFixed(3)}`);
+  assert.equal(hardSim.dead, false);
+  assert.equal(hardSim.hardLandTimer, 0, 'LAND_ABSORB must recover cleanly');
+
+  // 3. Jumping off the 2.4m platform (~3.8m apex) -> LAND_HEAVY_DAMAGE applies progressive HP damage & locks actions
+  const stagSim = createInitialGymCharacter();
+  stagSim.x = GYM_PROPS.platform.x;
+  stagSim.z = GYM_PROPS.platform.maxZ - 0.25;
+  stagSim.y = GYM_PROPS.platform.height;
+  stagSim.groundY = GYM_PROPS.platform.height;
+  stagSim.grounded = true;
+  stepGymCharacter(stagSim, { ...idleInput, moveY: -1, jumpHeld: true, jumpJustPressed: true }, dt);
+  let sawStagger = false;
+  let blockedAttackDuringStagger = false;
+  let stagImpactHipsY = 0;
+  let minStagHipsY = 0;
+  let maxStagKnee = 0;
+  let minStagFootY = Infinity;
+  for (let i = 0; i < 140; i++) {
+    stepGymCharacter(stagSim, { ...idleInput, moveY: -1, jumpHeld: stagSim.vy > 0 }, dt);
+    if (stagSim.state === 'LAND_HEAVY_DAMAGE') {
+      evaluateGymPose(stagSim, pose);
+      applyPerFootStepIK(stagSim, pose, dt);
+      if (!sawStagger) {
+        sawStagger = true;
+        stagImpactHipsY = pose.hipsY;
+        assert.equal(requestGymAttack(stagSim, 'PUNCH'), false, 'PUNCH must be locked during LAND_HEAVY_DAMAGE');
+        assert.equal(requestGymAttack(stagSim, 'KICK'), false, 'KICK must be locked during LAND_HEAVY_DAMAGE');
+        blockedAttackDuringStagger = true;
+      }
+      minStagHipsY = Math.min(minStagHipsY, pose.hipsY);
+      maxStagKnee = Math.max(maxStagKnee, pose.leftKneeX, pose.rightKneeX);
+      applyUeMannequinPose(rig, pose);
+      rig.root.position.set(0, 0, 0);
+      rig.root.updateMatrixWorld(true);
+      footBoxL.setFromObject(rig.leftFoot);
+      footBoxR.setFromObject(rig.rightFoot);
+      minStagFootY = Math.min(minStagFootY, footBoxL.min.y, footBoxR.min.y);
+    }
+  }
+  assert.equal(sawStagger, true, 'jumping off 2.4m platform must trigger LAND_HEAVY_DAMAGE');
+  assert.ok(stagImpactHipsY <= -0.015, `LAND_HEAVY_DAMAGE must compress immediately on impact, got ${stagImpactHipsY.toFixed(3)}`);
+  assert.ok(minStagHipsY < minHardHipsY - 0.03 && maxStagKnee > maxHardKnee + 0.25, `LAND_HEAVY_DAMAGE must squat deeper than LAND_ABSORB, got hipsY=${minStagHipsY.toFixed(3)} vs ${minHardHipsY.toFixed(3)}, knee=${maxStagKnee.toFixed(2)} vs ${maxHardKnee.toFixed(2)}`);
+  assert.ok(minStagFootY >= -0.002, `LAND_HEAVY_DAMAGE feet must stay flush on floor without sinking, got ${minStagFootY.toFixed(3)}`);
+  assert.equal(blockedAttackDuringStagger, true);
+  assert.ok(stagSim.hp < stagSim.maxHp && stagSim.hp > 0, `expected partial fall damage, got hp=${stagSim.hp}`);
+  assert.ok(stagSim.lastFallDistance >= FALL_CONFIG.staggerFallDistance);
+
+  // 4. Lethal fall -> DEAD with control lock, monotonic zero-bounce collapse & flat floor clearance
+  const deadSim = createInitialGymCharacter();
+  deadSim.x = 0;
+  deadSim.z = 5;
+  deadSim.y = 7.2;
+  deadSim.groundY = 0;
+  deadSim.grounded = false;
+  deadSim.fallTracking = true;
+  deadSim.fallStartY = 7.2;
+  deadSim.vy = -10;
+  let prevHipsY = 0.1;
+  let bounced = false;
+  let sawDead = false;
+  for (let i = 0; i < 120; i++) {
+    stepGymCharacter(
+      deadSim,
+      { ...idleInput, moveX: 1, moveY: 1, sprint: true, jumpHeld: true, jumpJustPressed: true, crouchHeld: true, crouchJustPressed: true },
+      dt
+    );
+    if (deadSim.dead) {
+      sawDead = true;
+      evaluateGymPose(deadSim, pose);
+      applyPerFootStepIK(deadSim, pose, dt);
+      if (pose.hipsY > prevHipsY + 0.002) bounced = true;
+      prevHipsY = pose.hipsY;
+    }
+  }
+  assert.equal(sawDead, true, 'lethal fall must enter DEAD');
+  assert.equal(deadSim.hp, 0);
+  assert.equal(deadSim.state, 'DEAD');
+  assert.equal(bounced, false, 'DEAD collapse must be monotonic with zero spring bounce');
+  assert.equal(deadSim.horizontalSpeed, 0, 'DEAD must ignore movement input');
+  assert.equal(requestGymAttack(deadSim, 'PUNCH'), false);
+  assert.equal(requestGymAttack(deadSim, 'KICK'), false);
+  assert.equal(requestClimbToggle(deadSim), false);
+  assert.equal(requestLedgeClimbUp(deadSim), false);
+  assert.equal(requestLedgeDrop(deadSim), false);
+
+  // Verify flat prone mesh clearance for BOTH death sides
+  for (const side of [1, -1] as const) {
+    deadSim.deathSide = side;
+    deadSim.deathTimer = 0;
+    evaluateGymPose(deadSim, pose);
+    applyPerFootStepIK(deadSim, pose, dt);
+    applyUeMannequinPose(rig, pose);
+    rig.root.position.set(0, 0, 0);
+    rig.root.updateMatrixWorld(true);
+    fullBox.setFromObject(rig.hips);
+    assert.ok(fullBox.min.y >= 0, `DEAD (side=${side}) must not sink below floor, got minY=${fullBox.min.y.toFixed(3)}`);
+    assert.ok(fullBox.max.y <= 0.42, `DEAD (side=${side}) must lie flat on surface, got maxY=${fullBox.max.y.toFixed(3)}`);
+  }
+  rig.dispose();
+
+  // 5. Cumulative STAGGER damage reducing HP to 0 enters DEAD
+  const cumSim = createInitialGymCharacter();
+  cumSim.hp = 20;
+  cumSim.x = 0;
+  cumSim.z = 5;
+  cumSim.y = 4.2;
+  cumSim.groundY = 0;
+  cumSim.grounded = false;
+  cumSim.fallTracking = true;
+  cumSim.fallStartY = 4.2;
+  cumSim.vy = -12.8;
+  for (let i = 0; i < 60; i++) {
+    stepGymCharacter(cumSim, idleInput, dt);
+  }
+  assert.equal(cumSim.dead, true, 'cumulative fall damage reaching 0 HP must trigger DEAD');
+  assert.equal(cumSim.hp, 0);
+});
+
+test('Curve turns trigger JOG_TURN and SPRINT_TURN with shortest-angle steering, interior bank lean, head counter-roll, asymmetric limbs without crossing, and speed scaling', () => {
+  const dt = 1 / 60;
+  const pose = createZeroGymPose();
+  const rig = buildUeMannequin();
+  const headPos = new THREE.Vector3();
+  const hipsPos = new THREE.Vector3();
+  const lKneePos = new THREE.Vector3();
+  const rKneePos = new THREE.Vector3();
+  const lFootPos = new THREE.Vector3();
+  const rFootPos = new THREE.Vector3();
+
+  const runTurnScenario = (sprint: boolean, dir: 'LEFT' | 'RIGHT') => {
+    const sim = createInitialGymCharacter();
+    sim.x = -10.0;
+    sim.z = 14.0;
+    // Start moving forward toward -Z (yaw = PI, crossing ±PI boundary cleanly when turning LEFT!)
+    for (let i = 0; i < 45; i++) {
+      stepGymCharacter(sim, { ...idleInput, moveY: 1, sprint }, dt);
+    }
+    assert.equal(sim.state, sprint ? 'SPRINT' : 'JOG');
+
+    // Steer sharply LEFT (moveX = -1) or RIGHT (moveX = +1)
+    const moveX = dir === 'LEFT' ? -1 : 1;
+    let sawTurnState = false;
+    let maxBankAbs = 0;
+    let peakBank = 0;
+    let peakHipsRoll = 0;
+    let peakHeadRoll = 0;
+    let minLeftHipZ = Infinity;
+    let maxRightHipZ = -Infinity;
+    let minKneeSep = Infinity;
+    let minFootSep = Infinity;
+    let leanDirectionOk = false;
+    let sawAsymArms = false;
+    let sawAsymLegs = false;
+    let prevYaw = sim.yaw;
+    let maxYawStep = 0;
+
+    for (let i = 0; i < 24; i++) {
+      stepGymCharacter(sim, { ...idleInput, moveX, moveY: 0.15, sprint }, dt);
+      const yawStep = Math.abs(Math.atan2(Math.sin(sim.yaw - prevYaw), Math.cos(sim.yaw - prevYaw)));
+      maxYawStep = Math.max(maxYawStep, yawStep);
+      prevYaw = sim.yaw;
+      if ((sim.state as string) === (sprint ? 'SPRINT_TURN' : 'JOG_TURN')) {
+        sawTurnState = true;
+      }
+      evaluateGymPose(sim, pose);
+      applyPerFootStepIK(sim, pose, dt);
+
+      if (Math.abs(sim.turnBank) > maxBankAbs) {
+        maxBankAbs = Math.abs(sim.turnBank);
+        peakBank = sim.turnBank;
+        peakHipsRoll = pose.hipsRoll;
+        peakHeadRoll = pose.headRoll;
+      }
+      minLeftHipZ = Math.min(minLeftHipZ, pose.leftHipZ);
+      maxRightHipZ = Math.max(maxRightHipZ, pose.rightHipZ);
+
+      // Compare arm & leg magnitudes when mid-swing
+      if (Math.abs(pose.leftShoulderX - pose.rightShoulderX) > 0.08) {
+        sawAsymArms = true;
+      }
+      if (Math.abs(pose.leftHipX - pose.rightHipX) > 0.08) {
+        sawAsymLegs = true;
+      }
+
+      // FK check: verify lean moves head INTO the turn in root-local X and knees/feet stay separated
+      applyUeMannequinPose(rig, pose);
+      rig.root.position.set(0, 0, 0);
+      rig.root.rotation.set(0, 0, 0);
+      rig.root.updateMatrixWorld(true);
+      rig.head.getWorldPosition(headPos);
+      rig.hips.getWorldPosition(hipsPos);
+      rig.leftKnee.getWorldPosition(lKneePos);
+      rig.rightKnee.getWorldPosition(rKneePos);
+      rig.leftFoot.getWorldPosition(lFootPos);
+      rig.rightFoot.getWorldPosition(rFootPos);
+      minKneeSep = Math.min(minKneeSep, lKneePos.x - rKneePos.x);
+      minFootSep = Math.min(minFootSep, lFootPos.x - rFootPos.x);
+      if (Math.abs(sim.turnBank) > 0.05) {
+        // Local +X = LEFT, local -X = RIGHT
+        if (dir === 'LEFT' && headPos.x > hipsPos.x + 0.015) leanDirectionOk = true;
+        if (dir === 'RIGHT' && headPos.x < hipsPos.x - 0.015) leanDirectionOk = true;
+      }
+    }
+
+    assert.equal(sawTurnState, true, `${sprint ? 'SPRINT' : 'JOG'} ${dir} must enter turn state`);
+    assert.ok(maxYawStep < 0.35, `yaw must turn smoothly without snapping, maxYawStep=${maxYawStep.toFixed(3)}`);
+    assert.equal(leanDirectionOk, true, `${sprint ? 'SPRINT' : 'JOG'} ${dir} must lean head INTO the turn`);
+    assert.ok(
+      dir === 'LEFT' ? peakBank > 0.06 && peakHipsRoll < -0.02 && peakHeadRoll > 0.02 : peakBank < -0.06 && peakHipsRoll > 0.02 && peakHeadRoll < -0.02,
+      `${sprint ? 'SPRINT' : 'JOG'} ${dir} bank/roll/headRoll signs wrong (bank=${peakBank.toFixed(3)}, hipsRoll=${peakHipsRoll.toFixed(3)}, headRoll=${peakHeadRoll.toFixed(3)})`
+    );
+    assert.ok(
+      minLeftHipZ >= TURN_CONFIG.minHipAbduct && maxRightHipZ <= -TURN_CONFIG.minHipAbduct,
+      `${sprint ? 'SPRINT' : 'JOG'} ${dir} hips must never adduct inward (L>=${minLeftHipZ.toFixed(3)}, R<=${maxRightHipZ.toFixed(3)})`
+    );
+    assert.ok(minKneeSep >= 0.14 && minFootSep >= 0.085, `${sprint ? 'SPRINT' : 'JOG'} ${dir} knees/feet must not cross (knee=${minKneeSep.toFixed(3)}, foot=${minFootSep.toFixed(3)})`);
+    assert.equal(sawAsymArms, true);
+    assert.equal(sawAsymLegs, true);
+
+    // Continue straight in the new direction -> turnBank decays smoothly back to ~0 and state exits turn
+    for (let i = 0; i < 90; i++) {
+      stepGymCharacter(sim, { ...idleInput, moveX, moveY: 0.15, sprint }, dt);
+    }
+    assert.ok(Math.abs(sim.turnBank) < 0.02, `turnBank must settle after finishing curve, got ${sim.turnBank.toFixed(3)}`);
+    assert.equal(sim.state, sprint ? 'SPRINT' : 'JOG', 'straight run after curve must return to base state');
+    return maxBankAbs;
+  };
+
+  const jogL = runTurnScenario(false, 'LEFT');
+  const jogR = runTurnScenario(false, 'RIGHT');
+  const sprL = runTurnScenario(true, 'LEFT');
+  const sprR = runTurnScenario(true, 'RIGHT');
+
+  assert.ok(sprL > jogL * 1.25 && sprR > jogR * 1.25, `SPRINT bank (${sprL.toFixed(3)}/${sprR.toFixed(3)}) must exceed JOG bank (${jogL.toFixed(3)}/${jogR.toFixed(3)})`);
+  rig.dispose();
+});
+
+test('CROUCH_IDLE plants rear support hand on surface with relaxed balance arm, and CROUCH_WALK_* swings arms in contraphase with smooth lift-off/re-plant', () => {
+  const dt = 1 / 60;
+  const sim = createInitialGymCharacter();
+  sim.z = 8.0;
+  const pose = createZeroGymPose();
+  const rig = buildUeMannequin();
+  const lHand = new THREE.Vector3();
+  const rHand = new THREE.Vector3();
+  const rKnee = new THREE.Vector3();
+  const lKnee = new THREE.Vector3();
+  const rHandBox = new THREE.Box3();
+  const chestPos = new THREE.Vector3();
+
+  // Settle into CROUCH_IDLE
+  stepGymCharacter(sim, { ...idleInput, crouchHeld: true, crouchJustPressed: true }, dt);
+  for (let i = 0; i < 40; i++) {
+    stepGymCharacter(sim, { ...idleInput, crouchHeld: true }, dt);
+  }
+  assert.equal(sim.state, 'CROUCH_IDLE');
+
+  evaluateGymPose(sim, pose);
+  rig.root.position.set(sim.x, sim.y, sim.z);
+  rig.root.rotation.set(0, sim.yaw, 0);
+  applyUeMannequinPose(rig, pose);
+  rig.root.updateMatrixWorld(true);
+
+  rig.leftHand.getWorldPosition(lHand);
+  rig.rightHand.getWorldPosition(rHand);
+  rig.rightKnee.getWorldPosition(rKnee);
+  rig.leftKnee.getWorldPosition(lKnee);
+  rig.chest.getWorldPosition(chestPos);
+  rHandBox.setFromObject(rig.rightHand);
+
+  assert.ok(
+    rHandBox.min.y >= 0.001 && rHandBox.min.y <= 0.03,
+    `CROUCH_IDLE support right hand must rest flush above floor (zero sink/float), got minY=${rHandBox.min.y.toFixed(4)}m`
+  );
+  const handKneeSepXZ = Math.hypot(rHand.x - rKnee.x, rHand.z - rKnee.z);
+  assert.ok(handKneeSepXZ >= 0.14, `support hand must clear rear knee in tripod stance, got ${handKneeSepXZ.toFixed(3)}m`);
+  assert.ok(rKnee.y >= 0.055, `rear knee must stay above floor, got y=${rKnee.y.toFixed(3)}m`);
+  const handSepX = Math.abs(lHand.x - rHand.x);
+  assert.ok(handSepX >= 0.48, `CROUCH_IDLE hands must stay widely separated laterally, got ${handSepX.toFixed(3)}m`);
+  assert.ok(
+    lHand.y >= 0.28 && lHand.y <= 0.5 && lHand.y < chestPos.y - 0.18,
+    `left balance arm must rest relaxed near thigh/knee below chest (${chestPos.y.toFixed(3)}), got L=${lHand.y.toFixed(3)}`
+  );
+
+  // Subtle breathing stays grounded with zero jitter
+  let minBoxY = Infinity;
+  let maxBoxY = -Infinity;
+  let prevRElb = pose.rightElbowX;
+  let maxBreathStep = 0;
+  for (let i = 0; i < 85; i++) {
+    stepGymCharacter(sim, { ...idleInput, crouchHeld: true }, dt);
+    evaluateGymPose(sim, pose);
+    applyUeMannequinPose(rig, pose);
+    rig.root.updateMatrixWorld(true);
+    rHandBox.setFromObject(rig.rightHand);
+    minBoxY = Math.min(minBoxY, rHandBox.min.y);
+    maxBoxY = Math.max(maxBoxY, rHandBox.min.y);
+    maxBreathStep = Math.max(maxBreathStep, Math.abs(pose.rightElbowX - prevRElb));
+    prevRElb = pose.rightElbowX;
+  }
+  assert.ok(minBoxY >= 0.001 && maxBoxY <= 0.03, `support hand must remain flush across breathing cycle [${minBoxY.toFixed(4)}, ${maxBoxY.toFixed(4)}]`);
+  assert.ok(maxBreathStep < 0.01, `breathing elbow step must stay smooth, got ${maxBreathStep.toFixed(4)}`);
+
+  // Smooth lift-off into CROUCH_WALK_FWD with true contraphase arm swing
+  let prevRShX = pose.rightShoulderX;
+  let prevRElbX = pose.rightElbowX;
+  let maxLiftJump = 0;
+  let oppCount = 0;
+  let totalWalk = 0;
+  for (let i = 0; i < 80; i++) {
+    stepGymCharacter(sim, { ...idleInput, crouchHeld: true, moveY: 1 }, dt);
+    evaluateGymPose(sim, pose);
+    maxLiftJump = Math.max(
+      maxLiftJump,
+      Math.abs(pose.rightShoulderX - prevRShX),
+      Math.abs(pose.rightElbowX - prevRElbX)
+    );
+    prevRShX = pose.rightShoulderX;
+    prevRElbX = pose.rightElbowX;
+    if (i > 20) {
+      const legDiff = pose.leftHipX - pose.rightHipX;
+      const armDiff = pose.leftShoulderX - pose.rightShoulderX;
+      if (Math.abs(legDiff) > 0.08 && Math.abs(armDiff) > 0.08) {
+        totalWalk++;
+        if (legDiff * armDiff < 0) oppCount++;
+      }
+    }
+  }
+  assert.equal(sim.crouchDirLabel, 'CROUCH_WALK_FWD');
+  assert.ok(Math.abs(pose.rightHandX) < 0.001, `support wrist must relax neutral during CROUCH_WALK_FWD, got ${pose.rightHandX}`);
+  assert.ok(totalWalk >= 20 && oppCount === totalWalk, `CROUCH_WALK_FWD arms must swing in contraphase with legs (${oppCount}/${totalWalk})`);
+  assert.ok(maxLiftJump < 0.16, `lift-off from support hand must be smooth, maxJump=${maxLiftJump.toFixed(4)}`);
+
+  // Smooth re-plant when releasing movement back into CROUCH_IDLE
+  let maxPlantJump = 0;
+  for (let i = 0; i < 45; i++) {
+    stepGymCharacter(sim, { ...idleInput, crouchHeld: true }, dt);
+    evaluateGymPose(sim, pose);
+    maxPlantJump = Math.max(
+      maxPlantJump,
+      Math.abs(pose.rightShoulderX - prevRShX),
+      Math.abs(pose.rightElbowX - prevRElbX)
+    );
+    prevRShX = pose.rightShoulderX;
+    prevRElbX = pose.rightElbowX;
+  }
+  assert.equal(sim.state, 'CROUCH_IDLE');
+  assert.ok(pose.rightHandX < -0.1, 'support hand must smoothly re-plant in CROUCH_IDLE');
+  assert.ok(maxPlantJump < 0.16, `re-plant back to ground must be smooth, maxJump=${maxPlantJump.toFixed(4)}`);
+
+  // Smooth exit to standing IDLE
+  for (let i = 0; i < 36; i++) {
+    stepGymCharacter(sim, { ...idleInput, crouchHeld: false }, dt);
+  }
+  evaluateGymPose(sim, pose);
+  assert.equal(sim.state, 'IDLE');
+  assert.equal(pose.rightHandX, 0);
+  assert.ok(Math.abs(pose.rightElbowX - -0.34) < 0.05 && Math.abs(pose.rightShoulderZ - -0.095) < 0.03);
+  rig.dispose();
+});
+
+test('Three fall-test platforms and base teleporters warp with 0.8s cooldown and trigger exact landing tier when walked off', () => {
+  const dt = 1 / 60;
+  for (const [idx, expectedState, checkHp] of [
+    [0, 'LAND_ABSORB', (hp: number, max: number) => hp === max],
+    [1, 'LAND_HEAVY_DAMAGE', (hp: number, max: number) => hp > 0 && hp < max],
+    [2, 'DEAD', (hp: number) => hp === 0],
+  ] as const) {
+    const tp = GYM_PROPS.teleporters[idx];
+    const sim = createInitialGymCharacter();
+    sim.x = tp.x;
+    sim.z = tp.z;
+    sim.y = 0;
+    sim.groundY = 0;
+    sim.grounded = true;
+
+    // 1. Stepping onto base teleporter warps cleanly to top deck with cooldown & zero phantom fall
+    stepGymCharacter(sim, idleInput, dt);
+    assert.equal(sim.teleportEvent, tp.id);
+    assert.equal(sim.y, tp.targetY);
+    assert.equal(sim.groundY, tp.targetY);
+    assert.equal(sim.grounded, true);
+    assert.equal(sim.fallTracking, false);
+    assert.equal(sim.leftStepIndex, 0);
+    assert.equal(sim.rightStepIndex, 0);
+    assert.ok(sim.teleportCooldown >= 0.78 && sim.teleportCooldown <= FALL_CONFIG.teleportCooldown);
+
+    // 2. Remains stably grounded in IDLE on top deck without instant drop
+    for (let i = 0; i < 10; i++) {
+      stepGymCharacter(sim, idleInput, dt);
+      assert.equal(sim.grounded, true);
+      assert.equal(sim.hp, sim.maxHp);
+    }
+
+    // 3. Walking forward off the south edge (facing yaw=0 -> +Z) triggers exact landing tier
+    let sawExpected = false;
+    for (let i = 0; i < 180; i++) {
+      stepGymCharacter(sim, { ...idleInput, moveY: 1, sprint: false }, dt);
+      if (sim.state === expectedState) {
+        sawExpected = true;
+      }
+    }
+    assert.equal(sawExpected, true, `${tp.id} (${tp.label}) must trigger ${expectedState}, ended in ${sim.state} hp=${sim.hp}`);
+    assert.ok(checkHp(sim.hp, sim.maxHp), `${tp.id} unexpected hp=${sim.hp}/${sim.maxHp}`);
+  }
+});
+
+test('Progressive fallDamageModel scales severity, flex depth, duration, and action locks smoothly with height, maxHp, and mitigation', () => {
+  // 1. Verify exact severity formula & monotonic progression across non-lethal heights
+  const heights = [2.1, 2.6, 3.4, 4.6, 5.8, 6.7];
+  let prevSev = -1;
+  let prevDur = 0;
+  let prevDmg = -1;
+  for (const h of heights) {
+    const r = evaluateFallDamage({ fallDistance: h, impactSpeed: Math.sqrt(2 * 22 * h), hp: 100, maxHp: 100 });
+    const expectedHR = Math.min(1, Math.max(0, (h - FALL_MODEL_CONFIG.safeFallHeight) / (FALL_MODEL_CONFIG.lethalFallHeight - FALL_MODEL_CONFIG.safeFallHeight)));
+    const expectedDR = r.fallDamage / 100;
+    const expectedSev = Math.min(1, Math.max(expectedHR * 0.75, expectedDR * 1.15));
+    assert.ok(Math.abs(r.severity - expectedSev) < 1e-6, `severity mismatch at ${h}m: ${r.severity} vs ${expectedSev}`);
+    assert.ok(r.severity > prevSev, `severity must increase strictly at ${h}m`);
+    assert.ok(r.duration > prevDur, `duration must increase strictly at ${h}m`);
+    assert.ok(r.fallDamage >= prevDmg, `damage must not decrease at ${h}m`);
+    assert.equal(r.locksActions, r.damageRatio >= FALL_MODEL_CONFIG.actionLockDamageRatio);
+    prevSev = r.severity;
+    prevDur = r.duration;
+    prevDmg = r.fallDamage;
+  }
+
+  // 2. Increasing maxHp reduces damageRatio & severity (and removes action lock when below 0.20)
+  const base46 = evaluateFallDamage({ fallDistance: 4.6, impactSpeed: 14.2, hp: 100, maxHp: 100 });
+  const tank46 = evaluateFallDamage({ fallDistance: 4.6, impactSpeed: 14.2, hp: 250, maxHp: 250 });
+  assert.equal(base46.locksActions, true);
+  assert.ok(tank46.damageRatio < FALL_MODEL_CONFIG.actionLockDamageRatio);
+  assert.equal(tank46.locksActions, false, 'high maxHp must skip stagger action lock below 0.20 damageRatio');
+  assert.ok(tank46.severity < base46.severity);
+  assert.ok(tank46.duration < base46.duration);
+
+  // 3. armorOrReduction mitigates damage and can drop a fall below the action-lock threshold
+  const armored46 = evaluateFallDamage({ fallDistance: 4.6, impactSpeed: 14.2, hp: 100, maxHp: 100, armorOrReduction: 0.6 });
+  assert.ok(armored46.fallDamage < base46.fallDamage * 0.5);
+  assert.equal(armored46.locksActions, false);
+  assert.equal(armored46.tier, 'ABSORB');
+
+  // 4. Super-high lethal fall triggers FALL_DEATH even with high maxHp/armor
+  const superLethal = evaluateFallDamage({ fallDistance: 12.0, impactSpeed: 23.0, hp: 500, maxHp: 500, armorOrReduction: 0.5 });
+  assert.equal(superLethal.isLethal, true);
+  assert.equal(superLethal.tier, 'DEAD');
+
+  // 5. Continuous peak pose depth & torso lean scale smoothly across severity ∈ [0.1..0.95] with zero floor sink
+  const rig = buildUeMannequin();
+  const pose = createZeroGymPose();
+  const footBoxL = new THREE.Box3();
+  const footBoxR = new THREE.Box3();
+  const sim = createInitialGymCharacter();
+  sim.grounded = true;
+  sim.landDuration = 1.0;
+
+  let prevHipsY = 0;
+  let prevKnee = 0;
+  let prevSpine = 0;
+  for (const sev of [0.1, 0.28, 0.48, 0.72, 0.95]) {
+    sim.landSeverityValue = sev;
+    sim.hardLandTimer = 0.64; // peak hold (p = 0.36)
+    sim.staggerTimer = 0;
+    sim.state = 'LAND_ABSORB';
+    evaluateGymPose(sim, pose);
+    assert.ok(pose.hipsY < prevHipsY, `hipsY must drop monotonically as severity rises (${sev}: ${pose.hipsY.toFixed(3)} vs ${prevHipsY.toFixed(3)})`);
+    assert.ok(pose.leftKneeX > prevKnee, `knee flex must deepen monotonically (${sev})`);
+    assert.ok(pose.spinePitch > prevSpine, `torso lean must deepen monotonically (${sev})`);
+    prevHipsY = pose.hipsY;
+    prevKnee = pose.leftKneeX;
+    prevSpine = pose.spinePitch;
+
+    applyUeMannequinPose(rig, pose);
+    rig.root.position.set(0, 0, 0);
+    rig.root.updateMatrixWorld(true);
+    footBoxL.setFromObject(rig.leftFoot);
+    footBoxR.setFromObject(rig.rightFoot);
+    assert.ok(
+      Math.min(footBoxL.min.y, footBoxR.min.y) >= -0.005,
+      `progressive landing foot must stay flush on floor at sev=${sev}, got ${Math.min(footBoxL.min.y, footBoxR.min.y).toFixed(4)}`
+    );
+  }
+  rig.dispose();
+
+  // 6. Real sim integration: armorOrReduction=0.6 lets player survive 4.6m in LAND_ABSORB without action lock
+  const armoredSim = createInitialGymCharacter();
+  armoredSim.armorOrReduction = 0.6;
+  armoredSim.x = 0;
+  armoredSim.z = 5;
+  armoredSim.y = 4.6;
+  armoredSim.groundY = 0;
+  armoredSim.grounded = false;
+  armoredSim.fallTracking = true;
+  armoredSim.fallStartY = 4.6;
+  armoredSim.vy = -14.2;
+  for (let i = 0; i < 60 && !armoredSim.grounded; i++) {
+    stepGymCharacter(armoredSim, idleInput, 1 / 60);
+  }
+  assert.equal(armoredSim.state, 'LAND_ABSORB');
+  assert.equal(armoredSim.landActionLocked, false);
+  assert.equal(requestGymAttack(armoredSim, 'PUNCH'), true, 'PUNCH must remain unlocked when damageRatio < 0.20');
+});
+
+
+
+
 
 

@@ -4,9 +4,11 @@ import {
   FOOT_SOLE_HEIGHT,
   GYM_PHYSICS,
   GYM_PROPS,
+  CROUCH_HAND_SOLE_PADDING,
   STAIR_FLOOR_SOLE_OFFSET,
   STAIR_SOLE_OFFSET,
   applyPerFootStepIK,
+  applyPlayerCombatDamage,
   computeDummyHitCheck,
   createInitialDummy,
   createInitialGymCharacter,
@@ -34,6 +36,40 @@ import {
   type PunchMove,
   type TestDummyState,
 } from '../systems/gymKinematics';
+import {
+  NPC_CONFIG,
+  applyNpcHit,
+  buildGymNpcObstacles,
+  clearNpcsState,
+  closeNpcDialog as closeNpcDialogState,
+  computePlayerNpcHitCheck,
+  createDefaultNpcs,
+  createGymBenchSlots,
+  evaluateNpcPose,
+  interruptNpcSocialAndReact,
+  loadNpcsState,
+  saveNpcsState,
+  selectAutoLockByGaze,
+  setNpcBehaviorMode as setNpcBehaviorModeState,
+  stepNpcBrain,
+  triggerNpcTalk as triggerNpcTalkState,
+  type BenchSlot,
+  type NpcAiState,
+  type NpcBehaviorMode,
+  type NpcCombatPhase,
+  type NpcObstacleBox,
+  type NpcPlayerSnapshot,
+  type NpcRole,
+  type NpcRoutinePhase,
+  type NpcState,
+} from '../systems/npcBrain';
+import {
+  createDefaultFarmState,
+  loadFarmState,
+  saveFarmState,
+  stepFarmState,
+  type FarmZoneState,
+} from '../systems/npcSchedules';
 import { PrototypeAudio } from '../systems/audio';
 import { createGymTextures, type GymTextureSet } from './gymTextures';
 import { applyUeMannequinPose, buildUeMannequin, type UeMannequinRig } from './ueMannequin';
@@ -59,6 +95,78 @@ export interface GymHudSnapshot {
   rightDriftX: number;
   leftStepIndex: number;
   rightStepIndex: number;
+  hp: number;
+  maxHp: number;
+  dead: boolean;
+  staggered: boolean;
+  lastFallDistance: number;
+  lastFallDamage: number;
+  lastFallSeverity: number;
+  lastFallDamageRatio: number;
+  deaths: number;
+  // Local-AI reactive NPC snapshot
+  npcName: string;
+  npcRole: NpcRole;
+  npcRoutinePhase: NpcRoutinePhase;
+  npcEnergy: number;
+  npcSocial: number;
+  npcBoredom: number;
+  npcAiState: NpcAiState;
+  npcBehaviorMode: NpcBehaviorMode;
+  npcCombatPhase: NpcCombatPhase;
+  npcAttackType: 'PUNCH' | 'KICK';
+  npcFear: number;
+  npcAnger: number;
+  npcTrust: number;
+  npcHp: number;
+  npcMaxHp: number;
+  npcNear: boolean;
+  npcJumping: boolean;
+  npcKnockedOut: boolean;
+  npcDialogOpen: boolean;
+  npcDialogText: string;
+  npcLineToast: string;
+  // Lock-on & multi-NPC social snapshot
+  lockedNpcId: string | null;
+  lockedNpcName: string;
+  lockedNpcDistance: number;
+  npcCount: number;
+  npcChatSpeaker: string;
+  npcChatText: string;
+  farmHarvestCount: number;
+}
+
+const FALL_STORAGE_KEY = 'animation_gym_fall_stats_v1';
+
+interface StoredFallStats {
+  deaths: number;
+  maxFallDistance: number;
+  lastFallDistance: number;
+  lastFallDamage: number;
+}
+
+function loadFallStats(): StoredFallStats {
+  try {
+    const raw = window.localStorage.getItem(FALL_STORAGE_KEY);
+    if (!raw) return { deaths: 0, maxFallDistance: 0, lastFallDistance: 0, lastFallDamage: 0 };
+    const parsed = JSON.parse(raw) as Partial<StoredFallStats>;
+    return {
+      deaths: Number.isFinite(parsed.deaths) ? Math.max(0, Number(parsed.deaths)) : 0,
+      maxFallDistance: Number.isFinite(parsed.maxFallDistance) ? Math.max(0, Number(parsed.maxFallDistance)) : 0,
+      lastFallDistance: Number.isFinite(parsed.lastFallDistance) ? Math.max(0, Number(parsed.lastFallDistance)) : 0,
+      lastFallDamage: Number.isFinite(parsed.lastFallDamage) ? Math.max(0, Number(parsed.lastFallDamage)) : 0,
+    };
+  } catch {
+    return { deaths: 0, maxFallDistance: 0, lastFallDistance: 0, lastFallDamage: 0 };
+  }
+}
+
+function saveFallStats(stats: StoredFallStats): void {
+  try {
+    window.localStorage.setItem(FALL_STORAGE_KEY, JSON.stringify(stats));
+  } catch {
+    // Ignore storage quota/privacy restrictions cleanly (offline safe)
+  }
 }
 
 const _camTarget = new THREE.Vector3();
@@ -99,6 +207,48 @@ export class AnimationGymScene {
   private dummy: TestDummyState = createInitialDummy();
   private pose: GymPose = createZeroGymPose();
   private targetPose: GymPose = createZeroGymPose();
+  private fallStats: StoredFallStats = loadFallStats();
+
+  // Offline reactive NPCs (3 distinct rigs reusing UeMannequinRig), bench slots, farm zone & AUTO_LOCK marker
+  private npcs: NpcState[] = loadNpcsState();
+  private npcRigs: UeMannequinRig[] = [];
+  private npcPoses: GymPose[] = [];
+  private npcTargetPoses: GymPose[] = [];
+  private benchSlots: BenchSlot[] = createGymBenchSlots();
+  private farmState: FarmZoneState = loadFarmState();
+  private cropMesh!: THREE.InstancedMesh;
+  private bedSoilMats: THREE.MeshStandardMaterial[] = [];
+  private cropBaseCoords: Array<{ bedIndex: number; x: number; y: number; z: number; yaw: number }> = [];
+  private _cropDummy = new THREE.Object3D();
+  private _cropColor = new THREE.Color();
+  private _cropColorSprout = new THREE.Color(0x65a30d);
+  private _cropColorLeaf = new THREE.Color(0x22c55e);
+  private _cropColorRipe = new THREE.Color(0xeab308);
+  private _soilDryColor = new THREE.Color(0x7c5c3e);
+  private _soilWetColor = new THREE.Color(0x432f1c);
+  private farmVisualTimer = 0;
+  private farmSaveTimer = 0;
+  private npcObstacles: NpcObstacleBox[] = buildGymNpcObstacles();
+  private npcTime = 0;
+  private npcDialogText = '';
+  private activeDialogNpcId: string | null = null;
+  private autoLockedNpcId: string | null = null;
+  private autoLockTimer = 0;
+  private lockRingGroup!: THREE.Group;
+  private lockRingMesh!: THREE.Mesh;
+  private lockChevronMesh!: THREE.Mesh;
+  private npcPlayerSnap: NpcPlayerSnapshot = {
+    x: 0,
+    y: 0,
+    z: 0,
+    yaw: 0,
+    crouching: false,
+    dead: false,
+  };
+  private _npcBoxL = new THREE.Box3();
+  private _npcBoxR = new THREE.Box3();
+  private _npcBodyBox = new THREE.Box3();
+  private _npcCenter = new THREE.Vector3();
 
   private input: GymInput = {
     moveX: 0,
@@ -144,6 +294,8 @@ export class AnimationGymScene {
   // Pre-allocated scratch vectors & Box3s for zero-GC world-space sole sampling & grounding
   private _footLWorld = new THREE.Vector3();
   private _footRWorld = new THREE.Vector3();
+  private _bodyBox = new THREE.Box3();
+  private _bodyCenter = new THREE.Vector3();
   private _footBoxL = new THREE.Box3();
   private _footBoxR = new THREE.Box3();
   private _boxCenterL = new THREE.Vector3();
@@ -151,6 +303,13 @@ export class AnimationGymScene {
   private sampledFeetWorld = { lx: 0, lz: 0, rx: 0, rz: 0 };
   private hasSampledFeetWorld = false;
   private stairHipClampOffset = 0;
+  private teleporterVisuals: {
+    ring: THREE.Mesh;
+    disc: THREE.Mesh;
+    beacon: THREE.Mesh;
+    phase: number;
+  }[] = [];
+  private teleportCameraSnap = false;
 
   private resizeObserver: ResizeObserver;
 
@@ -259,6 +418,16 @@ export class AnimationGymScene {
     // === TEST PROP 7: Walkable standing staircase (6 wide steps + top landing beside vertical ladder) ===
     this.scene.add(this.buildTestStairs());
 
+    // === TEST PROPS 8–10: 3 Fall-test height platforms (2.6m, 4.6m, 8.4m) + glowing base teleporters ===
+    this.scene.add(this.buildFallTestPlatforms());
+
+    // === TEST PROP 11: Interactive 2-seat wooden gym bench (aligned to GYM_PROPS.bench) ===
+    this.scene.add(this.buildTestBench());
+
+    // === TEST PROP 12: Compact FARMER zone with raised beds, instanced crops, low fence & crate ===
+    this.scene.add(this.buildFarmZone());
+    this.updateFarmVisuals();
+
     // === ARTICULATED UE5 MANNEQUIN ===
     this.rig = buildUeMannequin();
     evaluateGymPose(this.sim, this.pose);
@@ -267,6 +436,38 @@ export class AnimationGymScene {
     this.rig.root.position.set(this.sim.x, this.sim.y, this.sim.z);
     this.rig.root.rotation.y = this.sim.yaw;
     this.scene.add(this.rig.root);
+
+    // === THREE REACTIVE LOCAL-AI NPCs (Mateo GUARD, Lucía CITIZEN, Tomás FARMER) ===
+    const npcTints = [
+      { bodyColor: 0x93b6b0, bodyShadeColor: 0x739690, jointColor: 0x263534 },
+      { bodyColor: 0xc9a38c, bodyShadeColor: 0xa47d67, jointColor: 0x3b2c25 },
+      { bodyColor: 0x8ea36f, bodyShadeColor: 0x6b7f50, jointColor: 0x5c4632 },
+    ];
+    for (let i = 0; i < this.npcs.length; i++) {
+      const npc = this.npcs[i];
+      const rig = buildUeMannequin(npcTints[i % npcTints.length]);
+      rig.root.name = npc.id;
+      const pose = createZeroGymPose();
+      const targetPose = createZeroGymPose();
+      evaluateNpcPose(npc, pose);
+      evaluateNpcPose(npc, targetPose);
+      applyUeMannequinPose(rig, pose);
+      rig.root.position.set(npc.x, npc.y, npc.z);
+      rig.root.rotation.y = npc.yaw;
+      this.scene.add(rig.root);
+      this.npcRigs.push(rig);
+      this.npcPoses.push(pose);
+      this.npcTargetPoses.push(targetPose);
+      this.clampNpcRigToGround(npc, rig);
+    }
+
+    // === LIGHTWEIGHT LOCK_ON VISUAL INDICATOR (ground ring + subtle overhead diamond) ===
+    const lockIndicator = this.buildLockOnIndicator();
+    this.lockRingGroup = lockIndicator.group;
+    this.lockRingMesh = lockIndicator.ring;
+    this.lockChevronMesh = lockIndicator.chevron;
+    this.lockRingGroup.visible = false;
+    this.scene.add(this.lockRingGroup);
 
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
@@ -335,6 +536,303 @@ export class AnimationGymScene {
     group.add(pivot);
     this.disposables.push(concreteMat, poleMat, bodyMat, bandMat, baseGeo, poleGeo, bagGeo, bandGeo);
     return { group, pivot, bodyMat };
+  }
+
+  private buildTestBench(): THREE.Group {
+    const b = GYM_PROPS.bench;
+    const group = new THREE.Group();
+    group.name = 'bench_gym';
+
+    const frameMat = new THREE.MeshStandardMaterial({
+      color: 0x1e293b,
+      roughness: 0.48,
+      metalness: 0.62,
+    });
+    const woodMat = new THREE.MeshStandardMaterial({
+      color: 0xb47b47,
+      roughness: 0.66,
+      metalness: 0.04,
+    });
+    const woodDarkMat = new THREE.MeshStandardMaterial({
+      color: 0x9c6637,
+      roughness: 0.7,
+      metalness: 0.04,
+    });
+
+    // 4 steel support legs grounded at y = 0
+    const legH = b.seatHeight - 0.05;
+    const legGeo = new THREE.BoxGeometry(0.07, legH, 0.07);
+    const legXs = [b.x - b.width / 2 + 0.14, b.x + b.width / 2 - 0.14];
+    const legZs = [b.z - b.depth / 2 + 0.1, b.z + b.depth / 2 - 0.1];
+    for (const lx of legXs) {
+      for (const lz of legZs) {
+        const leg = new THREE.Mesh(legGeo, frameMat);
+        leg.position.set(lx, legH / 2, lz);
+        leg.castShadow = true;
+        leg.receiveShadow = true;
+        group.add(leg);
+      }
+    }
+
+    // Crossbar tying legs together
+    const barGeo = new THREE.BoxGeometry(b.width - 0.24, 0.05, 0.05);
+    const bar = new THREE.Mesh(barGeo, frameMat);
+    bar.position.set(b.x, 0.18, b.z);
+    bar.castShadow = true;
+    bar.receiveShadow = true;
+    group.add(bar);
+
+    // 3 non-coplanar wooden seat slats finishing cleanly at y = b.seatHeight (0.48m)
+    const slatDepth = 0.175;
+    const slatH = 0.05;
+    const slatGeo = new THREE.BoxGeometry(b.width, slatH, slatDepth);
+    for (let i = 0; i < 3; i++) {
+      const sz = b.z + (i - 1) * 0.2;
+      const slat = new THREE.Mesh(slatGeo, i === 1 ? woodDarkMat : woodMat);
+      slat.position.set(b.x, b.seatHeight - slatH / 2, sz);
+      slat.castShadow = true;
+      slat.receiveShadow = true;
+      group.add(slat);
+    }
+
+    // Rear backrest uprights + wooden backrest plank (on -Z side so NPC faces +Z camera)
+    const postH = b.backrestHeight - 0.06;
+    const postGeo = new THREE.BoxGeometry(0.06, postH, 0.055);
+    for (const lx of legXs) {
+      const post = new THREE.Mesh(postGeo, frameMat);
+      post.position.set(lx, postH / 2, b.minZ + 0.06);
+      post.castShadow = true;
+      post.receiveShadow = true;
+      group.add(post);
+    }
+    const backGeo = new THREE.BoxGeometry(b.width, 0.2, 0.05);
+    const back = new THREE.Mesh(backGeo, woodMat);
+    back.position.set(b.x, b.backrestHeight - 0.12, b.minZ + 0.1);
+    back.castShadow = true;
+    back.receiveShadow = true;
+    group.add(back);
+
+    this.disposables.push(frameMat, woodMat, woodDarkMat, legGeo, barGeo, slatGeo, postGeo, backGeo);
+    return group;
+  }
+
+  private buildFarmZone(): THREE.Group {
+    const f = GYM_PROPS.farm;
+    const group = new THREE.Group();
+    group.name = 'farm_zone';
+
+    const timberMat = new THREE.MeshStandardMaterial({
+      color: 0x8c6239,
+      roughness: 0.78,
+      metalness: 0.04,
+    });
+    const crateMat = new THREE.MeshStandardMaterial({
+      color: 0xb6864f,
+      roughness: 0.7,
+      metalness: 0.05,
+    });
+    const cropMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.65,
+      metalness: 0.02,
+    });
+    const fenceMat = new THREE.MeshStandardMaterial({
+      color: 0x9a7046,
+      roughness: 0.82,
+      metalness: 0.03,
+    });
+
+    // Raised soil beds with non-coplanar wooden edging (zero z-fighting)
+    this.bedSoilMats = [];
+    this.cropBaseCoords = [];
+    const rimH = f.bedHeight + 0.03;
+    const rimThick = 0.07;
+
+    for (let bIdx = 0; bIdx < f.beds.length; bIdx++) {
+      const bed = f.beds[bIdx];
+      const soilMat = new THREE.MeshStandardMaterial({
+        color: 0x5c4028,
+        roughness: 0.96,
+        metalness: 0.0,
+      });
+      this.bedSoilMats.push(soilMat);
+
+      const soilGeo = new THREE.BoxGeometry(bed.width - rimThick * 1.4, bed.height, bed.depth - rimThick * 1.4);
+      const soil = new THREE.Mesh(soilGeo, soilMat);
+      soil.position.set(bed.x, bed.height / 2, bed.z);
+      soil.receiveShadow = true;
+      soil.castShadow = true;
+      group.add(soil);
+
+      const longRimGeo = new THREE.BoxGeometry(rimThick, rimH, bed.depth);
+      const leftRim = new THREE.Mesh(longRimGeo, timberMat);
+      leftRim.position.set(bed.minX + rimThick / 2, rimH / 2, bed.z);
+      leftRim.castShadow = true;
+      leftRim.receiveShadow = true;
+      group.add(leftRim);
+
+      const rightRim = new THREE.Mesh(longRimGeo, timberMat);
+      rightRim.position.set(bed.maxX - rimThick / 2, rimH / 2, bed.z);
+      rightRim.castShadow = true;
+      rightRim.receiveShadow = true;
+      group.add(rightRim);
+
+      const shortRimGeo = new THREE.BoxGeometry(bed.width - rimThick * 2, rimH, rimThick);
+      const northRim = new THREE.Mesh(shortRimGeo, timberMat);
+      northRim.position.set(bed.x, rimH / 2, bed.minZ + rimThick / 2);
+      northRim.castShadow = true;
+      northRim.receiveShadow = true;
+      group.add(northRim);
+
+      const southRim = new THREE.Mesh(shortRimGeo, timberMat);
+      southRim.position.set(bed.x, rimH / 2, bed.maxZ - rimThick / 2);
+      southRim.castShadow = true;
+      southRim.receiveShadow = true;
+      group.add(southRim);
+
+      this.disposables.push(soilMat, soilGeo, longRimGeo, shortRimGeo);
+
+      // 2x5 = 10 crops per bed (20 total instances)
+      for (let r = 0; r < 5; r++) {
+        for (let c = 0; c < 2; c++) {
+          const cx = bed.x + (c === 0 ? -0.22 : 0.22);
+          const cz = bed.z - 0.8 + r * 0.4;
+          this.cropBaseCoords.push({
+            bedIndex: bIdx,
+            x: cx,
+            y: bed.height,
+            z: cz,
+            yaw: (r * 1.1 + c * 0.7 + bIdx * 0.5) % (Math.PI * 2),
+          });
+        }
+      }
+    }
+
+    // Instanced low-poly crops (scale + color shift dynamically as farmer waters/harvests)
+    const cropGeo = new THREE.ConeGeometry(0.12, 0.38, 6);
+    cropGeo.translate(0, 0.19, 0);
+    this.cropMesh = new THREE.InstancedMesh(cropGeo, cropMat, this.cropBaseCoords.length);
+    this.cropMesh.castShadow = true;
+    this.cropMesh.receiveShadow = true;
+    group.add(this.cropMesh);
+
+    // Harvest crate at north end of alley
+    const fc = f.crate;
+    const crateGeo = new THREE.BoxGeometry(fc.width, fc.height, fc.depth);
+    const crate = new THREE.Mesh(crateGeo, crateMat);
+    crate.position.set(fc.x, fc.height / 2, fc.z);
+    crate.castShadow = true;
+    crate.receiveShadow = true;
+    group.add(crate);
+
+    // Subtle low border fence on north (-Z) and west (-X) sides so camera sightline stays clear
+    const postGeo = new THREE.BoxGeometry(0.08, 0.58, 0.08);
+    const northPosts = [-7.95, -6.2, -4.45];
+    for (const px of northPosts) {
+      const post = new THREE.Mesh(postGeo, fenceMat);
+      post.position.set(px, 0.29, 1.35);
+      post.castShadow = true;
+      post.receiveShadow = true;
+      group.add(post);
+    }
+    const northRailGeo = new THREE.BoxGeometry(3.58, 0.06, 0.05);
+    const northRail = new THREE.Mesh(northRailGeo, fenceMat);
+    northRail.position.set(-6.2, 0.44, 1.35);
+    northRail.castShadow = true;
+    group.add(northRail);
+
+    const westPosts = [2.6, 4.4];
+    for (const pz of westPosts) {
+      const post = new THREE.Mesh(postGeo, fenceMat);
+      post.position.set(-7.95, 0.29, pz);
+      post.castShadow = true;
+      post.receiveShadow = true;
+      group.add(post);
+    }
+    const westRailGeo = new THREE.BoxGeometry(0.05, 0.06, 3.12);
+    const westRail = new THREE.Mesh(westRailGeo, fenceMat);
+    westRail.position.set(-7.95, 0.44, 2.9);
+    westRail.castShadow = true;
+    group.add(westRail);
+
+    this.disposables.push(
+      timberMat,
+      crateMat,
+      cropMat,
+      fenceMat,
+      cropGeo,
+      crateGeo,
+      postGeo,
+      northRailGeo,
+      westRailGeo
+    );
+    return group;
+  }
+
+  private updateFarmVisuals(): void {
+    if (!this.cropMesh) return;
+    for (let b = 0; b < this.bedSoilMats.length; b++) {
+      const bed = this.farmState.beds[b];
+      if (!bed) continue;
+      this.bedSoilMats[b].color.copy(this._soilDryColor).lerp(this._soilWetColor, bed.watered);
+    }
+    for (let i = 0; i < this.cropBaseCoords.length; i++) {
+      const pt = this.cropBaseCoords[i];
+      const bed = this.farmState.beds[pt.bedIndex];
+      const g = bed ? bed.growth : 0.5;
+      const sx = 0.5 + g * 0.65;
+      const sy = 0.4 + g * 0.95;
+      this._cropDummy.position.set(pt.x, pt.y, pt.z);
+      this._cropDummy.rotation.set(0, pt.yaw, 0);
+      this._cropDummy.scale.set(sx, sy, sx);
+      this._cropDummy.updateMatrix();
+      this.cropMesh.setMatrixAt(i, this._cropDummy.matrix);
+
+      if (g < 0.65) {
+        this._cropColor.copy(this._cropColorSprout).lerp(this._cropColorLeaf, (g - 0.2) / 0.45);
+      } else {
+        this._cropColor.copy(this._cropColorLeaf).lerp(this._cropColorRipe, (g - 0.65) / 0.35);
+      }
+      this.cropMesh.setColorAt(i, this._cropColor);
+    }
+    this.cropMesh.instanceMatrix.needsUpdate = true;
+    if (this.cropMesh.instanceColor) {
+      this.cropMesh.instanceColor.needsUpdate = true;
+    }
+  }
+
+  private buildLockOnIndicator(): {
+    group: THREE.Group;
+    ring: THREE.Mesh;
+    chevron: THREE.Mesh;
+  } {
+    const group = new THREE.Group();
+    group.name = 'lock_on_indicator';
+
+    const ringGeo = new THREE.RingGeometry(0.45, 0.56, 32).rotateX(-Math.PI / 2);
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: 0x22d3ee,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.9,
+      depthWrite: false,
+    });
+    const ring = new THREE.Mesh(ringGeo, ringMat);
+    ring.position.y = 0.025;
+    group.add(ring);
+
+    const chevGeo = new THREE.OctahedronGeometry(0.11, 0);
+    const chevMat = new THREE.MeshBasicMaterial({
+      color: 0x22d3ee,
+      transparent: true,
+      opacity: 0.95,
+    });
+    const chevron = new THREE.Mesh(chevGeo, chevMat);
+    chevron.position.y = 2.15;
+    group.add(chevron);
+
+    this.disposables.push(ringGeo, ringMat, chevGeo, chevMat);
+    return { group, ring, chevron };
   }
 
   private buildTestObstacles(): THREE.Group {
@@ -463,6 +961,135 @@ export class AnimationGymScene {
     group.add(rim);
 
     this.disposables.push(boxGeo, boxMat, rimGeo, rimMat);
+    return group;
+  }
+
+  private makeSignTexture(text: string, hexColor: number): THREE.CanvasTexture {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 96;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      const cssHex = `#${hexColor.toString(16).padStart(6, '0')}`;
+      ctx.strokeStyle = cssHex;
+      ctx.lineWidth = 8;
+      ctx.strokeRect(4, 4, canvas.width - 8, canvas.height - 8);
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = 'bold 38px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, canvas.width / 2, canvas.height / 2);
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  private buildFallTestPlatforms(): THREE.Group {
+    const group = new THREE.Group();
+    group.name = 'fall_test_platforms';
+
+    for (const fp of GYM_PROPS.fallPlatforms) {
+      const boxH = fp.height - 0.08;
+      const boxGeo = new THREE.BoxGeometry(fp.width, boxH, fp.depth);
+      const boxMat = new THREE.MeshStandardMaterial({
+        map: this.textures.blockoutGrid,
+        roughness: 0.84,
+        metalness: 0.06,
+      });
+      const box = new THREE.Mesh(boxGeo, boxMat);
+      box.position.set(fp.x, boxH / 2, fp.z);
+      box.castShadow = true;
+      box.receiveShadow = true;
+      group.add(box);
+
+      // Non-coplanar colored top slab (zero z-fighting)
+      const rimGeo = new THREE.BoxGeometry(fp.width + 0.08, 0.08, fp.depth + 0.08);
+      const rimMat = new THREE.MeshStandardMaterial({
+        color: fp.color,
+        roughness: 0.42,
+        metalness: 0.16,
+      });
+      const rim = new THREE.Mesh(rimGeo, rimMat);
+      rim.position.set(fp.x, fp.height - 0.04, fp.z);
+      rim.castShadow = true;
+      rim.receiveShadow = true;
+      group.add(rim);
+
+      // Procedural canvas height label on south face (offset +0.015m -> zero z-fighting)
+      const signTex = this.makeSignTexture(fp.label, fp.color);
+      const signGeo = new THREE.PlaneGeometry(1.6, 0.6);
+      const signMat = new THREE.MeshStandardMaterial({
+        map: signTex,
+        roughness: 0.55,
+        metalness: 0.05,
+      });
+      const sign = new THREE.Mesh(signGeo, signMat);
+      sign.position.set(fp.x, Math.min(fp.height - 0.48, 1.85), fp.maxZ + 0.018);
+      sign.receiveShadow = true;
+      group.add(sign);
+
+      this.disposables.push(boxGeo, boxMat, rimGeo, rimMat, signTex, signGeo, signMat);
+    }
+
+    // Glowing floor teleporter portals at base of height-test platforms
+    for (let i = 0; i < GYM_PROPS.teleporters.length; i++) {
+      const tp = GYM_PROPS.teleporters[i];
+      const discGeo = new THREE.CircleGeometry(tp.radius, 32);
+      const discMat = new THREE.MeshBasicMaterial({
+        color: tp.color,
+        transparent: true,
+        opacity: 0.34,
+        depthWrite: false,
+      });
+      const disc = new THREE.Mesh(discGeo, discMat);
+      disc.rotation.x = -Math.PI / 2;
+      disc.position.set(tp.x, 0.014, tp.z);
+      group.add(disc);
+
+      const ringGeo = new THREE.TorusGeometry(tp.radius, 0.048, 10, 36);
+      const ringMat = new THREE.MeshStandardMaterial({
+        color: tp.color,
+        emissive: tp.color,
+        emissiveIntensity: 0.9,
+        roughness: 0.25,
+        metalness: 0.2,
+      });
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.rotation.x = Math.PI / 2;
+      ring.position.set(tp.x, 0.028, tp.z);
+      group.add(ring);
+
+      const beaconGeo = new THREE.CylinderGeometry(tp.radius * 0.88, tp.radius * 0.96, 1.15, 24, 1, true);
+      const beaconMat = new THREE.MeshBasicMaterial({
+        color: tp.color,
+        transparent: true,
+        opacity: 0.14,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const beacon = new THREE.Mesh(beaconGeo, beaconMat);
+      beacon.position.set(tp.x, 0.58, tp.z);
+      group.add(beacon);
+
+      const padTex = this.makeSignTexture(`↑ ${tp.label}`, tp.color);
+      const padGeo = new THREE.PlaneGeometry(0.95, 0.36);
+      const padMat = new THREE.MeshBasicMaterial({
+        map: padTex,
+        transparent: true,
+      });
+      const padLabel = new THREE.Mesh(padGeo, padMat);
+      padLabel.rotation.x = -Math.PI / 2;
+      padLabel.position.set(tp.x, 0.018, tp.z + tp.radius + 0.24);
+      group.add(padLabel);
+
+      this.teleporterVisuals.push({ ring, disc, beacon, phase: i * 1.4 });
+      this.disposables.push(discGeo, discMat, ringGeo, ringMat, beaconGeo, beaconMat, padTex, padGeo, padMat);
+    }
+
     return group;
   }
 
@@ -604,8 +1231,10 @@ export class AnimationGymScene {
   public resetPosition(): void {
     this.audio.unlock();
     this.audio.playUiClick();
+    this.clearInputs();
     this.sim = createInitialGymCharacter();
     this.dummy = createInitialDummy();
+    this.resetNpc();
     this.landCamDip = 0;
     this.shakeTrauma = 0;
     this.hasSampledFeetWorld = false;
@@ -620,18 +1249,142 @@ export class AnimationGymScene {
     this.emitHud(true);
   }
 
+  private getLockedNpc(): NpcState | null {
+    if (!this.autoLockedNpcId) return null;
+    return this.npcs.find((n) => n.id === this.autoLockedNpcId && n.aiState !== 'KNOCKED_OUT') ?? null;
+  }
+
+  private getNearestNpc(onlyTalkable = false): NpcState {
+    let best = this.npcs[0];
+    let bestDist = Infinity;
+    for (let i = 0; i < this.npcs.length; i++) {
+      const n = this.npcs[i];
+      if (onlyTalkable && (n.aiState === 'KNOCKED_OUT' || !n.nearPlayer)) continue;
+      const d = Math.hypot(n.x - this.sim.x, n.z - this.sim.z);
+      if (d < bestDist) {
+        bestDist = d;
+        best = n;
+      }
+    }
+    return best;
+  }
+
+  private getPrimaryHudNpc(): NpcState {
+    const dialogNpc = this.activeDialogNpcId
+      ? this.npcs.find((n) => n.id === this.activeDialogNpcId && n.dialogOpen)
+      : undefined;
+    if (dialogNpc) return dialogNpc;
+    const locked = this.getLockedNpc();
+    if (locked) return locked;
+    return this.getNearestNpc();
+  }
+
+  private orientTowardLockedNpc(): void {
+    const locked = this.getLockedNpc();
+    if (!locked) return;
+    const dx = locked.x - this.sim.x;
+    const dz = locked.z - this.sim.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist > 0.05 && dist <= NPC_CONFIG.lockOnAssistRange) {
+      // Orient ONLY character yaw toward locked NPC; never alter free camera orbit
+      this.sim.yaw = Math.atan2(dx, dz);
+    }
+  }
+
+  public resetNpc(): void {
+    const prevMode = this.npcs[0]?.behaviorMode ?? 'AUTO';
+    clearNpcsState();
+    this.npcs = createDefaultNpcs();
+    this.benchSlots = createGymBenchSlots();
+    this.farmState = createDefaultFarmState();
+    saveFarmState(this.farmState);
+    this.updateFarmVisuals();
+    this.autoLockedNpcId = null;
+    this.autoLockTimer = 0;
+    this.activeDialogNpcId = null;
+    this.npcDialogText = '';
+    for (let i = 0; i < this.npcs.length; i++) {
+      const npc = this.npcs[i];
+      npc.behaviorMode = prevMode;
+      const rig = this.npcRigs[i];
+      if (!rig) continue;
+      evaluateNpcPose(npc, this.npcPoses[i]);
+      evaluateNpcPose(npc, this.npcTargetPoses[i]);
+      applyUeMannequinPose(rig, this.npcPoses[i]);
+      rig.root.position.set(npc.x, npc.y, npc.z);
+      rig.root.rotation.y = npc.yaw;
+      this.clampNpcRigToGround(npc, rig);
+    }
+    if (prevMode !== 'AUTO') {
+      saveNpcsState(this.npcs);
+    }
+    if (this.lockRingGroup) this.lockRingGroup.visible = false;
+    this.emitHud(true);
+  }
+
+  public setNpcBehaviorMode(mode: NpcBehaviorMode): void {
+    this.audio.unlock();
+    this.audio.playUiClick();
+    const target = this.getLockedNpc();
+    if (target) {
+      setNpcBehaviorModeState(target, mode, this.sim.dead);
+    } else {
+      for (let i = 0; i < this.npcs.length; i++) {
+        setNpcBehaviorModeState(this.npcs[i], mode, this.sim.dead);
+      }
+    }
+    saveNpcsState(this.npcs);
+    this.emitHud(true);
+  }
+
+  public triggerNpcTalk(): void {
+    if (this.sim.dead) return;
+    const locked = this.getLockedNpc();
+    const candidate = locked && locked.nearPlayer ? locked : this.getNearestNpc(true);
+    if (!candidate || candidate.aiState === 'KNOCKED_OUT' || !candidate.nearPlayer) return;
+    this.audio.unlock();
+    this.audio.playUiClick();
+    this.syncNpcPlayerSnapshot();
+    const line = triggerNpcTalkState(candidate, this.npcPlayerSnap, this.npcTime);
+    if (line) {
+      this.activeDialogNpcId = candidate.id;
+      this.npcDialogText = line;
+      saveNpcsState(this.npcs);
+      this.emitHud(true);
+    }
+  }
+
+  public closeNpcDialog(): void {
+    for (let i = 0; i < this.npcs.length; i++) {
+      if (this.npcs[i].dialogOpen) closeNpcDialogState(this.npcs[i]);
+    }
+    this.activeDialogNpcId = null;
+    this.npcDialogText = '';
+    this.emitHud(true);
+  }
+
   public setVirtualMove(x: number, y: number): void {
+    if (this.sim.dead) {
+      this.virtualMoveX = 0;
+      this.virtualMoveY = 0;
+      return;
+    }
     this.virtualMoveX = THREE.MathUtils.clamp(x, -1, 1);
     this.virtualMoveY = THREE.MathUtils.clamp(y, -1, 1);
   }
 
   public setVirtualSprint(active: boolean): void {
+    if (this.sim.dead) {
+      this.virtualSprint = false;
+      return;
+    }
     this.virtualSprint = active;
     if (active) this.virtualCrouch = false;
     this.emitHud(true);
   }
 
   public triggerCrouchToggle(): void {
+    if (this.sim.dead || this.sim.staggerTimer > 0) return;
     this.audio.unlock();
     if (this.sim.ledgeActive) {
       this.triggerLedgeDrop();
@@ -642,6 +1395,7 @@ export class AnimationGymScene {
       this.heldKeys.has('ShiftLeft') ||
       this.heldKeys.has('ShiftRight') ||
       this.sim.state === 'SPRINT' ||
+      this.sim.state === 'SPRINT_TURN' ||
       this.sim.horizontalSpeed >= GYM_PHYSICS.slideMinSpeed;
     if (isSprintingNow && this.sim.slideTimer <= 0 && !this.sim.crouching) {
       this.queuedCrouch = true;
@@ -654,8 +1408,14 @@ export class AnimationGymScene {
   }
 
   public triggerJump(pressed: boolean): void {
+    if (this.sim.dead) {
+      this.virtualJumpHeld = false;
+      this.queuedJump = false;
+      return;
+    }
     if (pressed) {
       this.audio.unlock();
+      if (this.sim.staggerTimer > 0) return;
       if (this.sim.ledgeActive) {
         this.triggerLedgeClimbUp();
         return;
@@ -668,21 +1428,28 @@ export class AnimationGymScene {
   }
 
   public triggerPunch(): void {
+    if (this.sim.dead || this.sim.staggerTimer > 0) return;
     this.audio.unlock();
+    this.orientTowardLockedNpc();
     requestGymAttack(this.sim, 'PUNCH', this.dummy);
   }
 
   public triggerKick(): void {
+    if (this.sim.dead || this.sim.staggerTimer > 0) return;
     this.audio.unlock();
+    this.orientTowardLockedNpc();
     requestGymAttack(this.sim, 'KICK', this.dummy);
   }
 
   public triggerSpinKick(side?: 'L' | 'R'): void {
+    if (this.sim.dead || this.sim.staggerTimer > 0) return;
     this.audio.unlock();
+    this.orientTowardLockedNpc();
     requestSpinKick(this.sim, side);
   }
 
   public triggerClimb(): void {
+    if (this.sim.dead || this.sim.staggerTimer > 0) return;
     this.audio.unlock();
     if (requestClimbToggle(this.sim)) {
       this.audio.playJump();
@@ -758,6 +1525,11 @@ export class AnimationGymScene {
       e.preventDefault();
     }
     this.audio.unlock();
+    if (e.code === 'KeyR' && !e.repeat) {
+      this.resetPosition();
+      return;
+    }
+    if (this.sim.dead) return;
     if (this.sim.ledgeActive && !e.repeat) {
       if (e.code === 'Space' || e.code === 'KeyW' || e.code === 'ArrowUp') {
         this.heldKeys.add(e.code);
@@ -782,7 +1554,17 @@ export class AnimationGymScene {
     if (e.code === 'KeyK' && !e.repeat) this.triggerKick();
     if (e.code === 'KeyL' && !e.repeat) this.triggerSpinKick();
     if (e.code === 'KeyE' && !e.repeat) this.triggerClimb();
-    if (e.code === 'KeyR' && !e.repeat) this.resetPosition();
+    if (e.code === 'KeyT' && !e.repeat) {
+      const anyOpen = this.npcs.some((n) => n.dialogOpen);
+      if (anyOpen) {
+        this.closeNpcDialog();
+      } else if (this.npcs.some((n) => n.nearPlayer && n.aiState !== 'KNOCKED_OUT')) {
+        this.triggerNpcTalk();
+      }
+    }
+    if (e.code === 'Escape' && this.npcs.some((n) => n.dialogOpen)) {
+      this.closeNpcDialog();
+    }
     this.heldKeys.add(e.code);
   };
 
@@ -826,7 +1608,29 @@ export class AnimationGymScene {
       this.sim.state === 'SLIDE_EXIT' ||
       this.sim.slideExitTimer > 0;
     const crouchDirLabel = this.sim.crouchDirLabel;
-    const key = `${this.sim.state}|${crouchDirLabel}|${jumpVariant}|${this.sim.punchMove}|${this.sim.kickMove}|${this.sim.nearLadder}|${this.sim.ladderActive}|${this.sim.ladderCresting}|${this.sim.ledgeActive}|${sprinting}|${crouching}|${sliding}|${this.sim.leftStepIndex}|${this.sim.rightStepIndex}`;
+    const fallDistRounded = Math.round(this.sim.lastFallDistance * 10) / 10;
+    const fallSevRounded = Math.round(this.sim.landSeverityValue * 100) / 100;
+    const fallRatioRounded = Math.round(this.sim.landDamageRatio * 100) / 100;
+    const staggered = this.sim.staggerTimer > 0 && this.sim.landActionLocked;
+    const primaryNpc = this.getPrimaryHudNpc();
+    const lockedNpc = this.getLockedNpc();
+    const anyNear = this.npcs.some((n) => n.nearPlayer && n.aiState !== 'KNOCKED_OUT');
+    const chatSpeakerNpc = this.npcs.find((n) => n.aiState === 'NPC_CHAT' && n.chatLine);
+    const npcFearRounded = Math.round(primaryNpc.emotions.fear);
+    const npcAngerRounded = Math.round(primaryNpc.emotions.anger);
+    const npcTrustRounded = Math.round(primaryNpc.emotions.trust);
+    const npcHpRounded = Math.round(primaryNpc.hp);
+    const npcKnockedOut = primaryNpc.aiState === 'KNOCKED_OUT';
+    const npcLineToast =
+      !primaryNpc.dialogOpen && !chatSpeakerNpc && primaryNpc.lineTimer > 0
+        ? primaryNpc.lastLine
+        : '';
+    const lockedDistRounded = lockedNpc
+      ? Math.round(Math.hypot(lockedNpc.x - this.sim.x, lockedNpc.z - this.sim.z) * 10) / 10
+      : 0;
+    const npcChatSpeaker = chatSpeakerNpc ? chatSpeakerNpc.name : '';
+    const npcChatText = chatSpeakerNpc ? chatSpeakerNpc.chatLine : '';
+    const key = `${this.sim.state}|${crouchDirLabel}|${jumpVariant}|${this.sim.punchMove}|${this.sim.kickMove}|${this.sim.nearLadder}|${this.sim.ladderActive}|${this.sim.ladderCresting}|${this.sim.ledgeActive}|${sprinting}|${crouching}|${sliding}|${this.sim.leftStepIndex}|${this.sim.rightStepIndex}|${this.sim.hp}|${this.sim.dead}|${staggered}|${fallDistRounded}|${this.sim.lastFallDamage}|${fallSevRounded}|${this.fallStats.deaths}|${primaryNpc.id}|${primaryNpc.role}|${primaryNpc.routinePhase}|${primaryNpc.aiState}|${primaryNpc.behaviorMode}|${primaryNpc.combatPhase}|${primaryNpc.attackType}|${primaryNpc.jumping}|${npcFearRounded}|${npcAngerRounded}|${npcHpRounded}|${anyNear}|${primaryNpc.dialogOpen}|${npcLineToast}|${this.autoLockedNpcId}|${lockedDistRounded}|${npcChatSpeaker}|${npcChatText}|${this.farmState.harvestCount}`;
     if (!force && key === this.lastHudKey) return;
     this.lastHudKey = key;
     this.onHudUpdate({
@@ -850,6 +1654,43 @@ export class AnimationGymScene {
       rightDriftX,
       leftStepIndex: this.sim.leftStepIndex,
       rightStepIndex: this.sim.rightStepIndex,
+      hp: Math.round(this.sim.hp),
+      maxHp: this.sim.maxHp,
+      dead: this.sim.dead,
+      staggered,
+      lastFallDistance: fallDistRounded,
+      lastFallDamage: this.sim.lastFallDamage,
+      lastFallSeverity: fallSevRounded,
+      lastFallDamageRatio: fallRatioRounded,
+      deaths: this.fallStats.deaths,
+      npcName: primaryNpc.name,
+      npcRole: primaryNpc.role,
+      npcRoutinePhase: primaryNpc.routinePhase,
+      npcEnergy: Math.round(primaryNpc.needs.energy),
+      npcSocial: Math.round(primaryNpc.needs.social),
+      npcBoredom: Math.round(primaryNpc.needs.boredom),
+      npcAiState: primaryNpc.aiState,
+      npcBehaviorMode: primaryNpc.behaviorMode,
+      npcCombatPhase: primaryNpc.combatPhase,
+      npcAttackType: primaryNpc.attackType,
+      npcFear: npcFearRounded,
+      npcAnger: npcAngerRounded,
+      npcTrust: npcTrustRounded,
+      npcHp: npcHpRounded,
+      npcMaxHp: primaryNpc.maxHp,
+      npcNear: anyNear,
+      npcJumping: primaryNpc.jumping,
+      npcKnockedOut,
+      npcDialogOpen: primaryNpc.dialogOpen,
+      npcDialogText: primaryNpc.dialogOpen ? this.npcDialogText : '',
+      npcLineToast,
+      lockedNpcId: this.autoLockedNpcId,
+      lockedNpcName: lockedNpc ? lockedNpc.name : '',
+      lockedNpcDistance: lockedDistRounded,
+      npcCount: this.npcs.length,
+      npcChatSpeaker,
+      npcChatText,
+      farmHarvestCount: this.farmState.harvestCount,
     });
   }
 
@@ -886,20 +1727,217 @@ export class AnimationGymScene {
     }
     if (this.sim.landEvent > 0) {
       this.audio.playLand(this.sim.landEvent);
-      this.landCamDip = -Math.min(0.22, this.sim.landEvent * 0.2);
-      this.shakeTrauma = Math.min(0.25, this.shakeTrauma + this.sim.landEvent * 0.14);
+      const heavy = this.sim.fallDeathEvent
+        ? 0.42
+        : this.sim.staggerTimer > 0
+          ? 0.34
+          : this.sim.hardLandTimer > 0
+            ? 0.26
+            : 0.2;
+      this.landCamDip = -Math.min(0.45, this.sim.landEvent * heavy);
+      const shakeBoost = this.sim.fallDeathEvent ? 0.52 : this.sim.staggerTimer > 0 ? 0.42 : 0.16;
+      this.shakeTrauma = Math.min(0.65, this.shakeTrauma + this.sim.landEvent * shakeBoost);
+    }
+    if (this.sim.fallDeathEvent || this.sim.fallDamageEvent > 0) {
+      this.fallStats.lastFallDistance = Math.round(this.sim.lastFallDistance * 100) / 100;
+      this.fallStats.maxFallDistance = Math.max(
+        this.fallStats.maxFallDistance,
+        this.fallStats.lastFallDistance
+      );
+      this.fallStats.lastFallDamage = this.sim.lastFallDamage;
+      if (this.sim.fallDeathEvent) {
+        this.fallStats.deaths += 1;
+        this.clearInputs();
+      }
+      saveFallStats(this.fallStats);
+      this.emitHud(true);
+    }
+    if (this.sim.teleportEvent) {
+      this.audio.playUiClick();
+      this.hasSampledFeetWorld = false;
+      this.stairHipClampOffset = 0;
+      this.teleportCameraSnap = true;
+      this.landCamDip = 0;
+      this.emitHud(true);
     }
     if (this.sim.punchHitEvent) {
+      const isKick = this.sim.attackMode === 'KICK';
+      const isSpinKick =
+        isKick && (this.sim.kickMove === 'KICK_SPIN_R' || this.sim.kickMove === 'KICK_SPIN_L');
+      const power = isSpinKick ? 1.55 : isKick ? 1.25 : 1.0;
+
       const hitCheck = computeDummyHitCheck(this.sim, this.dummy);
       if (hitCheck.hit) {
-        const isKick = this.sim.attackMode === 'KICK';
-        const isSpinKick =
-          isKick && (this.sim.kickMove === 'KICK_SPIN_R' || this.sim.kickMove === 'KICK_SPIN_L');
-        const power = isSpinKick ? 1.55 : isKick ? 1.25 : 1.0;
         triggerDummyHit(this.dummy, this.sim.x, this.sim.z, power);
         this.audio.playPunchHit();
         this.shakeTrauma = Math.min(0.36, this.shakeTrauma + 0.18 * power);
       }
+
+      // Check real punch/kick reach prioritizing AUTO_LOCK target first
+      this.syncNpcPlayerSnapshot();
+      const orderedNpcs = this.autoLockedNpcId
+        ? [...this.npcs].sort((a, b) =>
+            a.id === this.autoLockedNpcId ? -1 : b.id === this.autoLockedNpcId ? 1 : 0
+          )
+        : this.npcs;
+      for (let i = 0; i < orderedNpcs.length; i++) {
+        const candidate = orderedNpcs[i];
+        const isLockedTarget = candidate.id === this.autoLockedNpcId;
+        const npcHit = computePlayerNpcHitCheck(
+          this.npcPlayerSnap,
+          candidate,
+          isLockedTarget
+        );
+        if (npcHit.hit) {
+          const dmg = isSpinKick ? 34 : isKick ? 24 : 18;
+          const result = applyNpcHit(
+            candidate,
+            dmg,
+            this.sim.x,
+            this.sim.z,
+            this.npcTime,
+            undefined,
+            isKick ? 'KICK' : 'PUNCH',
+            this.benchSlots
+          );
+          if (result.applied) {
+            this.audio.playPunchHit();
+            this.shakeTrauma = Math.min(0.4, this.shakeTrauma + 0.19 * power);
+            for (let j = 0; j < this.npcs.length; j++) {
+              interruptNpcSocialAndReact(
+                this.npcs[j],
+                candidate.id,
+                candidate.name,
+                this.npcTime,
+                this.benchSlots
+              );
+            }
+            if (candidate.aiState === 'KNOCKED_OUT') {
+              if (this.autoLockedNpcId === candidate.id) {
+                this.autoLockedNpcId = null;
+                this.autoLockTimer = 0;
+              }
+            } else {
+              // AUTO_LOCK by hit: lock onto struck NPC and refresh 5s timer
+              this.autoLockedNpcId = candidate.id;
+              this.autoLockTimer = NPC_CONFIG.autoLockDurationSec;
+            }
+            saveNpcsState(this.npcs);
+            this.emitHud(true);
+            break;
+          }
+        }
+      }
+    }
+
+    // Step passive farm growth & all offline local-AI NPCs, roles, bench routines & grounding clamps
+    this.npcTime += dt;
+    stepFarmState(this.farmState, dt);
+    this.farmVisualTimer += dt;
+    this.farmSaveTimer += dt;
+    if (this.farmVisualTimer >= 0.25) {
+      this.farmVisualTimer = 0;
+      this.updateFarmVisuals();
+    }
+    if (this.farmSaveTimer >= 5.0) {
+      this.farmSaveTimer = 0;
+      saveFarmState(this.farmState);
+    }
+    this.syncNpcPlayerSnapshot();
+    let anyNpcChanged = false;
+    for (let i = 0; i < this.npcs.length; i++) {
+      const npc = this.npcs[i];
+      const rig = this.npcRigs[i];
+      const pose = this.npcPoses[i];
+      const targetPose = this.npcTargetPoses[i];
+      const npcStep = stepNpcBrain(
+        npc,
+        this.npcPlayerSnap,
+        this.npcObstacles,
+        dt,
+        this.npcTime,
+        undefined,
+        this.benchSlots,
+        this.npcs,
+        this.farmState
+      );
+      if (npcStep.attackHitEvent) {
+        const hitRes = applyPlayerCombatDamage(this.sim, npcStep.attackHitEvent.damage);
+        if (hitRes.damage > 0) {
+          this.audio.playPunchHit();
+          const boost = npcStep.attackHitEvent.type === 'KICK' ? 0.34 : 0.24;
+          this.shakeTrauma = Math.min(0.6, this.shakeTrauma + boost);
+          if (hitRes.killed) {
+            this.fallStats.deaths += 1;
+            saveFallStats(this.fallStats);
+            this.clearInputs();
+          }
+          this.emitHud(true);
+        }
+      }
+      if (npcStep.stateChanged) anyNpcChanged = true;
+
+      evaluateNpcPose(npc, targetPose);
+      dampGymPose(
+        pose,
+        targetPose,
+        dt,
+        false,
+        false,
+        null,
+        npc.aiState === 'KNOCKED_OUT',
+        false,
+        false,
+        false,
+        npc.aiState === 'KNOCKED_OUT'
+      );
+      applyUeMannequinPose(rig, pose);
+      rig.root.position.set(npc.x, npc.y, npc.z);
+      rig.root.rotation.y = npc.yaw;
+      this.clampNpcRigToGround(npc, rig);
+    }
+    if (anyNpcChanged) {
+      saveNpcsState(this.npcs);
+      this.updateFarmVisuals();
+    }
+
+    // Update AUTO_LOCK by camera look vector with hysteresis (auto-releases on KO/range/expiry)
+    if (this.sim.dead) {
+      this.autoLockedNpcId = null;
+      this.autoLockTimer = 0;
+    } else {
+      const lookX = -Math.sin(this.camYaw);
+      const lookZ = -Math.cos(this.camYaw);
+      const lockRes = selectAutoLockByGaze(
+        this.npcs,
+        this.sim.x,
+        this.sim.z,
+        lookX,
+        lookZ,
+        this.autoLockedNpcId,
+        this.autoLockTimer,
+        dt,
+        NPC_CONFIG.lockOnRange
+      );
+      this.autoLockedNpcId = lockRes.lockedId;
+      this.autoLockTimer = lockRes.timer;
+    }
+
+    const lockedTarget = this.getLockedNpc();
+    if (lockedTarget) {
+      this.lockRingGroup.visible = true;
+      this.lockRingGroup.position.set(lockedTarget.x, lockedTarget.y, lockedTarget.z);
+      const pulse = 1 + Math.sin(this.npcTime * 6.5) * 0.06;
+      this.lockRingMesh.scale.set(pulse, 1, pulse);
+      const isSeated =
+        lockedTarget.aiState === 'SITTING' || lockedTarget.aiState === 'SIT_DOWN';
+      this.lockChevronMesh.position.y =
+        (isSeated ? 1.78 : 2.18) + Math.sin(this.npcTime * 5.0) * 0.07;
+      this.lockChevronMesh.rotation.y = this.npcTime * 2.4;
+    } else {
+      this.autoLockedNpcId = null;
+      this.autoLockTimer = 0;
+      this.lockRingGroup.visible = false;
     }
 
     // Update spring-damped test dummy
@@ -952,6 +1990,10 @@ export class AnimationGymScene {
       this.hasSampledFeetWorld ? this.sampledFeetWorld : undefined
     );
     const onStairs = this.sim.leftStepIndex > 0 || this.sim.rightStepIndex > 0;
+    const isCrouchStrafe =
+      this.sim.state === 'CROUCH_WALK' &&
+      (this.sim.crouchDirLabel === 'CROUCH_STRAFE_L' ||
+        this.sim.crouchDirLabel === 'CROUCH_STRAFE_R');
     dampGymPose(
       this.pose,
       this.targetPose,
@@ -967,7 +2009,14 @@ export class AnimationGymScene {
           this.sim.jumpPhase === 'land') &&
           (this.sim.jumpVariant === 'JUMP_IDLE' || this.sim.jumpLandingVariant === 'JUMP_IDLE')),
       onStairs,
-      this.sim.state === 'SLIDE' || this.sim.slideTimer > 0
+      this.sim.state === 'SLIDE' || this.sim.slideTimer > 0,
+      isCrouchStrafe,
+      this.sim.dead ||
+        this.sim.state === 'FALL_DEATH' ||
+        this.sim.state === 'DEAD' ||
+        this.sim.state === 'LAND_HEAVY_DAMAGE' ||
+        this.sim.state === 'LAND_ABSORB' ||
+        this.teleportCameraSnap
     );
     const renderRootY = this.sim.grounded ? this.sim.stairVisualY : this.sim.y;
     applyUeMannequinPose(this.rig, this.pose);
@@ -1002,14 +2051,31 @@ export class AnimationGymScene {
     this.landCamDip = damp(this.landCamDip, 0, 12, dt);
 
     const cosP = Math.cos(this.camPitch);
-    _camTarget.set(this.sim.x, renderRootY + 1.15 + this.landCamDip, this.sim.z);
+    const lookOffsetY = this.sim.dead ? 0.35 : 1.15;
+    _camTarget.set(this.sim.x, renderRootY + lookOffsetY + this.landCamDip, this.sim.z);
     _camDesired.set(
       _camTarget.x + Math.sin(this.camYaw) * cosP * this.camDist,
       Math.max(0.75, _camTarget.y + Math.sin(this.camPitch) * this.camDist),
       _camTarget.z + Math.cos(this.camYaw) * cosP * this.camDist
     );
-    this.camCurrentPos.lerp(_camDesired, 1 - Math.exp(-16 * dt));
-    this.camCurrentLook.lerp(_camTarget, 1 - Math.exp(-16 * dt));
+    if (this.teleportCameraSnap) {
+      this.camCurrentPos.copy(_camDesired);
+      this.camCurrentLook.copy(_camTarget);
+      this.teleportCameraSnap = false;
+    } else {
+      this.camCurrentPos.lerp(_camDesired, 1 - Math.exp(-16 * dt));
+      this.camCurrentLook.lerp(_camTarget, 1 - Math.exp(-16 * dt));
+    }
+
+    // Subtle pulsing animation on floor teleporter portals (zero GC)
+    const tSec = this.lastTimeMs * 0.0035;
+    for (let i = 0; i < this.teleporterVisuals.length; i++) {
+      const tv = this.teleporterVisuals[i];
+      const pulse = 0.5 + 0.5 * Math.sin(tSec + tv.phase);
+      tv.ring.position.y = 0.028 + pulse * 0.022;
+      (tv.disc.material as THREE.MeshBasicMaterial).opacity = 0.24 + pulse * 0.2;
+      (tv.beacon.material as THREE.MeshBasicMaterial).opacity = 0.09 + pulse * 0.1;
+    }
 
     if (this.shakeTrauma > 0.002) {
       const s = this.shakeTrauma * this.shakeTrauma * 0.14;
@@ -1071,6 +2137,34 @@ export class AnimationGymScene {
       return;
     }
 
+    // === DEAD / FALL_DEATH full-body prone ground clamp against walkableSurfaces ===
+    if (this.sim.dead || this.sim.state === 'FALL_DEATH' || this.sim.state === 'DEAD') {
+      this.stairHipClampOffset = 0;
+      this._bodyBox.setFromObject(this.rig.hips);
+      this._bodyBox.getCenter(this._bodyCenter);
+      const bodySurf = getSurfaceHeightAt(
+        this._bodyCenter.x,
+        this._bodyCenter.z,
+        this.sim.y,
+        0.04,
+        0.48,
+        true
+      );
+      const supportTopY =
+        bodySurf.id === 'floor' && this.sim.groundY > 0.05 ? this.sim.groundY : bodySurf.topY;
+      const targetMinY = supportTopY + STAIR_FLOOR_SOLE_OFFSET;
+      const deltaY = targetMinY - this._bodyBox.min.y;
+      if (Math.abs(deltaY) > 0.002) {
+        // Clamp immediately so prone torso/head/arms/feet never sink into floor, step, or block top
+        if (deltaY > 0 || this._bodyBox.min.y > targetMinY + 0.06) {
+          const safeDelta = deltaY > 0 ? Math.min(0.6, deltaY) : Math.max(-0.25, deltaY);
+          this.rig.hips.position.y += safeDelta;
+          this.rig.root.updateMatrixWorld(true);
+        }
+      }
+      return;
+    }
+
     const isIdleStop =
       this.sim.state === 'IDLE' &&
       this.sim.horizontalSpeed <= 0.12 &&
@@ -1122,7 +2216,9 @@ export class AnimationGymScene {
         this.sim.crouching ||
         this.sim.crouchExitTimer > 0 ||
         this.sim.state === 'SLIDE' ||
-        this.sim.state === 'SLIDE_EXIT';
+        this.sim.state === 'SLIDE_EXIT' ||
+        this.sim.state === 'LAND_ABSORB' ||
+        this.sim.state === 'LAND_HEAVY_DAMAGE';
       const lPad = lTopY > 0 || useCrouchPad ? STAIR_FLOOR_SOLE_OFFSET : 0;
       const rPad = rTopY > 0 || useCrouchPad ? STAIR_FLOOR_SOLE_OFFSET : 0;
       const lPen = Math.max(0, lTopY + lPad - leftSoleMinY);
@@ -1135,7 +2231,12 @@ export class AnimationGymScene {
       }
 
       const maxLift =
-        this.sim.state === 'SLIDE' || this.sim.state === 'SLIDE_EXIT' ? 0.5 : 0.28;
+        this.sim.state === 'SLIDE' ||
+        this.sim.state === 'SLIDE_EXIT' ||
+        this.sim.state === 'LAND_ABSORB' ||
+        this.sim.state === 'LAND_HEAVY_DAMAGE'
+          ? 0.5
+          : 0.28;
       const targetHipLift = Math.min(maxLift, maxPen);
       this.stairHipClampOffset = damp(this.stairHipClampOffset, targetHipLift, 20, dt);
       // Immediate same-frame lift on hips.position.y guarantees ZERO pixels sink into obstacle top slabs
@@ -1299,6 +2400,42 @@ export class AnimationGymScene {
     if (finalAdjusted) {
       this.rig.root.updateMatrixWorld(true);
     }
+
+    // Pass 3: Keep CROUCH_IDLE ground-support right hand flush above walkableSurfaces / stepY (zero sink)
+    if (
+      this.sim.crouching &&
+      this.sim.state === 'CROUCH_IDLE' &&
+      this.sim.grounded &&
+      !this.sim.dead &&
+      this.sim.slideTimer <= 0 &&
+      this.sim.crouchExitTimer <= 0 &&
+      this.sim.horizontalSpeed < 0.12
+    ) {
+      let handAdjusted = false;
+      for (let pass = 0; pass < 3; pass++) {
+        this._footBoxR.setFromObject(this.rig.rightHand);
+        this._footBoxR.getCenter(this._boxCenterR);
+        const hSurf = getSurfaceHeightAt(
+          this._boxCenterR.x,
+          this._boxCenterR.z,
+          this.sim.y,
+          0.04,
+          0.55,
+          true
+        );
+        const targetMinY = hSurf.topY + CROUCH_HAND_SOLE_PADDING;
+        const pen = targetMinY - this._footBoxR.min.y;
+        if (pen <= 0.0005) break;
+        const lift = Math.min(0.45, pen * 1.9);
+        this.rig.rightShoulder.rotation.x -= lift * 0.7;
+        this.rig.rightElbow.rotation.x = Math.max(-1.45, this.rig.rightElbow.rotation.x - lift * 0.9);
+        this.rig.root.updateMatrixWorld(true);
+        handAdjusted = true;
+      }
+      if (handAdjusted) {
+        this.rig.root.updateMatrixWorld(true);
+      }
+    }
   }
 
   private afterDraw(cb: () => void): void {
@@ -1334,6 +2471,79 @@ export class AnimationGymScene {
     }
   }
 
+  private syncNpcPlayerSnapshot(): void {
+    this.npcPlayerSnap.x = this.sim.x;
+    this.npcPlayerSnap.y = this.sim.y;
+    this.npcPlayerSnap.z = this.sim.z;
+    this.npcPlayerSnap.yaw = this.sim.yaw;
+    this.npcPlayerSnap.vx = this.sim.vx;
+    this.npcPlayerSnap.vz = this.sim.vz;
+    this.npcPlayerSnap.speed = this.sim.horizontalSpeed;
+    this.npcPlayerSnap.crouching = this.sim.crouching;
+    this.npcPlayerSnap.dead = this.sim.dead;
+    this.npcPlayerSnap.attackMode = this.sim.attackMode;
+    this.npcPlayerSnap.punchMove = this.sim.punchMove;
+    this.npcPlayerSnap.kickMove = this.sim.kickMove;
+  }
+
+  /**
+   * Final post-animation Box3 grounding clamp for any NPC rig against walkableSurfaces
+   * so NPCs never float or sink when idling, fleeing, fighting, sitting on bench, or KO.
+   */
+  private clampNpcRigToGround(npc: NpcState, rig: UeMannequinRig): void {
+    rig.root.updateMatrixWorld(true);
+    if (npc.aiState === 'KNOCKED_OUT') {
+      this._npcBodyBox.setFromObject(rig.hips);
+      this._npcBodyBox.getCenter(this._npcCenter);
+      const surf = getSurfaceHeightAt(
+        this._npcCenter.x,
+        this._npcCenter.z,
+        npc.y,
+        0.04,
+        0.48,
+        true
+      );
+      const targetMinY = surf.topY + STAIR_FLOOR_SOLE_OFFSET;
+      const deltaY = targetMinY - this._npcBodyBox.min.y;
+      if (Math.abs(deltaY) > 0.002) {
+        const safeDelta = deltaY > 0 ? Math.min(0.7, deltaY) : Math.max(-0.25, deltaY);
+        rig.hips.position.y += safeDelta;
+        rig.root.updateMatrixWorld(true);
+      }
+      return;
+    }
+    this._npcBoxL.setFromObject(rig.leftFoot);
+    this._npcBoxR.setFromObject(rig.rightFoot);
+    const minSole = Math.min(this._npcBoxL.min.y, this._npcBoxR.min.y);
+    const isSeated =
+      npc.aiState === 'SITTING' ||
+      npc.aiState === 'SIT_DOWN' ||
+      npc.aiState === 'STAND_UP';
+    const surf = isSeated
+      ? { topY: 0 }
+      : getSurfaceHeightAt(npc.x, npc.z, npc.y, 0.04, 0.45, true);
+    const targetMinY = surf.topY + STAIR_FLOOR_SOLE_OFFSET;
+    const pen = targetMinY - minSole;
+    if (npc.jumping || !npc.grounded) {
+      if (pen > 0.002) {
+        rig.hips.position.y += Math.min(0.45, pen);
+        rig.root.updateMatrixWorld(true);
+      }
+      return;
+    }
+    if (pen > 0.001) {
+      rig.hips.position.y += Math.min(0.35, pen);
+      rig.root.updateMatrixWorld(true);
+    } else if (
+      pen < -0.004 &&
+      npc.aiState !== 'FLEE' &&
+      npc.aiState !== 'FIGHT'
+    ) {
+      rig.hips.position.y += Math.max(-0.25, pen);
+      rig.root.updateMatrixWorld(true);
+    }
+  }
+
   public dispose(): void {
     this.disposed = true;
     window.cancelAnimationFrame(this.frameId);
@@ -1344,6 +2554,9 @@ export class AnimationGymScene {
     document.removeEventListener('visibilitychange', this.handleVisibility);
     this.resizeObserver.disconnect();
     this.rig.dispose();
+    for (let i = 0; i < this.npcRigs.length; i++) {
+      this.npcRigs[i].dispose();
+    }
     this.textures.dispose();
     this.disposables.forEach((d) => d.dispose());
     this.renderer.dispose();

@@ -3,10 +3,19 @@
  * Zero Three.js imports so all physics and animation curves are unit-testable with node:test.
  */
 
+import {
+  clamp01,
+  evaluateFallDamage,
+  FALL_MODEL_CONFIG,
+  smoothStep01 as modelSmoothStep01,
+} from './fallDamageModel';
+
 export type GymState =
   | 'IDLE'
   | 'JOG'
+  | 'JOG_TURN'
   | 'SPRINT'
+  | 'SPRINT_TURN'
   | 'JUMP'
   | 'PUNCH'
   | 'KICK'
@@ -19,7 +28,12 @@ export type GymState =
   | 'CROUCH_WALK'
   | 'CROUCH_EXIT'
   | 'SLIDE'
-  | 'SLIDE_EXIT';
+  | 'SLIDE_EXIT'
+  | 'LAND_ABSORB'
+  | 'LAND_HEAVY_DAMAGE'
+  | 'FALL_DEATH'
+  | 'DEAD';
+export type FallSeverity = 'NONE' | 'HARD' | 'STAGGER' | 'DEAD';
 export type CrouchSubState =
   | 'CROUCH_IDLE'
   | 'CROUCH_WALK_FWD'
@@ -203,6 +217,38 @@ export interface GymCharacterState {
   torsoHeadPitch: number; // smooth damped head gaze stabilization (floats independently)
   idleTime: number;
 
+  // Running/jogging curve turn state (shortest-angle steering, interior bank & stride asymmetry)
+  turnAngle: number; // smoothed shortest signed angle between yaw and desired heading (+ = LEFT, - = RIGHT)
+  turnRate: number; // smoothed angular velocity (rad/s, + = LEFT, - = RIGHT)
+  turnBank: number; // smoothed curve lean magnitude with sign (+ = lean LEFT, - = lean RIGHT)
+  turnHoldTimer: number; // brief release hysteresis so HUD never flickers
+  isTurning: boolean;
+
+  // Health, progressive fall-height/damage tracking, continuous landing severity & lethal FALL_DEATH
+  hp: number;
+  maxHp: number;
+  armorOrReduction?: number; // optional future mitigation fraction in [0, 1]
+  dead: boolean;
+  deathTimer: number; // counts down from FALL_CONFIG.deathDuration -> 0
+  deathSide: -1 | 1;
+  fallStartY: number;
+  fallTracking: boolean;
+  lastFallDistance: number;
+  lastImpactSpeed: number;
+  lastFallDamage: number;
+  landSeverity: FallSeverity;
+  landSeverityValue: number; // continuous severity [0..1]
+  landDamageRatio: number; // fallDamage / Math.max(1, maxHp)
+  landHeightRatio: number; // clamp01((fallDistance - safe) / (lethal - safe))
+  landDuration: number; // exact continuous duration of active LAND_ABSORB / stagger
+  landActionLocked: boolean; // true only when damageRatio >= actionLockDamageRatio
+  hardLandTimer: number;
+  staggerTimer: number;
+  fallDamageEvent: number;
+  fallDeathEvent: boolean;
+  teleportCooldown: number;
+  teleportEvent: string | null;
+
   // Primary live debug state
   state: GymState;
 
@@ -326,6 +372,7 @@ export interface GymPose {
 
   headPitch: number;
   headYaw: number;
+  headRoll: number;
 
   leftClavicleZ: number;
   leftShoulderX: number;
@@ -468,6 +515,155 @@ export const GYM_PROPS = {
     { index: 5, minX: 5.5, maxX: 7.7, minZ: -3.6, maxZ: -3.04, topY: 1.1, isLanding: false },
     { index: 6, minX: 5.5, maxX: 7.7, minZ: -5.2, maxZ: -3.6, topY: 1.32, isLanding: true },
   ],
+  // 3 dedicated fall-test platforms (soft cushion, heavy damage + stagger, lethal prone death)
+  fallPlatforms: [
+    {
+      id: 'plat_soft',
+      tier: 'SOFT' as const,
+      label: 'NV.1 · 2.6m',
+      color: 0x38bdf8,
+      x: 10.6,
+      z: -3.2,
+      width: 2.8,
+      depth: 2.8,
+      height: 2.6,
+      get minX() { return this.x - this.width / 2; },
+      get maxX() { return this.x + this.width / 2; },
+      get minZ() { return this.z - this.depth / 2; },
+      get maxZ() { return this.z + this.depth / 2; },
+    },
+    {
+      id: 'plat_heavy',
+      tier: 'HEAVY' as const,
+      label: 'NV.2 · 4.6m',
+      color: 0xf59e0b,
+      x: 14.4,
+      z: -3.2,
+      width: 2.8,
+      depth: 2.8,
+      height: 4.6,
+      get minX() { return this.x - this.width / 2; },
+      get maxX() { return this.x + this.width / 2; },
+      get minZ() { return this.z - this.depth / 2; },
+      get maxZ() { return this.z + this.depth / 2; },
+    },
+    {
+      id: 'plat_lethal',
+      tier: 'LETHAL' as const,
+      label: 'NV.3 · 8.4m',
+      color: 0xef4444,
+      x: 18.8,
+      z: -3.6,
+      width: 3.2,
+      depth: 3.2,
+      height: 8.4,
+      get minX() { return this.x - this.width / 2; },
+      get maxX() { return this.x + this.width / 2; },
+      get minZ() { return this.z - this.depth / 2; },
+      get maxZ() { return this.z + this.depth / 2; },
+    },
+  ],
+  // Base ground teleporters warping directly onto the top of each fall-test platform (~0.8s cooldown)
+  teleporters: [
+    {
+      id: 'tp_soft',
+      platformId: 'plat_soft',
+      label: '2.6m',
+      color: 0x38bdf8,
+      x: 10.6,
+      z: -0.9,
+      radius: 0.72,
+      targetX: 10.6,
+      targetY: 2.6,
+      targetZ: -3.2,
+    },
+    {
+      id: 'tp_heavy',
+      platformId: 'plat_heavy',
+      label: '4.6m',
+      color: 0xf59e0b,
+      x: 14.4,
+      z: -0.9,
+      radius: 0.76,
+      targetX: 14.4,
+      targetY: 4.6,
+      targetZ: -3.2,
+    },
+    {
+      id: 'tp_lethal',
+      platformId: 'plat_lethal',
+      label: '8.4m',
+      color: 0xef4444,
+      x: 18.8,
+      z: -1.1,
+      radius: 0.8,
+      targetX: 18.8,
+      targetY: 8.4,
+      targetZ: -3.6,
+    },
+  ],
+  // Interactive 2-seat wooden gym bench in open right-foreground facing +Z toward the camera
+  bench: {
+    id: 'bench_gym',
+    x: 3.4,
+    z: 1.6,
+    width: 2.1,
+    depth: 0.62,
+    seatHeight: 0.48,
+    backrestHeight: 0.9,
+    get minX() { return this.x - this.width / 2; },
+    get maxX() { return this.x + this.width / 2; },
+    get minZ() { return this.z - this.depth / 2; },
+    get maxZ() { return this.z + this.depth / 2; },
+  },
+  // Compact FARMER zone in open left-foreground (zero overlap with walls/hurdle/dummy/spawn)
+  farm: {
+    id: 'farm_zone',
+    x: -6.2,
+    z: 3.1,
+    width: 3.6,
+    depth: 3.2,
+    bedHeight: 0.24,
+    beds: [
+      {
+        id: 'farm_bed_0',
+        x: -7.25,
+        z: 3.1,
+        width: 1.02,
+        depth: 2.2,
+        height: 0.24,
+        get minX() { return this.x - this.width / 2; },
+        get maxX() { return this.x + this.width / 2; },
+        get minZ() { return this.z - this.depth / 2; },
+        get maxZ() { return this.z + this.depth / 2; },
+      },
+      {
+        id: 'farm_bed_1',
+        x: -5.15,
+        z: 3.1,
+        width: 1.02,
+        depth: 2.2,
+        height: 0.24,
+        get minX() { return this.x - this.width / 2; },
+        get maxX() { return this.x + this.width / 2; },
+        get minZ() { return this.z - this.depth / 2; },
+        get maxZ() { return this.z + this.depth / 2; },
+      },
+    ],
+    crate: {
+      id: 'farm_crate',
+      x: -6.2,
+      z: 1.72,
+      width: 0.72,
+      depth: 0.5,
+      height: 0.42,
+      get minX() { return this.x - this.width / 2; },
+      get maxX() { return this.x + this.width / 2; },
+      get minZ() { return this.z - this.depth / 2; },
+      get maxZ() { return this.z + this.depth / 2; },
+    },
+    restSpot: { x: -6.2, z: 4.85, yaw: 0 },
+  },
 } as const;
 
 export const FOOT_SOLE_HEIGHT = 0.06; // exact ankle-pivot -> sole-bottom offset matching ueMannequin.ts
@@ -550,6 +746,18 @@ export const walkableSurfaces: readonly WalkableSurface[] = [
     topY: st.topY,
     isStair: true,
     stepIndex: st.index,
+  })),
+  ...GYM_PROPS.fallPlatforms.map((fp) => ({
+    id: fp.id,
+    minX: fp.minX,
+    maxX: fp.maxX,
+    minZ: fp.minZ,
+    maxZ: fp.maxZ,
+    visualPadX: 0.04,
+    visualPadZ: 0.04,
+    topY: fp.height,
+    isStair: false,
+    stepIndex: 0,
   })),
 ];
 
@@ -687,6 +895,7 @@ export const GYM_PHYSICS = {
   ladderSpeed: 2.2,
   crestDuration: CLIMB_EXIT_DURATION,
   crouchSpeed: 3.15,
+  crouchStrafeSpeed: 1.12,
   crouchExitDuration: 0.24,
   slideDuration: 0.62,
   slideExitDuration: 0.24,
@@ -698,6 +907,93 @@ export const GYM_PHYSICS = {
   crouchHeight: 1.15,
   slideHeight: 0.72,
 } as const;
+
+export const TURN_CONFIG = {
+  minSpeed: 1.4,
+  enterTurnAngle: 0.22, // ~12.6° input-to-heading delta
+  enterTurnRate: 1.15, // rad/s sustained curve turning
+  exitTurnAngle: 0.1, // hysteresis to avoid flickering JOG <-> JOG_TURN
+  exitTurnRate: 0.65,
+  maxTurnRate: 4.5,
+  jogSteerRate: 12.2, // agile curved turn in JOG (rad/s exponential rate)
+  sprintSteerRate: 9.0, // wider athletic carve in SPRINT
+  jogBankMax: 0.22, // ~12.6° total curve lean in JOG
+  sprintBankMax: 0.36, // ~20.6° total curve lean in SPRINT
+  minHipAbduct: 0.06, // prevents inner knee/foot scissoring on curves
+  bankDamp: 12.5,
+  rateDamp: 12.5,
+  holdTime: 0.16,
+} as const;
+
+export interface FallConfig {
+  maxHp: number;
+  hardFallDistance: number; // m -> LAND_SOFT_ABSORB (walking off 2.4–2.6m platform triggers quick cushion)
+  hardFallSpeed: number; // m/s fallback trigger
+  staggerFallDistance: number; // m -> LAND_HEAVY_DAMAGE (jumping off 2.4m or walking off 4.6m triggers damage + stun)
+  staggerFallSpeed: number; // m/s fallback trigger
+  lethalFallDistance: number; // m -> FALL_DEATH / DEAD (walking/jumping off 8.4m lethal tower)
+  lethalFallSpeed: number; // m/s fallback trigger
+  hardLandDuration: number;
+  staggerDuration: number;
+  deathDuration: number;
+  hardDamage: number;
+  staggerMinDamage: number;
+  staggerMaxDamage: number;
+  teleportCooldown: number;
+}
+
+export const FALL_CONFIG: FallConfig = {
+  maxHp: FALL_MODEL_CONFIG.defaultMaxHp,
+  hardFallDistance: FALL_MODEL_CONFIG.safeFallHeight,
+  hardFallSpeed: FALL_MODEL_CONFIG.absorbTriggerSpeed,
+  staggerFallDistance: 3.6,
+  staggerFallSpeed: 12.6,
+  lethalFallDistance: FALL_MODEL_CONFIG.lethalFallHeight,
+  lethalFallSpeed: FALL_MODEL_CONFIG.lethalFallSpeed,
+  hardLandDuration: 0.34,
+  staggerDuration: 0.92,
+  deathDuration: FALL_MODEL_CONFIG.deathDuration,
+  hardDamage: 0,
+  staggerMinDamage: 24,
+  staggerMaxDamage: 86,
+  teleportCooldown: FALL_MODEL_CONFIG.teleportCooldown,
+};
+
+export function computeFallOutcome(
+  fallDistance: number,
+  impactSpeed: number,
+  cfg: FallConfig = FALL_CONFIG
+): { severity: FallSeverity; damage: number } {
+  const res = evaluateFallDamage(
+    {
+      fallDistance,
+      impactSpeed,
+      hp: cfg.maxHp,
+      maxHp: cfg.maxHp,
+      armorOrReduction: 0,
+    },
+    {
+      ...FALL_MODEL_CONFIG,
+      defaultMaxHp: cfg.maxHp,
+      safeFallHeight: cfg.hardFallDistance,
+      absorbTriggerSpeed: cfg.hardFallSpeed,
+      lethalFallHeight: cfg.lethalFallDistance,
+      lethalFallSpeed: cfg.lethalFallSpeed,
+      baseLethalDamage: cfg.maxHp,
+      deathDuration: cfg.deathDuration,
+      teleportCooldown: cfg.teleportCooldown,
+    }
+  );
+  const severity: FallSeverity =
+    res.tier === 'DEAD'
+      ? 'DEAD'
+      : res.tier === 'STAGGER'
+        ? 'STAGGER'
+        : res.tier === 'ABSORB'
+          ? 'HARD'
+          : 'NONE';
+  return { severity, damage: res.fallDamage };
+}
 
 /**
  * Returns true if the character has enough vertical clearance to stand up at (sim.x, sim.z).
@@ -1461,7 +1757,7 @@ const _locomotionJogTmp: GymPose = {
   hipsX: 0, hipsY: 0, hipsZ: 0, hipsPitch: 0, hipsRoll: 0, hipsYaw: 0,
   spinePitch: 0, spineRoll: 0, spineYaw: 0,
   chestPitch: 0, chestRoll: 0, chestYaw: 0, chestLift: 0,
-  headPitch: 0, headYaw: 0,
+  headPitch: 0, headYaw: 0, headRoll: 0,
   leftClavicleZ: 0, leftShoulderX: 0, leftShoulderY: 0, leftShoulderZ: 0, leftShoulderPushZ: 0, leftElbowX: 0, leftHandX: 0,
   rightClavicleZ: 0, rightShoulderX: 0, rightShoulderY: 0, rightShoulderZ: 0, rightShoulderPushZ: 0, rightElbowX: 0, rightHandX: 0,
   leftHipX: 0, leftHipY: 0, leftHipZ: 0, leftKneeX: 0, leftFootX: 0, leftFootZ: 0, leftToeX: 0,
@@ -1865,6 +2161,7 @@ export function createZeroGymPose(): GymPose {
     chestLift: 0,
     headPitch: 0,
     headYaw: 0,
+    headRoll: 0,
     leftClavicleZ: 0,
     leftShoulderX: 0,
     leftShoulderY: 0,
@@ -1932,6 +2229,34 @@ export function createInitialGymCharacter(): GymCharacterState {
     torsoChestLean: 0.025 * TORSO_LEAN_RATIOS.chest,
     torsoHeadPitch: 0.025 * TORSO_LEAN_RATIOS.headComp,
     idleTime: 0,
+    turnAngle: 0,
+    turnRate: 0,
+    turnBank: 0,
+    turnHoldTimer: 0,
+    isTurning: false,
+    hp: FALL_CONFIG.maxHp,
+    maxHp: FALL_CONFIG.maxHp,
+    armorOrReduction: 0,
+    dead: false,
+    deathTimer: 0,
+    deathSide: 1,
+    fallStartY: 0,
+    fallTracking: false,
+    lastFallDistance: 0,
+    lastImpactSpeed: 0,
+    lastFallDamage: 0,
+    landSeverity: 'NONE',
+    landSeverityValue: 0,
+    landDamageRatio: 0,
+    landHeightRatio: 0,
+    landDuration: 0,
+    landActionLocked: false,
+    hardLandTimer: 0,
+    staggerTimer: 0,
+    fallDamageEvent: 0,
+    fallDeathEvent: false,
+    teleportCooldown: 0,
+    teleportEvent: null,
     state: 'IDLE',
     crouching: false,
     crouchBlockedByCeiling: false,
@@ -2141,12 +2466,14 @@ export function isNearLadder(sim: GymCharacterState): boolean {
 }
 
 export function requestClimbToggle(sim: GymCharacterState): boolean {
-  if (sim.ladderCresting) return false;
+  if (sim.dead || sim.staggerTimer > 0 || sim.ladderCresting) return false;
   if (sim.ladderActive) {
     // Clean release from ladder
     sim.ladderActive = false;
     sim.ladderCooldown = 0.35;
     sim.grounded = sim.y <= 0.02;
+    sim.fallTracking = !sim.grounded;
+    sim.fallStartY = sim.y;
     sim.vy = -0.4;
     sim.state = sim.grounded ? 'IDLE' : 'JUMP';
     sim.jumpPhase = sim.grounded ? 'none' : 'airborne';
@@ -2177,6 +2504,7 @@ export function requestClimbToggle(sim: GymCharacterState): boolean {
   sim.jumpLaunchDelay = 0;
   sim.landTimer = 0;
   sim.jumpLandDuration = 0;
+  sim.fallTracking = false;
   sim.jumpPhase = 'none';
   sim.state = 'CLIMB';
   return true;
@@ -2321,7 +2649,7 @@ function computeClimbUpDrive(rawT: number): ClimbUpDrive {
  * Disables hang sway immediately so CLIMB_UP runs isolated on a single phase channel.
  */
 export function requestLedgeClimbUp(sim: GymCharacterState): boolean {
-  if (!sim.ledgeActive || sim.ledgeClimbing) return false;
+  if (sim.dead || !sim.ledgeActive || sim.ledgeClimbing) return false;
   sim.ledgeActive = false;
   sim.ledgeClimbing = true;
   sim.ledgeDropping = false;
@@ -2333,6 +2661,7 @@ export function requestLedgeClimbUp(sim: GymCharacterState): boolean {
   sim.vx = 0;
   sim.vy = 0;
   sim.vz = 0;
+  sim.fallTracking = false;
   sim.state = 'CLIMB_UP';
   return true;
 }
@@ -2341,7 +2670,7 @@ export function requestLedgeClimbUp(sim: GymCharacterState): boolean {
  * Clean release from LEDGE_HANG (LEDGE_DROP) with small outward push away from the wall.
  */
 export function requestLedgeDrop(sim: GymCharacterState): boolean {
-  if (!sim.ledgeActive || sim.ledgeClimbing) return false;
+  if (sim.dead || !sim.ledgeActive || sim.ledgeClimbing) return false;
   sim.ledgeActive = false;
   sim.ledgeDropping = true;
   sim.ledgeDropTimer = LEDGE_DROP_DURATION;
@@ -2350,6 +2679,8 @@ export function requestLedgeDrop(sim: GymCharacterState): boolean {
   sim.vz = sim.ledgeNormalZ * 1.1;
   sim.vy = -1.1;
   sim.grounded = false;
+  sim.fallTracking = true;
+  sim.fallStartY = sim.y;
   sim.jumpPhase = 'airborne';
   sim.airSubPhase = 'fall';
   sim.state = 'LEDGE_DROP';
@@ -2414,7 +2745,15 @@ export function requestGymAttack(
   dummy?: TestDummyState,
   explicitKickMove?: KickMove
 ): boolean {
-  if (sim.ladderActive || sim.ladderCresting || !sim.grounded || sim.ledgeActive || sim.ledgeClimbing) {
+  if (
+    sim.dead ||
+    sim.staggerTimer > 0 ||
+    sim.ladderActive ||
+    sim.ladderCresting ||
+    !sim.grounded ||
+    sim.ledgeActive ||
+    sim.ledgeClimbing
+  ) {
     return false;
   }
 
@@ -2486,12 +2825,57 @@ export function stepGymCharacter(
   sim.jumpEvent = false;
   sim.landEvent = 0;
   sim.punchHitEvent = false;
+  sim.fallDamageEvent = 0;
+  sim.fallDeathEvent = false;
+  sim.teleportEvent = null;
+
+  // === DEAD / FALL_DEATH: locked flat on surface until explicit Reiniciar ===
+  if (sim.dead) {
+    sim.deathTimer = Math.max(0, sim.deathTimer - dt);
+    sim.vx = 0;
+    sim.vy = 0;
+    sim.vz = 0;
+    sim.horizontalSpeed = 0;
+    sim.speedNorm = 0;
+    sim.grounded = true;
+    sim.y = sim.groundY;
+    sim.fallTracking = false;
+    sim.jumpBufferTimer = 0;
+    sim.punchTimer = 0;
+    sim.punchQueued = false;
+    sim.kickQueuedMove = null;
+    sim.attackPhase = 'NONE';
+    sim.slideTimer = 0;
+    sim.slideExitTimer = 0;
+    sim.crouching = false;
+    sim.crouchExitTimer = 0;
+    sim.hardLandTimer = 0;
+    sim.staggerTimer = 0;
+    sim.turnAngle = 0;
+    sim.turnRate = 0;
+    sim.turnBank = 0;
+    sim.turnHoldTimer = 0;
+    sim.isTurning = false;
+    sim.colliderHeight = 0.36;
+    sim.state = sim.deathTimer > 0 ? 'FALL_DEATH' : 'DEAD';
+    return;
+  }
+
+  if (sim.hardLandTimer > 0) {
+    sim.hardLandTimer = Math.max(0, sim.hardLandTimer - dt);
+  }
+  if (sim.staggerTimer > 0) {
+    sim.staggerTimer = Math.max(0, sim.staggerTimer - dt);
+  }
 
   if (sim.ladderCooldown > 0) {
     sim.ladderCooldown = Math.max(0, sim.ladderCooldown - dt);
   }
   if (sim.slideCooldown > 0) {
     sim.slideCooldown = Math.max(0, sim.slideCooldown - dt);
+  }
+  if (sim.teleportCooldown > 0) {
+    sim.teleportCooldown = Math.max(0, sim.teleportCooldown - dt);
   }
 
   // === CLIMB_EXIT / TOP-OUT (CLIMB_EXIT_DURATION = 0.65s, 2 smoothstep phases, zero exit impulse!) ===
@@ -2800,10 +3184,18 @@ export function stepGymCharacter(
   const canStand = hasOverheadClearance(sim, ceilings);
   const preSpeed = Math.hypot(sim.vx, sim.vz);
   const isSprintingNow =
-    input.sprint || sim.state === 'SPRINT' || preSpeed >= GYM_PHYSICS.slideMinSpeed;
+    input.sprint ||
+    sim.state === 'SPRINT' ||
+    sim.state === 'SPRINT_TURN' ||
+    preSpeed >= GYM_PHYSICS.slideMinSpeed;
 
+  const isStaggerLocked = sim.staggerTimer > 0 && sim.landActionLocked;
+  const activeAbsorbDur = Math.max(0.05, sim.landDuration || FALL_CONFIG.hardLandDuration);
+  const isHardLandSlideLock =
+    sim.hardLandTimer > activeAbsorbDur * 0.45 && sim.landSeverityValue >= 0.25;
   if (
     sim.grounded &&
+    !isStaggerLocked &&
     sim.punchTimer <= 0 &&
     sim.slideTimer <= 0 &&
     sim.slideExitTimer <= 0 &&
@@ -2812,7 +3204,13 @@ export function stepGymCharacter(
     !sim.ledgeActive &&
     !sim.ledgeClimbing
   ) {
-    if (input.crouchJustPressed && isSprintingNow && sim.slideCooldown <= 0 && preSpeed > 2.0) {
+    if (
+      input.crouchJustPressed &&
+      isSprintingNow &&
+      !isHardLandSlideLock &&
+      sim.slideCooldown <= 0 &&
+      preSpeed > 2.0
+    ) {
       // Enter SLIDE with locked forward vector & initial speed impulse
       const dirLen = preSpeed > 1e-4 ? preSpeed : 0;
       sim.slideDirX = dirLen > 0 ? sim.vx / dirLen : Math.sin(sim.yaw);
@@ -2928,8 +3326,24 @@ export function stepGymCharacter(
     }
   }
 
+  const charFwdX = Math.sin(sim.yaw);
+  const charFwdZ = Math.cos(sim.yaw);
+  const charRightX = -Math.cos(sim.yaw);
+  const charRightZ = Math.sin(sim.yaw);
+  const wishLocalZ = wishX * charFwdX + wishZ * charFwdZ;
+  const wishLocalX = wishX * charRightX + wishZ * charRightZ;
+  const isCrouchStrafeNow =
+    sim.crouching &&
+    sim.grounded &&
+    (effMag > 0.05
+      ? Math.abs(wishLocalX) > Math.abs(wishLocalZ) * 1.1
+      : Math.abs(sim.crouchMoveX) > Math.abs(sim.crouchMoveZ) * 1.1);
+  const activeCrouchMaxSpeed = isCrouchStrafeNow
+    ? GYM_PHYSICS.crouchStrafeSpeed
+    : GYM_PHYSICS.crouchSpeed;
+
   const maxSpeed = sim.crouching
-    ? GYM_PHYSICS.crouchSpeed
+    ? activeCrouchMaxSpeed
     : input.sprint
       ? GYM_PHYSICS.sprintSpeed
       : GYM_PHYSICS.jogSpeed;
@@ -2966,10 +3380,19 @@ export function stepGymCharacter(
     : airDragRate;
 
   if (sim.slideTimer <= 0) {
-    sim.vx = damp(sim.vx, wishX * airTargetSpeed, rate, dt);
-    sim.vz = damp(sim.vz, wishZ * airTargetSpeed, rate, dt);
+    const absorbMoveScale = 1 - 0.7 * modelSmoothStep01(sim.landSeverityValue);
+    const moveLock = isStaggerLocked
+      ? 0
+      : sim.hardLandTimer > Math.max(0.05, sim.landDuration || FALL_CONFIG.hardLandDuration) * 0.35
+        ? Math.max(0.22, absorbMoveScale)
+        : 1;
+    const tx = wishX * airTargetSpeed * moveLock;
+    const tz = wishZ * airTargetSpeed * moveLock;
+    const effRate = isStaggerLocked ? 14 : rate;
+    sim.vx = damp(sim.vx, tx, effRate, dt);
+    sim.vz = damp(sim.vz, tz, effRate, dt);
 
-    if (effMag < 0.02 && Math.hypot(sim.vx, sim.vz) < 0.03) {
+    if ((effMag < 0.02 || isStaggerLocked) && Math.hypot(sim.vx, sim.vz) < 0.03) {
       sim.vx = 0;
       sim.vz = 0;
     }
@@ -2992,6 +3415,9 @@ export function stepGymCharacter(
 
   // Decoupled free-orbit yaw: NEVER lock mannequin yaw to cameraYaw in CROUCH_IDLE.
   // Orient toward movement vector only when moving forward; strafing/backing keeps facing steady so lateral/back cycles read cleanly.
+  const prevYaw = sim.yaw;
+  let activeLocomotionTurn = false;
+  let rawTurnAngle = 0;
   if (sim.punchTimer <= 0 && sim.slideTimer <= 0 && sim.slideExitTimer <= 0 && sim.horizontalSpeed > 0.2) {
     if (sim.crouching && sim.grounded) {
       const isStrafeOrBack = Math.abs(inX) > Math.abs(inY) * 1.1 || inY < -0.15;
@@ -2999,16 +3425,93 @@ export function stepGymCharacter(
         sim.yaw = dampAngle(sim.yaw, Math.atan2(sim.vx, sim.vz), 10, dt);
       }
     } else {
-      sim.yaw = dampAngle(sim.yaw, Math.atan2(sim.vx, sim.vz), sim.grounded ? 15 : 7, dt);
+      const hasSteerWish = sim.grounded && !isStaggerLocked && effMag > 0.08;
+      const velYaw = Math.atan2(sim.vx, sim.vz);
+      const wishYaw = hasSteerWish ? Math.atan2(wishX, wishZ) : velYaw;
+      rawTurnAngle = normalizeAngle(wishYaw - prevYaw);
+      const jogRefTurn = GYM_PHYSICS.jogSpeed / GYM_PHYSICS.sprintSpeed;
+      const sprintBlendTurn = smoothStep01(
+        (Math.min(1, sim.horizontalSpeed / GYM_PHYSICS.sprintSpeed) - jogRefTurn) /
+          Math.max(0.05, 1 - jogRefTurn)
+      );
+      const steerRate = sim.grounded
+        ? TURN_CONFIG.jogSteerRate +
+          (TURN_CONFIG.sprintSteerRate - TURN_CONFIG.jogSteerRate) * sprintBlendTurn
+        : 7;
+      // Steer smoothly toward velocity while letting rapid input deltas initiate visible bank lean immediately
+      const targetYaw = hasSteerWish
+        ? dampAngle(velYaw, wishYaw, 10, dt)
+        : velYaw;
+      sim.yaw = dampAngle(sim.yaw, targetYaw, steerRate, dt);
+      activeLocomotionTurn =
+        sim.grounded &&
+        !sim.crouching &&
+        !isStaggerLocked &&
+        sim.hardLandTimer <= 0 &&
+        sim.horizontalSpeed >= TURN_CONFIG.minSpeed;
     }
   }
 
+  // Shortest-angle curve turn detection, velocity-scaled bank lean & hysteresis state latch
+  if (activeLocomotionTurn) {
+    const yawDelta = normalizeAngle(sim.yaw - prevYaw);
+    const instTurnRate = Math.max(
+      -TURN_CONFIG.maxTurnRate,
+      Math.min(TURN_CONFIG.maxTurnRate, dt > 1e-4 ? yawDelta / dt : 0)
+    );
+    sim.turnRate = damp(sim.turnRate, instTurnRate, TURN_CONFIG.rateDamp, dt);
+    sim.turnAngle = damp(sim.turnAngle, rawTurnAngle, TURN_CONFIG.rateDamp, dt);
+
+    const jogRefTurn = GYM_PHYSICS.jogSpeed / GYM_PHYSICS.sprintSpeed;
+    const speedNormNow = Math.min(1, sim.horizontalSpeed / GYM_PHYSICS.sprintSpeed);
+    const sprintFactor = smoothStep01(
+      (speedNormNow - jogRefTurn) / Math.max(0.05, 1 - jogRefTurn)
+    );
+    const speedGate = smoothStep01(
+      (sim.horizontalSpeed - TURN_CONFIG.minSpeed) /
+        Math.max(0.5, GYM_PHYSICS.jogSpeed - TURN_CONFIG.minSpeed)
+    );
+    const rateNorm = Math.max(-1, Math.min(1, sim.turnRate / TURN_CONFIG.maxTurnRate));
+    const angleLead = Math.max(-1, Math.min(1, sim.turnAngle / 1.0));
+    // Blend actual angular rate with steering lead so bank leans in promptly without snapping
+    const turnSignal = Math.max(-1, Math.min(1, rateNorm * 0.85 + angleLead * 0.72));
+    const bankMax =
+      TURN_CONFIG.jogBankMax +
+      (TURN_CONFIG.sprintBankMax - TURN_CONFIG.jogBankMax) * sprintFactor;
+    sim.turnBank = damp(sim.turnBank, turnSignal * bankMax * speedGate, TURN_CONFIG.bankDamp, dt);
+
+    const absAngle = Math.max(Math.abs(rawTurnAngle), Math.abs(sim.turnAngle));
+    const absRate = Math.max(Math.abs(instTurnRate), Math.abs(sim.turnRate));
+    const enterHit =
+      absAngle >= TURN_CONFIG.enterTurnAngle || absRate >= TURN_CONFIG.enterTurnRate;
+    const keepHit =
+      absAngle >= TURN_CONFIG.exitTurnAngle || absRate >= TURN_CONFIG.exitTurnRate;
+    if (enterHit) {
+      sim.isTurning = true;
+      sim.turnHoldTimer = TURN_CONFIG.holdTime;
+    } else if (sim.isTurning) {
+      if (keepHit) {
+        sim.turnHoldTimer = Math.max(sim.turnHoldTimer, 0.06);
+      } else {
+        sim.turnHoldTimer = Math.max(0, sim.turnHoldTimer - dt);
+        if (sim.turnHoldTimer <= 0) {
+          sim.isTurning = false;
+        }
+      }
+    }
+  } else {
+    sim.turnRate = damp(sim.turnRate, 0, TURN_CONFIG.rateDamp, dt);
+    sim.turnAngle = damp(sim.turnAngle, 0, TURN_CONFIG.rateDamp, dt);
+    sim.turnBank = damp(sim.turnBank, 0, TURN_CONFIG.bankDamp, dt);
+    sim.turnHoldTimer = 0;
+    sim.isTurning = false;
+    if (Math.abs(sim.turnRate) < 0.02) sim.turnRate = 0;
+    if (Math.abs(sim.turnAngle) < 0.005) sim.turnAngle = 0;
+    if (Math.abs(sim.turnBank) < 0.002) sim.turnBank = 0;
+  }
+
   // Smooth local 2D crouch movement vector relative to character facing yaw
-  const charFwdX = Math.sin(sim.yaw);
-  const charFwdZ = Math.cos(sim.yaw);
-  const charRightX = -Math.cos(sim.yaw);
-  const charRightZ = Math.sin(sim.yaw);
-  const crouchInv = 1 / Math.max(0.1, GYM_PHYSICS.crouchSpeed);
+  const crouchInv = 1 / Math.max(0.1, activeCrouchMaxSpeed);
   const targetLocalZ = sim.crouching ? Math.max(-1, Math.min(1, (sim.vx * charFwdX + sim.vz * charFwdZ) * crouchInv)) : 0;
   const targetLocalX = sim.crouching ? Math.max(-1, Math.min(1, (sim.vx * charRightX + sim.vz * charRightZ) * crouchInv)) : 0;
   sim.crouchMoveZ = damp(sim.crouchMoveZ, targetLocalZ, 12, dt);
@@ -3033,6 +3536,7 @@ export function stepGymCharacter(
 
   if (
     sim.grounded &&
+    !isStaggerLocked &&
     sim.jumpCooldown <= 0 &&
     sim.jumpBufferTimer > 0 &&
     sim.punchTimer <= 0 &&
@@ -3118,9 +3622,19 @@ export function stepGymCharacter(
     }
 
     sim.grounded = false;
+    sim.fallTracking = true;
+    sim.fallStartY = sim.y;
     sim.coyoteTimer = 0;
     sim.jumpBufferTimer = 0;
     sim.landTimer = 0;
+    sim.hardLandTimer = 0;
+    sim.staggerTimer = 0;
+    sim.landSeverity = 'NONE';
+    sim.landSeverityValue = 0;
+    sim.landDamageRatio = 0;
+    sim.landHeightRatio = 0;
+    sim.landDuration = 0;
+    sim.landActionLocked = false;
     sim.jumpLandDuration = 0;
     sim.takeoffTimer = sim.jumpTakeoffDuration;
     sim.jumpPhase = 'takeoff';
@@ -3167,19 +3681,21 @@ export function stepGymCharacter(
     sim.z = dm.z + nz * minDummyDist;
   }
 
-  // Elevated platform authoritative collision (supports standing on top y = 2.4 & clean side blocking)
-  const plat = GYM_PROPS.platform;
+  // Elevated platform authoritative collision (legacy ladder platform + 3 fall-test height platforms)
   const r = GYM_PROPS.characterRadius;
   const footR = 0.22;
   const edgeR = sim.grounded ? 0.06 : footR;
   let supportY = 0;
-  const inPlatX = sim.x + r > plat.minX && sim.x - r < plat.maxX;
-  const inPlatZ = sim.z + r > plat.minZ && sim.z - r < plat.maxZ;
-  if (inPlatX && inPlatZ) {
+  const solidPlatforms = [GYM_PROPS.platform, ...GYM_PROPS.fallPlatforms];
+  for (let pi = 0; pi < solidPlatforms.length; pi++) {
+    const plat = solidPlatforms[pi];
+    const inPlatX = sim.x + r > plat.minX && sim.x - r < plat.maxX;
+    const inPlatZ = sim.z + r > plat.minZ && sim.z - r < plat.maxZ;
+    if (!inPlatX || !inPlatZ) continue;
     const feetOnX = sim.x + edgeR > plat.minX && sim.x - edgeR < plat.maxX;
     const feetOnZ = sim.z + edgeR > plat.minZ && sim.z - edgeR < plat.maxZ;
     if (feetOnX && feetOnZ && sim.y >= plat.height - 0.22 && sim.vy <= 0.2) {
-      supportY = plat.height;
+      supportY = Math.max(supportY, plat.height);
     } else if (sim.y < plat.height - 0.14) {
       const cx = Math.max(plat.minX, Math.min(sim.x, plat.maxX));
       const cz = Math.max(plat.minZ, Math.min(sim.z, plat.maxZ));
@@ -3365,6 +3881,7 @@ export function stepGymCharacter(
     sim.horizontalSpeed = 0;
     sim.speedNorm = 0;
     sim.grounded = false;
+    sim.fallTracking = false;
     sim.takeoffTimer = 0;
     sim.jumpLaunchDelay = 0;
     sim.jumpPhase = 'none';
@@ -3379,20 +3896,133 @@ export function stepGymCharacter(
   if (sim.y <= supportY + 0.005 && sim.vy <= 0) {
     const wasAir = !sim.grounded;
     const impactSpeed = Math.abs(sim.vy);
+    const fallDistance =
+      wasAir && sim.fallTracking ? Math.max(0, sim.fallStartY - supportY) : 0;
     sim.y = supportY;
     sim.vy = 0;
     sim.grounded = true;
     sim.takeoffTimer = 0;
     sim.jumpLaunchDelay = 0;
     if (wasAir) {
+      sim.fallTracking = false;
+      sim.lastFallDistance = fallDistance;
+      sim.lastImpactSpeed = impactSpeed;
+      sim.lastFallDamage = 0;
+
+      const evalRes = evaluateFallDamage({
+        fallDistance,
+        impactSpeed,
+        hp: sim.hp,
+        maxHp: sim.maxHp,
+        armorOrReduction: sim.armorOrReduction ?? 0,
+      });
+      sim.landSeverity =
+        evalRes.tier === 'DEAD'
+          ? 'DEAD'
+          : evalRes.tier === 'STAGGER'
+            ? 'STAGGER'
+            : evalRes.tier === 'ABSORB'
+              ? 'HARD'
+              : 'NONE';
+      sim.landSeverityValue = evalRes.severity;
+      sim.landDamageRatio = evalRes.damageRatio;
+      sim.landHeightRatio = evalRes.heightRatio;
+      sim.landDuration = evalRes.duration;
+      sim.landActionLocked = evalRes.locksActions;
+
       // Enforce mandatory landing absorption cooldown and clear any buffered jump press
       sim.jumpBufferTimer = 0;
       sim.jumpCooldown =
         impactSpeed > 1.6
           ? GYM_PHYSICS.jumpCooldown
           : Math.min(GYM_PHYSICS.jumpCooldown, 0.14);
+
+      // === FALL_DEATH / cumulative lethal damage ===
+      if (evalRes.isLethal) {
+        sim.hp = 0;
+        sim.lastFallDamage = evalRes.fallDamage;
+        sim.fallDamageEvent = evalRes.fallDamage;
+        sim.fallDeathEvent = true;
+        sim.dead = true;
+        sim.landSeverity = 'DEAD';
+        sim.landSeverityValue = 1;
+        sim.landActionLocked = true;
+        sim.deathTimer = evalRes.duration;
+        sim.deathSide = Math.sin(sim.yaw) >= 0 ? 1 : -1;
+        sim.vx = 0;
+        sim.vz = 0;
+        sim.horizontalSpeed = 0;
+        sim.speedNorm = 0;
+        sim.punchTimer = 0;
+        sim.punchQueued = false;
+        sim.kickQueuedMove = null;
+        sim.attackPhase = 'NONE';
+        sim.slideTimer = 0;
+        sim.slideExitTimer = 0;
+        sim.crouching = false;
+        sim.crouchExitTimer = 0;
+        sim.hardLandTimer = 0;
+        sim.staggerTimer = 0;
+        sim.landTimer = 0;
+        sim.jumpLandDuration = 0;
+        sim.jumpPhase = 'none';
+        sim.activeObstacleId = null;
+        sim.colliderHeight = 0.36;
+        sim.lastLandStrength = 1;
+        sim.landEvent = 1;
+        sim.state = sim.deathTimer > 0 ? 'FALL_DEATH' : 'DEAD';
+        return;
+      }
+
+      // === Progressive non-lethal fall landing (LAND_ABSORB vs action-locked LAND_HEAVY_DAMAGE) ===
+      if (evalRes.tier === 'STAGGER') {
+        sim.hp = Math.max(1, sim.hp - evalRes.fallDamage);
+        sim.lastFallDamage = evalRes.fallDamage;
+        sim.fallDamageEvent = evalRes.fallDamage;
+        sim.staggerTimer = evalRes.duration;
+        sim.hardLandTimer = 0;
+        sim.landTimer = evalRes.duration;
+        sim.jumpLandDuration = evalRes.duration;
+        sim.jumpCooldown = Math.max(sim.jumpCooldown, evalRes.duration * 0.85);
+        const velKeep = 0.62 - 0.44 * modelSmoothStep01(evalRes.severity);
+        sim.vx *= velKeep;
+        sim.vz *= velKeep;
+        sim.horizontalSpeed = Math.hypot(sim.vx, sim.vz);
+        sim.punchTimer = 0;
+        sim.punchQueued = false;
+        sim.kickQueuedMove = null;
+        sim.attackPhase = 'NONE';
+        sim.slideTimer = 0;
+        sim.slideExitTimer = 0;
+        sim.crouching = false;
+        sim.crouchExitTimer = 0;
+        sim.colliderHeight = GYM_PHYSICS.standingHeight;
+        sim.lastLandStrength = Math.max(0.65, evalRes.severity);
+        sim.activeObstacleId = null;
+        sim.landEvent = Math.max(0.7, evalRes.severity);
+        sim.state = 'LAND_HEAVY_DAMAGE';
+      } else if (evalRes.tier === 'ABSORB') {
+        if (evalRes.fallDamage > 0) {
+          sim.hp = Math.max(1, sim.hp - evalRes.fallDamage);
+          sim.lastFallDamage = evalRes.fallDamage;
+          sim.fallDamageEvent = evalRes.fallDamage;
+        }
+        sim.hardLandTimer = evalRes.duration;
+        sim.staggerTimer = 0;
+        sim.landTimer = evalRes.duration;
+        sim.jumpLandDuration = evalRes.duration;
+        sim.jumpCooldown = Math.max(sim.jumpCooldown, 0.16 + evalRes.severity * 0.18);
+        const velKeep = 0.88 - 0.34 * modelSmoothStep01(evalRes.severity);
+        sim.vx *= velKeep;
+        sim.vz *= velKeep;
+        sim.horizontalSpeed = Math.hypot(sim.vx, sim.vz);
+        sim.lastLandStrength = 0.45 + 0.55 * evalRes.severity;
+        sim.activeObstacleId = null;
+        sim.landEvent = 0.48 + 0.42 * evalRes.severity;
+        sim.state = 'LAND_ABSORB';
+      }
     }
-    if (wasAir && impactSpeed > 1.6) {
+    if (wasAir && impactSpeed > 1.6 && sim.landSeverity === 'NONE') {
       const strength = Math.min(1, Math.max(0.25, impactSpeed / 11.5));
       sim.jumpLandingVariant = sim.jumpVariant;
       sim.lastLandStrength = strength;
@@ -3420,7 +4050,14 @@ export function stepGymCharacter(
     sim.y = supportY;
     sim.vy = 0;
     sim.grounded = true;
+    sim.fallTracking = false;
   } else if (sim.y > supportY + 0.06) {
+    if (sim.grounded || !sim.fallTracking) {
+      sim.fallStartY = sim.y;
+      sim.fallTracking = true;
+    } else if (sim.y > sim.fallStartY) {
+      sim.fallStartY = sim.y;
+    }
     sim.grounded = false;
     // Clear any stale stair step override / pelvis shift immediately when walking off an edge or falling
     sim.leftSupport.stepIndex = 0;
@@ -3455,6 +4092,81 @@ export function stepGymCharacter(
     sim.landTimer = Math.max(0, sim.landTimer - dt);
   }
 
+  // === Base teleporter pads for height-test platforms (0.8s cooldown, clean support reset) ===
+  if (
+    sim.grounded &&
+    !sim.dead &&
+    sim.teleportCooldown <= 0 &&
+    !sim.ladderActive &&
+    !sim.ladderCresting &&
+    !sim.ledgeActive &&
+    !sim.ledgeClimbing &&
+    sim.hardLandTimer <= 0 &&
+    sim.staggerTimer <= 0 &&
+    sim.landTimer <= 0 &&
+    sim.y < 0.25
+  ) {
+    for (let ti = 0; ti < GYM_PROPS.teleporters.length; ti++) {
+      const tp = GYM_PROPS.teleporters[ti];
+      const dx = sim.x - tp.x;
+      const dz = sim.z - tp.z;
+      if (dx * dx + dz * dz <= tp.radius * tp.radius) {
+        sim.x = tp.targetX;
+        sim.y = tp.targetY;
+        sim.z = tp.targetZ;
+        sim.yaw = 0; // face south toward open gym / drop-off edge
+        sim.groundY = tp.targetY;
+        sim.stairVisualY = tp.targetY;
+        sim.grounded = true;
+        sim.vy = 0;
+        sim.vx = 0;
+        sim.vz = 0;
+        sim.horizontalSpeed = 0;
+        sim.speedNorm = 0;
+        sim.turnAngle = 0;
+        sim.turnRate = 0;
+        sim.turnBank = 0;
+        sim.turnHoldTimer = 0;
+        sim.isTurning = false;
+        sim.fallTracking = false;
+        sim.fallStartY = tp.targetY;
+        sim.jumpPhase = 'none';
+        sim.airSubPhase = 'rise';
+        sim.landTimer = 0;
+        sim.hardLandTimer = 0;
+        sim.staggerTimer = 0;
+        sim.slideTimer = 0;
+        sim.slideExitTimer = 0;
+        sim.crouchExitTimer = 0;
+        sim.activeObstacleId = null;
+        sim.leftStepIndex = 0;
+        sim.rightStepIndex = 0;
+        sim.leftFootStepY = 0;
+        sim.rightFootStepY = 0;
+        sim.leftFootCompY = 0;
+        sim.rightFootCompY = 0;
+        sim.stairPelvisShiftY = 0;
+        sim.leftSupport.stepIndex = 0;
+        sim.leftSupport.stepY = 0;
+        sim.leftSupport.anchorStepIndex = 0;
+        sim.leftSupport.anchorY = 0;
+        sim.leftSupport.lockedUntilRelease = false;
+        sim.leftSupport.candIndex = 0;
+        sim.leftSupport.candTimer = 0;
+        sim.rightSupport.stepIndex = 0;
+        sim.rightSupport.stepY = 0;
+        sim.rightSupport.anchorStepIndex = 0;
+        sim.rightSupport.anchorY = 0;
+        sim.rightSupport.lockedUntilRelease = false;
+        sim.rightSupport.candIndex = 0;
+        sim.rightSupport.candTimer = 0;
+        sim.teleportCooldown = FALL_CONFIG.teleportCooldown;
+        sim.teleportEvent = tp.id;
+        break;
+      }
+    }
+  }
+
   // Update clean 3-phase jump machine
   if (!sim.grounded) {
     if (sim.takeoffTimer > 0 && sim.vy > 0) {
@@ -3476,8 +4188,9 @@ export function stepGymCharacter(
     const jogRef = GYM_PHYSICS.jogSpeed / GYM_PHYSICS.sprintSpeed;
     const sprintT = smoothStep01((sim.speedNorm - jogRef) / (1 - jogRef));
     const isStrafeCrouch = sim.crouching && Math.abs(sim.crouchMoveX) > Math.abs(sim.crouchMoveZ) * 1.1;
+    // Matched exactly to 2 * CROUCH_STRAFE_HALF_STEP (2 * 0.22m = 0.44m) so planted stance foot holds world X!
     const strideLen = isStrafeCrouch
-      ? 1.14
+      ? 0.44
       : sim.crouching
         ? 1.25
         : JOG_CYCLE_LEN + sprintT * (SPRINT_CYCLE_LEN - JOG_CYCLE_LEN);
@@ -3517,7 +4230,13 @@ export function stepGymCharacter(
   sim.nearLadder = isNearLadder(sim);
 
   // Clean primary debug state label + exact directional crouch sub-state
-  if (sim.punchTimer > 0) {
+  if (sim.dead) {
+    sim.state = sim.deathTimer > 0 ? 'FALL_DEATH' : 'DEAD';
+  } else if (sim.staggerTimer > 0) {
+    sim.state = 'LAND_HEAVY_DAMAGE';
+  } else if (sim.hardLandTimer > 0 && sim.grounded) {
+    sim.state = 'LAND_ABSORB';
+  } else if (sim.punchTimer > 0) {
     sim.state = sim.attackMode === 'KICK' ? 'KICK' : 'PUNCH';
   } else if (sim.ledgeDropping) {
     sim.state = 'LEDGE_DROP';
@@ -3557,10 +4276,12 @@ export function stepGymCharacter(
       sim.crouchDirLabel = 'CROUCH_IDLE';
     }
   } else if (sim.horizontalSpeed > 0.22) {
-    sim.state =
-      input.sprint || sim.horizontalSpeed > GYM_PHYSICS.jogSpeed + 1.0
-        ? 'SPRINT'
-        : 'JOG';
+    const isSprintSpeed = input.sprint || sim.horizontalSpeed > GYM_PHYSICS.jogSpeed + 1.0;
+    if (sim.isTurning && sim.horizontalSpeed >= TURN_CONFIG.minSpeed) {
+      sim.state = isSprintSpeed ? 'SPRINT_TURN' : 'JOG_TURN';
+    } else {
+      sim.state = isSprintSpeed ? 'SPRINT' : 'JOG';
+    }
   } else {
     sim.state = 'IDLE';
   }
@@ -3590,6 +4311,7 @@ export function evaluateGymPose(sim: GymCharacterState, out: GymPose): void {
   out.chestLift = 0;
   out.headPitch = 0;
   out.headYaw = 0;
+  out.headRoll = 0;
   out.leftClavicleZ = 0;
   out.leftShoulderX = 0;
   out.leftShoulderY = 0;
@@ -3618,6 +4340,125 @@ export function evaluateGymPose(sim: GymCharacterState, out: GymPose): void {
   out.rightFootX = 0;
   out.rightFootZ = 0;
   out.rightToeX = 0;
+
+  // === -1. EXCLUSIVE DEAD (FALL_DEATH) PRONE REST POSE ===
+  if (sim.dead || sim.state === 'FALL_DEATH' || sim.state === 'DEAD') {
+    const rawT =
+      FALL_CONFIG.deathDuration > 0.01
+        ? Math.min(1, Math.max(0, 1 - sim.deathTimer / FALL_CONFIG.deathDuration))
+        : 1;
+    // Short damped collapse (ease-out cubic, zero spring bounce, zero crazy spin)
+    const inv = 1 - rawT;
+    const e = 1 - inv * inv * inv;
+    const s = sim.deathSide;
+    out.hipsY = -0.76 * e;
+    out.hipsPitch = 1.55 * e;
+    out.hipsRoll = 0.06 * s * e;
+    out.hipsYaw = 0.04 * s * e;
+    out.spinePitch = 0.01 * e;
+    out.chestPitch = 0.01 * e;
+    out.headPitch = -0.04 * e;
+    out.headYaw = 0.98 * s * e;
+    if (s >= 0) {
+      // Relaxed prone arms resting flush along floor (no splayed T-pose or raised arm)
+      out.leftShoulderX = -2.96 * e;
+      out.leftShoulderY = 0;
+      out.leftShoulderZ = 0.095 + (0.32 - 0.095) * e;
+      out.leftElbowX = -0.34 + 0.32 * e;
+      out.rightShoulderX = -0.10 * e;
+      out.rightShoulderY = 0;
+      out.rightShoulderZ = -0.095 + (-0.22 + 0.095) * e;
+      out.rightElbowX = -0.34 + 0.32 * e;
+      out.leftHipX = 0;
+      out.leftHipZ = 0.02 + 0.08 * e;
+      out.leftKneeX = 0.08 * e;
+      out.leftFootX = 0.65 * e;
+      out.rightHipX = 0;
+      out.rightHipZ = -0.02 - 0.12 * e;
+      out.rightKneeX = 0.12 * e;
+      out.rightFootX = 0.68 * e;
+    } else {
+      out.rightShoulderX = -2.96 * e;
+      out.rightShoulderY = 0;
+      out.rightShoulderZ = -0.095 + (-0.32 + 0.095) * e;
+      out.rightElbowX = -0.34 + 0.32 * e;
+      out.leftShoulderX = -0.10 * e;
+      out.leftShoulderY = 0;
+      out.leftShoulderZ = 0.095 + (0.22 - 0.095) * e;
+      out.leftElbowX = -0.34 + 0.32 * e;
+      out.rightHipX = 0;
+      out.rightHipZ = -0.02 - 0.08 * e;
+      out.rightKneeX = 0.08 * e;
+      out.rightFootX = 0.65 * e;
+      out.leftHipX = 0;
+      out.leftHipZ = 0.02 + 0.12 * e;
+      out.leftKneeX = 0.12 * e;
+      out.leftFootX = 0.68 * e;
+    }
+    return;
+  }
+
+  // === -0.5. PROGRESSIVE CONTINUOUS LAND_ABSORB / LAND_HEAVY_DAMAGE POSE ===
+  if (
+    sim.staggerTimer > 0 ||
+    sim.hardLandTimer > 0 ||
+    sim.state === 'LAND_HEAVY_DAMAGE' ||
+    sim.state === 'LAND_ABSORB'
+  ) {
+    const isStagger = sim.staggerTimer > 0 || sim.state === 'LAND_HEAVY_DAMAGE';
+    const activeTimer = isStagger ? sim.staggerTimer : sim.hardLandTimer;
+    const activeDur = Math.max(
+      0.05,
+      sim.landDuration || (isStagger ? FALL_CONFIG.staggerDuration : FALL_CONFIG.hardLandDuration)
+    );
+    const p = clamp01(1 - activeTimer / activeDur);
+    // Perceptual continuous curve mapped smoothly across severity ∈ [0, 1] (zero discrete jumps!)
+    const sev = clamp01(sim.landSeverityValue);
+    const vis = modelSmoothStep01(Math.pow(sev, 0.7));
+    const asym = modelSmoothStep01(Math.max(0, (sev - 0.18) / 0.62));
+
+    // Envelope smoothly stretches from crisp athletic cushion to deep heavy hold
+    const inEnd = 0.22 - 0.08 * vis;
+    const holdEnd = 0.28 + 0.24 * vis;
+    const initDip = 0.34 + 0.14 * vis;
+    const k =
+      p < inEnd
+        ? initDip + (1 - initDip) * (1 - Math.pow(1 - p / Math.max(0.01, inEnd), 3))
+        : p < holdEnd
+          ? 1
+          : 1 - smoothStep01((p - holdEnd) / Math.max(0.1, 1 - holdEnd));
+
+    // Progressive hip drop (FK-verified curve matching leg cos(θ) shortening -> zero sink at every severity!)
+    out.hipsY = -(0.045 + 0.192 * Math.pow(vis, 1.35)) * k * k;
+    out.hipsPitch = (0.12 + 0.22 * vis) * k;
+    out.hipsRoll = -0.065 * asym * k;
+    out.hipsYaw = 0.17 * asym * k;
+    out.spinePitch = (0.10 + 0.19 * vis) * k;
+    out.chestPitch = (0.11 + 0.17 * vis) * k;
+    out.chestRoll = 0.085 * asym * k;
+    out.headPitch = (-0.22 + (0.36 * (1 - p * 0.55) - 0.12 * p) * asym) * k;
+    out.headYaw = -0.16 * asym * k;
+
+    // Legs fold continuously from light athletic flex to deep non-lethal squat
+    out.leftHipX = -(0.50 + 0.70 * vis) * k;
+    out.rightHipX = -(0.50 + 0.56 * vis) * k;
+    out.leftHipZ = (0.075 + 0.05 * vis) * k;
+    out.rightHipZ = -(0.075 + 0.07 * vis) * k;
+    out.leftKneeX = (0.76 + 0.94 * vis) * k;
+    out.rightKneeX = (0.76 + 0.78 * vis) * k;
+    out.leftFootX = -(0.36 + 0.44 * vis) * k;
+    out.rightFootX = -(0.36 + 0.41 * vis) * k;
+
+    // Arms blend continuously from symmetric counterbalance -> low left brace + right chest guard
+    out.leftShoulderX = -(0.46 + 0.72 * vis) * k;
+    out.rightShoulderX = -(0.46 + 0.28 * vis) * k;
+    out.leftShoulderZ = 0.095 + (0.18 + 0.15 * vis) * k;
+    out.rightShoulderZ = -0.095 - (0.18 + 0.04 * vis) * k;
+    out.rightShoulderY = 0.22 * asym * k;
+    out.leftElbowX = -0.34 - (0.20 + 0.18 * vis) * k;
+    out.rightElbowX = -0.34 - (0.20 + 0.72 * asym) * k;
+    return;
+  }
 
   // === 0. EXCLUSIVE LEDGE_HANG, CLIMB_UP & LEDGE_DROP POSES ===
   if (sim.ledgeActive) {
@@ -4790,37 +5631,37 @@ export function evaluateGymPose(sim: GymCharacterState, out: GymPose): void {
   // === 3.5. EXCLUSIVE SLIDE, SLIDE_EXIT, CROUCH_IDLE, 4-WAY CROUCH_WALK & CROUCH_EXIT ===
   const writeBaseballSlidePose = (env: number, p: GymPose): void => {
     const s = sim.slideLeadLeft ? 1 : -1;
-    // Tactical / baseball figure-4 slide:
-    // - Pelvis low (~0.32m) and rotated ~32° (0.56 rad) toward tucked leg side
-    // - Torso reclined backward ~37° total, eyes forward along slide path
-    // - Lead leg forward with ~12° micro-bend (0.21 rad), heel skimming flush above walkableSurface
-    // - Trail leg folded in "4" under/beside hip, calf & foot parallel above floor
-    // - Support-side hand low near ground stabilizing; opposite arm raised/open as counterweight
-    p.hipsY = -0.58 * env;
-    p.hipsZ = -0.04 * env;
-    p.hipsPitch = -0.46 * env;
-    p.hipsRoll = -0.16 * s * env;
-    p.hipsYaw = -0.56 * s * env;
-    p.spinePitch = -0.12 * env;
+    // Tactical / athletic figure-4 slide:
+    // - Pelvis low (~0.295m) with compact ~27.5° yaw (-0.48 rad) aligned toward slide heading
+    // - Torso reclined backward ~33° (-0.58 rad total) with counter-rotated chest & forward gaze
+    // - Lead leg straight forward along +Z with ~13.8° micro-bend (0.24 rad), sole skimming above floor
+    // - Trail leg folded horizontally forward-under the lead knee in compact figure-4 (no V-sprawl)
+    // - Support-side hand low beside hip stabilizing; opposite arm tucked compactly near chest guard
+    p.hipsY = -0.645 * env;
+    p.hipsZ = -0.02 * env;
+    p.hipsPitch = -0.40 * env;
+    p.hipsRoll = -0.04 * s * env;
+    p.hipsYaw = -0.48 * s * env;
+    p.spinePitch = -0.10 * env;
     p.chestPitch = -0.08 * env;
-    p.spineYaw = 0.24 * s * env;
-    p.chestYaw = 0.2 * s * env;
-    p.headPitch = 0.64 * env;
-    p.headYaw = 0.14 * s * env;
+    p.spineYaw = 0.25 * s * env;
+    p.chestYaw = 0.23 * s * env;
+    p.headPitch = 0.58 * env;
+    p.headYaw = 0;
 
-    // Lead leg extended forward with ~12° (0.21 rad) micro-flexion, skimming flush above ground
-    const leadHipX = -1.02 * env;
-    const leadHipY = 0.06 * s * env;
-    const leadHipZ = 0.08 * s * env;
-    const leadKneeX = 0.21 * env;
-    const leadFootX = 0.68 * env;
+    // Lead leg extended along slide vector (+Z) with ~13.8° (0.24 rad) micro-flexion, skimming flush
+    const leadHipX = -1.06 * env;
+    const leadHipY = 0;
+    const leadHipZ = 0.43 * s * env;
+    const leadKneeX = 0.24 * env;
+    const leadFootX = 0.52 * env;
 
-    // Trail leg folded tightly in figure-4 beside/under pelvis without floor sink
-    const trailHipX = -0.78 * env;
-    const trailHipY = 0.72 * s * env;
-    const trailHipZ = -1.08 * s * env;
-    const trailKneeX = 1.76 * env;
-    const trailFootX = 0.04 * env;
+    // Trail leg tucked horizontally beneath/beside lead leg in clean figure-4
+    const trailHipX = -1.40 * env;
+    const trailHipY = -1.12 * s * env;
+    const trailHipZ = -0.30 * s * env;
+    const trailKneeX = 2.02 * env;
+    const trailFootX = 0.10 * env;
 
     if (sim.slideLeadLeft) {
       p.leftHipX = leadHipX;
@@ -4828,44 +5669,44 @@ export function evaluateGymPose(sim: GymCharacterState, out: GymPose): void {
       p.leftHipZ = leadHipZ;
       p.leftKneeX = leadKneeX;
       p.leftFootX = leadFootX;
-      p.leftToeX = -0.18 * env;
+      p.leftToeX = -0.14 * env;
       p.rightHipX = trailHipX;
       p.rightHipY = trailHipY;
       p.rightHipZ = trailHipZ;
       p.rightKneeX = trailKneeX;
       p.rightFootX = trailFootX;
-      p.rightToeX = 0;
-      // Right (support/tucked-side) hand low near ground stabilizing; left arm raised/open counterweight
-      p.rightShoulderX = 0.78 * env;
-      p.rightShoulderY = 0.24 * env;
-      p.rightShoulderZ = -0.64 * env;
-      p.rightElbowX = -0.26 * env;
-      p.leftShoulderX = -0.92 * env;
-      p.leftShoulderY = -0.18 * env;
-      p.leftShoulderZ = 0.84 * env;
-      p.leftElbowX = -0.48 * env;
+      p.rightToeX = -0.08 * env;
+      // Right (support) hand low beside hip near ground; left arm tucked in compact chest guard
+      p.rightShoulderX = 0.20 * env;
+      p.rightShoulderY = 0.04 * env;
+      p.rightShoulderZ = -0.34 * env;
+      p.rightElbowX = -0.04 * env;
+      p.leftShoulderX = -0.18 * env;
+      p.leftShoulderY = -0.24 * env;
+      p.leftShoulderZ = 0.14 * env;
+      p.leftElbowX = -1.62 * env;
     } else {
       p.rightHipX = leadHipX;
       p.rightHipY = leadHipY;
       p.rightHipZ = leadHipZ;
       p.rightKneeX = leadKneeX;
       p.rightFootX = leadFootX;
-      p.rightToeX = -0.18 * env;
+      p.rightToeX = -0.14 * env;
       p.leftHipX = trailHipX;
       p.leftHipY = trailHipY;
       p.leftHipZ = trailHipZ;
       p.leftKneeX = trailKneeX;
       p.leftFootX = trailFootX;
-      p.leftToeX = 0;
-      // Mirrored stabilizing support hand & elevated counterweight arm
-      p.leftShoulderX = 0.78 * env;
-      p.leftShoulderY = -0.24 * env;
-      p.leftShoulderZ = 0.64 * env;
-      p.leftElbowX = -0.26 * env;
-      p.rightShoulderX = -0.92 * env;
-      p.rightShoulderY = 0.18 * env;
-      p.rightShoulderZ = -0.84 * env;
-      p.rightElbowX = -0.48 * env;
+      p.leftToeX = -0.08 * env;
+      // Mirrored low stabilizing brace hand & compact chest guard arm
+      p.leftShoulderX = 0.20 * env;
+      p.leftShoulderY = -0.04 * env;
+      p.leftShoulderZ = 0.34 * env;
+      p.leftElbowX = -0.04 * env;
+      p.rightShoulderX = -0.18 * env;
+      p.rightShoulderY = 0.24 * env;
+      p.rightShoulderZ = -0.14 * env;
+      p.rightElbowX = -1.62 * env;
     }
   };
 
@@ -4913,23 +5754,36 @@ export function evaluateGymPose(sim: GymCharacterState, out: GymPose): void {
         ? 1 - smoothStep01((exitLegProgress - 0.18) / 0.82)
         : smoothStep01(crouchEnv);
 
-    // Deep realistic crouch height: ~55% of standing 0.94m (hips.y ≈ 0.52m, hipsY = -0.42m)
-    const idleHipsY = -0.42;
+    // Smooth support-hand envelope driven by damped local input (zero velocity-spike snap on lift-off/re-plant)
+    const supportEnv =
+      smoothStep01(1 - localMag) *
+      (exitLegProgress !== null ? 1 - smoothStep01(exitLegProgress / 0.38) : torsoEnv);
+
+    // Low 3-point crouch in CROUCH_IDLE (hips.y ≈ 0.42m so rear-side hand plants on ground),
+    // smoothly unfolding to ~0.52–0.55m during CROUCH_WALK_*
+    const strafeBlendPre = Math.min(1, wLeft + wRight);
+    const walkHipsY = -0.42 + 0.03 * strafeBlendPre * moveBlend;
+    const idleHipsY = walkHipsY - 0.1 * supportEnv;
     const walkBob = Math.abs(Math.sin(phase)) * 0.012 * moveBlend; // <= 0.025m strict vertical stability
     p.hipsY = (idleHipsY - (1 - moveBlend) * 0.004 * breath + walkBob) * legEnv;
     // Shift pelvis backward to balance center of mass (slightly further back on BWD walk)
-    p.hipsZ = (-0.055 - 0.022 * wBwd + 0.01 * wFwd) * legEnv;
+    p.hipsZ = (-0.055 - 0.005 * supportEnv - 0.022 * wBwd + 0.01 * wFwd) * legEnv;
 
-    // Moderate forward lean ~26°–29° (maintained on BWD walk so torso never tips back)
+    // Moderate ~27°–29° lean during CROUCH_WALK_*, smoothly deepening to ~63° in 3-point CROUCH_IDLE
     const leanScale = 1 + 0.08 * wFwd + 0.06 * wBwd;
-    p.hipsPitch = 0.145 * leanScale * torsoEnv;
-    p.spinePitch = (0.165 * leanScale + (1 - moveBlend) * 0.006 * breath) * torsoEnv;
-    p.chestPitch = (0.155 * leanScale + (1 - moveBlend) * 0.008 * breath) * torsoEnv;
-    p.headPitch = -(p.hipsPitch + p.spinePitch + p.chestPitch) * 0.9;
+    const extraPitch = 0.635 * supportEnv;
+    const extraRoll = 0.24 * supportEnv;
+    const extraYaw = 0.14 * supportEnv;
+    p.hipsPitch = 0.145 * leanScale * torsoEnv + extraPitch * 0.26;
+    p.spinePitch =
+      (0.165 * leanScale + (1 - moveBlend) * 0.006 * breath) * torsoEnv + extraPitch * 0.37;
+    p.chestPitch =
+      (0.155 * leanScale + (1 - moveBlend) * 0.008 * breath) * torsoEnv + extraPitch * 0.37;
+    p.headPitch = -(p.hipsPitch + p.spinePitch + p.chestPitch) * 0.86;
     p.chestLift = (1 - moveBlend) * breath * 0.005 * torsoEnv;
 
     // Smooth lateral weight shift, subtle vertical bob (<= 0.02m) & torso counter-roll across 4-way crouch
-    const strafeBlend = Math.min(1, wLeft + wRight);
+    const strafeBlend = strafeBlendPre;
     const fbBlend = Math.min(1, wFwd + wBwd);
     const strafeWeight = strafeBlend * moveBlend;
     const strideSin = Math.sin(phase) * moveBlend;
@@ -4943,24 +5797,25 @@ export function evaluateGymPose(sim: GymCharacterState, out: GymPose): void {
     const beatSw = smoothStep01(beatT);
     const beatArc = Math.sin(Math.PI * beatT);
 
-    // Distinct pelvis lateral transfer (±0.063m along travel axis) shifting weight cleanly onto each planted foot:
-    // - Lead beat: weight starts over planted trailing leg (-0.062) and transfers onto landing lead leg (+0.064)
-    // - Trail beat: weight holds over planted lead leg (+0.064) while trail leg swings across, then shifts to (-0.062)
+    // Distinct pelvis lateral transfer (±0.052m along travel axis) coupled directly to active support-leg switch:
+    // - Half A (swing = lead, support = trail): weight transfers smoothly from planted trail (-0.052) onto landing lead (+0.052)
+    // - Half B (swing = trail, support = lead): weight transfers smoothly from planted lead (+0.052) back toward center/trail (-0.052)
     const hipsAlongTravel = isLeadBeat
-      ? -0.062 + 0.126 * smoothStep01((beatT - 0.12) / 0.88)
-      : 0.064 - 0.126 * smoothStep01((beatT - 0.18) / 0.82);
+      ? -0.052 + 0.104 * beatSw
+      : 0.052 - 0.104 * beatSw;
     const strafeHipsX = strafeWeight > 0.01 ? travelXSign * hipsAlongTravel * strafeWeight : 0;
     p.hipsX = (strideSin * 0.024 * fbBlend + strafeHipsX) * legEnv;
 
     // Slight pelvis hip-hike toward swinging side for natural clearance + upper-torso counter-inclination
     const strafeHipRoll = travelXSign * Math.sin(phase) * 0.048 * strafeWeight;
-    p.hipsRoll = (-strideSin * 0.028 * fbBlend + strafeHipRoll) * torsoEnv;
-    p.spineRoll = -strafeHipRoll * 0.72 * torsoEnv;
-    p.chestRoll = -strafeHipRoll * 0.55 * torsoEnv;
+    p.hipsRoll = (-strideSin * 0.028 * fbBlend + strafeHipRoll) * torsoEnv + extraRoll * 0.15;
+    p.spineRoll = -strafeHipRoll * 0.72 * torsoEnv + extraRoll * 0.45;
+    p.chestRoll = -strafeHipRoll * 0.55 * torsoEnv + extraRoll * 0.4;
+    p.headRoll = -extraRoll * 0.72;
     const strafeHipsYaw = travelXSign * Math.cos(phase) * 0.055 * strafeWeight;
-    p.hipsYaw = (-strideSin * 0.065 * fbBlend + strafeHipsYaw) * torsoEnv;
-    p.spineYaw = (strideSin * 0.048 * fbBlend - strafeHipsYaw * 0.55) * torsoEnv;
-    p.chestYaw = (strideSin * 0.045 * fbBlend - strafeHipsYaw * 0.45) * torsoEnv;
+    p.hipsYaw = (-strideSin * 0.065 * fbBlend + strafeHipsYaw) * torsoEnv + extraYaw * 0.1;
+    p.spineYaw = (strideSin * 0.048 * fbBlend - strafeHipsYaw * 0.55) * torsoEnv + extraYaw * 0.45;
+    p.chestYaw = (strideSin * 0.045 * fbBlend - strafeHipsYaw * 0.45) * torsoEnv + extraYaw * 0.45;
 
     // Exact 2-bone crouch IK (used by CROUCH_IDLE, FWD, BWD, CROUCH_EXIT — 100% preserved)
     const socketWorldY = hipsRest + p.hipsY - socketOff * Math.cos(p.hipsPitch);
@@ -5056,16 +5911,27 @@ export function evaluateGymPose(sim: GymCharacterState, out: GymPose): void {
       const cosKnee = Math.max(-1, Math.min(1, (dist * dist - L1 * L1 - L2 * L2) / (2 * L1 * L2)));
       const kneeX = Math.acos(cosKnee);
       const yMag = L1 + L2 * Math.cos(kneeX);
-      const sinHipZ = Math.max(-0.82, Math.min(0.82, hx / Math.max(0.05, yMag)));
-      const hipZ = Math.asin(sinHipZ);
+      const shinProj = L2 * Math.sin(kneeX);
+      // Neutral hip yaw (hipY = 0): NEVER rotate knees inward (fixes valgus pinch!) and avoid excess bow-leg splay.
+      // Keeps thighs, knees, and toes tracking cleanly over each foot's lane.
+      const hipY = 0;
+      const cY = 1;
+      const sY = 0;
+      const reqSinZ = hx / Math.max(0.05, yMag);
+      // Enforce minimum outward abduction bias per side so knee never collapses inside hip midline
+      const clampedSinZ = Math.max(-0.85, Math.min(0.85, reqSinZ));
+      const hipZ =
+        side > 0
+          ? Math.max(0.08, Math.asin(clampedSinZ))
+          : Math.min(-0.08, Math.asin(clampedSinZ));
       const y1 = -yMag * Math.cos(hipZ);
-      const z1 = -L2 * Math.sin(kneeX);
+      const z1 = -shinProj;
       let hipX = Math.atan2(hz, hy) - Math.atan2(z1, y1);
       if (hipX > Math.PI) hipX -= Math.PI * 2;
       if (hipX < -Math.PI) hipX += Math.PI * 2;
 
       // Pull desired foot up-vector (0, cos(worldFootPitch), sin(worldFootPitch)) into shin space
-      // via R_shin^T = Rx(-kneeX) * Rz(-hipZ) * Rx(-hipX) * R_hips^T
+      // via R_shin^T = Rx(-kneeX) * Rz(-hipZ) * Ry(-hipY) * Rx(-hipX) * R_hips^T
       let vx = 0;
       let vy = Math.cos(worldFootPitch);
       let vz = Math.sin(worldFootPitch);
@@ -5091,6 +5957,11 @@ export function evaluateGymPose(sim: GymCharacterState, out: GymPose): void {
       t2 = -vy * sHX + vz * cHX;
       vy = t1;
       vz = t2;
+      // Ry(-hipY)
+      t1 = vx * cY - vz * sY;
+      t2 = vx * sY + vz * cY;
+      vx = t1;
+      vz = t2;
       // Rz(-hipZ)
       const cHZ = Math.cos(hipZ);
       const sHZ = Math.sin(hipZ);
@@ -5107,17 +5978,17 @@ export function evaluateGymPose(sim: GymCharacterState, out: GymPose): void {
       vz = t2;
 
       const footZ = -Math.asin(Math.max(-0.85, Math.min(0.85, vx)));
-      const footX = Math.atan2(vz, vy) - footLiftY * 0.35;
+      const footX = Math.atan2(vz, vy) - footLiftY * 0.25;
       const toeX = worldFootPitch > 0.01 ? -worldFootPitch : 0;
-      return { hipX, hipZ, kneeX, footX, footZ, toeX };
+      return { hipX, hipY, hipZ, kneeX, footX, footZ, toeX };
     };
 
     // Asymmetric staggered base in CROUCH_IDLE:
     // - ~0.30–0.34m lateral X separation
     // - ~0.26m fore/aft Z stagger (front foot flat full-sole, rear foot on metatarsal with heel lifted!)
-    const idleLZ = 0.135;
-    const idleRZ = -0.125;
-    const idleBackHeelPitch = 0.54; // ~31° heel lift on rear metatarsal
+    const idleLZ = 0.135 + 0.025 * supportEnv;
+    const idleRZ = -0.125 - 0.055 * supportEnv;
+    const idleBackHeelPitch = 0.54 - 0.04 * supportEnv; // ~29°–31° heel lift on rear metatarsal
 
     const dirSign = wBwd > wFwd ? -1 : 1;
     const strideZ = 0.145 * dirSign * (wFwd + wBwd);
@@ -5144,6 +6015,7 @@ export function evaluateGymPose(sim: GymCharacterState, out: GymPose): void {
     const rLeg = solveLeg(rZ, rLift, Math.max(0, rAbduct), rPitch);
 
     let leftHipX = lLeg.hipX * legEnv;
+    let leftHipY = 0;
     let leftHipZ = Math.max(0, lAbduct);
     let leftKneeX = lLeg.kneeX * legEnv;
     let leftFootX = lLeg.footX * legEnv;
@@ -5151,46 +6023,87 @@ export function evaluateGymPose(sim: GymCharacterState, out: GymPose): void {
     let leftToeX = lLeg.toeX * legEnv;
 
     let rightHipX = rLeg.hipX * legEnv;
+    let rightHipY = 0;
     let rightHipZ = -Math.max(0, rAbduct);
     let rightKneeX = rLeg.kneeX * legEnv;
     let rightFootX = rLeg.footX * legEnv;
     let rightFootZ = Math.max(0, rAbduct) * 0.5;
     let rightToeX = rLeg.toeX * legEnv;
 
-    // Real alternating lateral strafe step solver:
-    // - CROUCH_STRAFE_L (travelXSign = +1): Beat 1 = L lifts & opens wide left (+0.15 -> +0.34m) while R plants & pushes (-0.08 -> -0.24m);
-    //                                       Beat 2 = R lifts & steps across toward center (-0.24 -> -0.08m) while L plants & receives (+0.34 -> +0.15m).
+    // World-anchored alternating lateral strafe step solver (HALF_STEP = 0.22m, strideLen = 0.44m):
+    // - CROUCH_STRAFE_L (travelXSign = +1):
+    //     Half A (swing=L, support=R): R tracks linearly -0.22m in local X (0m/s world slip!), L lifts & steps +0.22m (+0.13 -> +0.35m).
+    //     Half B (swing=R, support=L): L tracks linearly -0.22m in local X (0m/s world slip!), R lifts & steps +0.22m (-0.35 -> -0.13m).
     // - CROUCH_STRAFE_R (travelXSign = -1): Exact mirror R -> L -> R -> L toward -X local.
-    // Minimum separation between leftFootX and rightFootX is strictly >= 0.23m across the entire cycle (zero overlap/crossing!).
+    // Hard local-space separation clamp: footGapX >= 0.26m and kneeGapX >= 0.26m across the full cycle (zero pinch/cross!).
     if (strafeWeight > 0.01) {
-      const leadAlong = isLeadBeat ? 0.15 + 0.19 * beatSw : 0.34 - 0.19 * beatT;
-      const trailAlong = isLeadBeat ? -0.08 - 0.16 * beatT : -0.24 + 0.16 * beatSw;
+      const halfStep = 0.22;
+      const minFootLane = 0.13;
+      const leadAlong = isLeadBeat ? minFootLane + halfStep * beatSw : minFootLane + halfStep - halfStep * beatT;
+      const trailAlong = isLeadBeat ? -minFootLane - halfStep * beatT : -(minFootLane + halfStep) + halfStep * beatSw;
 
-      const leadLiftY = isLeadBeat ? beatArc * 0.095 : 0;
-      const trailLiftY = isLeadBeat ? 0 : beatArc * 0.115;
+      const leadLiftY = isLeadBeat ? beatArc * 0.068 : 0;
+      const trailLiftY = isLeadBeat ? 0 : beatArc * 0.072;
 
-      const leadPitchS = isLeadBeat ? beatArc * 0.22 : 0;
+      const leadPitchS = isLeadBeat ? beatArc * 0.16 : 0;
       const trailPitchS = isLeadBeat
-        ? smoothStep01((beatT - 0.55) / 0.45) * 0.34
-        : (1 - beatSw) * 0.34 + beatArc * 0.18;
+        ? smoothStep01((beatT - 0.68) / 0.32) * 0.18
+        : (1 - smoothStep01(beatT / 0.32)) * 0.18;
 
-      const leadFootX = travelXSign * leadAlong;
-      const trailFootX = travelXSign * trailAlong;
-      // Subtle athletic Z stagger keeps both knees cleanly separated as trailing foot steps toward center
-      const leadFootZ = 0.068 + (isLeadBeat ? beatArc * 0.028 : 0);
-      const trailFootZ = -0.068 + (isLeadBeat ? 0 : beatArc * 0.036);
+      let leftTargetX = travelXSign > 0 ? leadAlong : -trailAlong;
+      let rightTargetX = travelXSign > 0 ? trailAlong : -leadAlong;
+      // Hard foot lane clamp: left foot stays in +X lane, right foot stays in -X lane (minGapX >= 0.26m)
+      const minFootGap = 0.26;
+      if (leftTargetX - rightTargetX < minFootGap) {
+        const push = (minFootGap - (leftTargetX - rightTargetX)) * 0.5;
+        leftTargetX += push;
+        rightTargetX -= push;
+      }
+      leftTargetX = Math.max(minFootLane, leftTargetX);
+      rightTargetX = Math.min(-minFootLane, rightTargetX);
+
+      // Subtle athletic Z stagger keeps both legs cleanly spaced without crossing
+      const leadFootZ = 0.055 + (isLeadBeat ? beatArc * 0.02 : 0);
+      const trailFootZ = -0.055 + (isLeadBeat ? 0 : beatArc * 0.025);
 
       const sLeft =
         travelXSign > 0
-          ? solveLeg3DStrafe(1, leadFootX, leadFootZ, leadLiftY, leadPitchS)
-          : solveLeg3DStrafe(1, trailFootX, trailFootZ, trailLiftY, trailPitchS);
+          ? solveLeg3DStrafe(1, leftTargetX, leadFootZ, leadLiftY, leadPitchS)
+          : solveLeg3DStrafe(1, leftTargetX, trailFootZ, trailLiftY, trailPitchS);
       const sRight =
         travelXSign > 0
-          ? solveLeg3DStrafe(-1, trailFootX, trailFootZ, trailLiftY, trailPitchS)
-          : solveLeg3DStrafe(-1, leadFootX, leadFootZ, leadLiftY, leadPitchS);
+          ? solveLeg3DStrafe(-1, rightTargetX, trailFootZ, trailLiftY, trailPitchS)
+          : solveLeg3DStrafe(-1, rightTargetX, leadFootZ, leadLiftY, leadPitchS);
+
+      // Hard rig-local knee separation clamp (minKneeGapX >= 0.26m) using exact thigh-end X
+      const computeKneeLocalX = (side: 1 | -1, hipX: number, hipY: number, hipZ: number): number => {
+        const cZ = Math.cos(hipZ);
+        const sZ = Math.sin(hipZ);
+        const cY = Math.cos(hipY);
+        const sY = Math.sin(hipY);
+        // Rz(hipZ)*[0,-L1,0] = [L1*sZ, -L1*cZ, 0]; Ry(hipY) -> X = L1*sZ*cY; Rx leaves X unchanged
+        void hipX;
+        void sY;
+        const cHR = Math.cos(p.hipsRoll);
+        const sHR = Math.sin(p.hipsRoll);
+        const lx = side * 0.105 + L1 * sZ * cY;
+        const ly = -socketOff - L1 * cZ;
+        return p.hipsX + (lx * cHR - ly * sHR) * Math.cos(p.hipsYaw);
+      };
+      const minKneeGap = 0.26;
+      const lKX = computeKneeLocalX(1, sLeft.hipX, sLeft.hipY, sLeft.hipZ);
+      const rKX = computeKneeLocalX(-1, sRight.hipX, sRight.hipY, sRight.hipZ);
+      if (lKX - rKX < minKneeGap) {
+        const openDelta = Math.min(0.28, (minKneeGap - (lKX - rKX)) / (2 * L1 * 0.85));
+        sLeft.hipZ = Math.min(0.9, sLeft.hipZ + openDelta);
+        sRight.hipZ = Math.max(-0.9, sRight.hipZ - openDelta);
+        sLeft.footZ -= openDelta * 0.65;
+        sRight.footZ += openDelta * 0.65;
+      }
 
       const sw = strafeWeight * legEnv;
       leftHipX = leftHipX + (sLeft.hipX - leftHipX) * sw;
+      leftHipY = leftHipY + (sLeft.hipY - leftHipY) * sw;
       leftHipZ = leftHipZ + (sLeft.hipZ - leftHipZ) * sw;
       leftKneeX = leftKneeX + (sLeft.kneeX - leftKneeX) * sw;
       leftFootX = leftFootX + (sLeft.footX - leftFootX) * sw;
@@ -5198,6 +6111,7 @@ export function evaluateGymPose(sim: GymCharacterState, out: GymPose): void {
       leftToeX = leftToeX + (sLeft.toeX - leftToeX) * sw;
 
       rightHipX = rightHipX + (sRight.hipX - rightHipX) * sw;
+      rightHipY = rightHipY + (sRight.hipY - rightHipY) * sw;
       rightHipZ = rightHipZ + (sRight.hipZ - rightHipZ) * sw;
       rightKneeX = rightKneeX + (sRight.kneeX - rightKneeX) * sw;
       rightFootX = rightFootX + (sRight.footX - rightFootX) * sw;
@@ -5206,7 +6120,7 @@ export function evaluateGymPose(sim: GymCharacterState, out: GymPose): void {
     }
 
     p.leftHipX = leftHipX;
-    p.leftHipY = 0;
+    p.leftHipY = leftHipY;
     p.leftHipZ = leftHipZ;
     p.leftKneeX = leftKneeX;
     p.leftFootX = leftFootX;
@@ -5214,23 +6128,58 @@ export function evaluateGymPose(sim: GymCharacterState, out: GymPose): void {
     p.leftToeX = leftToeX;
 
     p.rightHipX = rightHipX;
-    p.rightHipY = 0;
+    p.rightHipY = rightHipY;
     p.rightHipZ = rightHipZ;
     p.rightKneeX = rightKneeX;
     p.rightFootX = rightFootX;
     p.rightFootZ = rightFootZ;
     p.rightToeX = rightToeX;
 
-    // Compact defensive/balance guard arms close to torso (interpolated back to idle arms on exit)
-    const armSwing = Math.cos(phase) * 0.1 * moveBlend;
-    p.leftShoulderX = (-0.22 + armSwing) * torsoEnv;
-    p.leftShoulderY = -0.3 * torsoEnv;
-    p.leftShoulderZ = 0.095 + 0.015 * torsoEnv;
-    p.leftElbowX = -0.34 + (-1.62 - Math.max(0, -armSwing) * 0.14) * torsoEnv;
-    p.rightShoulderX = (-0.3 - armSwing) * torsoEnv;
-    p.rightShoulderY = 0.3 * torsoEnv;
-    p.rightShoulderZ = -0.095 - 0.015 * torsoEnv;
-    p.rightElbowX = -0.34 + (-1.68 - Math.max(0, armSwing) * 0.14) * torsoEnv;
+    // 3-point crouch support hand in CROUCH_IDLE (rear/right side planted on surface, left relaxed on thigh)
+    // transitioning smoothly into contraphase arm swing across CROUCH_WALK_* (zero chest bunching or snap).
+    const idleBreath = supportEnv * breath;
+    const swingAmp = (0.26 * fbBlend + 0.22 * strafeBlend) * moveBlend;
+    const armSwing = Math.cos(phase) * swingAmp; // left leg fwd (+cos) -> left arm back (+X), right arm fwd (-X)
+    const walkShAbd = 0.235 + 0.03 * strafeBlend * moveBlend; // ~13.5°–15.2° open shoulders while moving
+    const walkLShX = -0.26 + armSwing;
+    const walkRShX = -0.3 - armSwing;
+    const walkLElX = -0.94 - Math.max(0, -armSwing) * 0.38;
+    const walkRElX = -0.96 - Math.max(0, armSwing) * 0.38;
+
+    // Grounded right hand (tripod support forward-outward of rear knee; min.y ≈ surfaceY + 0.014m)
+    const supShX = -1.32 + idleBreath * 0.014;
+    const supShY = -0.06;
+    const supShZ = -0.3;
+    const supElX = -0.1 - idleBreath * 0.016;
+    const supHandX = -0.2;
+
+    // Relaxed left balance arm resting beside/above front left knee/thigh (no clenched fist near chin)
+    const balShX = -0.82 + idleBreath * 0.016;
+    const balShY = 0.02;
+    const balShZ = 0.185;
+    const balElX = -0.98 - idleBreath * 0.02;
+
+    const blendLShX = walkLShX * (1 - supportEnv) + balShX * supportEnv;
+    const blendLShY = 0.05 * (1 - supportEnv) + balShY * supportEnv;
+    const blendLShZ = walkShAbd * (1 - supportEnv) + balShZ * supportEnv;
+    const blendLElX = walkLElX * (1 - supportEnv) + balElX * supportEnv;
+
+    const blendRShX = walkRShX * (1 - supportEnv) + supShX * supportEnv;
+    const blendRShY = -0.05 * (1 - supportEnv) + supShY * supportEnv;
+    const blendRShZ = -walkShAbd * (1 - supportEnv) + supShZ * supportEnv;
+    const blendRElX = walkRElX * (1 - supportEnv) + supElX * supportEnv;
+
+    p.leftShoulderX = blendLShX * torsoEnv;
+    p.leftShoulderY = blendLShY * torsoEnv;
+    p.leftShoulderZ = 0.095 + (blendLShZ - 0.095) * torsoEnv;
+    p.leftElbowX = -0.34 + (blendLElX - -0.34) * torsoEnv;
+    p.leftHandX = 0;
+
+    p.rightShoulderX = blendRShX * torsoEnv;
+    p.rightShoulderY = blendRShY * torsoEnv;
+    p.rightShoulderZ = -0.095 + (blendRShZ - -0.095) * torsoEnv;
+    p.rightElbowX = -0.34 + (blendRElX - -0.34) * torsoEnv;
+    p.rightHandX = supHandX * supportEnv;
   };
 
   if (sim.slideTimer > 0 || sim.state === 'SLIDE') {
@@ -5332,6 +6281,68 @@ export function evaluateGymPose(sim: GymCharacterState, out: GymPose): void {
     const dHipPitch = out.hipsPitch - prevHipsPitch;
     out.leftHipX -= dHipPitch;
     out.rightHipX -= dHipPitch;
+
+    // Curve locomotion biomechanics: interior lean/bank, head horizon counter-roll,
+    // asymmetric leg arc/pivot with anti-cross abduction guard, and asymmetric arm counterbalance.
+    if (Math.abs(sim.turnBank) > 0.002 && sim.grounded) {
+      const bank = sim.turnBank; // + = LEFT turn, - = RIGHT turn
+      const turnMag = Math.min(1, Math.abs(bank) / TURN_CONFIG.sprintBankMax);
+      const turnSign = bank >= 0 ? 1 : -1;
+
+      // In right-handed +Z forward rig, negative rotation.z leans +Y toward +X (LEFT)
+      const hipsBank = -bank * 0.42;
+      const spineBank = -bank * 0.32;
+      const chestBank = -bank * 0.26;
+      out.hipsRoll += hipsBank;
+      out.spineRoll += spineBank;
+      out.chestRoll += chestBank;
+      out.hipsYaw += bank * 0.07;
+      out.chestYaw += bank * 0.22;
+      out.headYaw += Math.max(-0.42, Math.min(0.42, sim.turnAngle * 0.3 + bank * 0.72));
+      out.headRoll = -(hipsBank + spineBank + chestBank) * 0.55;
+
+      // Slight pelvis compression & lateral weight shift into the turn
+      out.hipsY -= turnMag * 0.024;
+      out.hipsX += turnSign * turnMag * 0.025;
+
+      // Asymmetric legs: outer leg takes slightly longer/higher arc, inner leg shortens & pivots subtly
+      const leftIsInside = turnSign > 0;
+      const innerScale = 1 - 0.14 * turnMag;
+      const outerScale = 1 + 0.16 * turnMag;
+      const lScale = leftIsInside ? innerScale : outerScale;
+      const rScale = leftIsInside ? outerScale : innerScale;
+      out.leftHipX *= lScale;
+      out.rightHipX *= rScale;
+      out.leftKneeX *= leftIsInside ? 1 - 0.06 * turnMag : 1 + 0.08 * turnMag;
+      out.rightKneeX *= leftIsInside ? 1 + 0.08 * turnMag : 1 - 0.06 * turnMag;
+
+      // Subtle steering yaw into the curve + wide outward abduction so knees/feet stay cleanly separated
+      out.leftHipY += Math.max(-0.1, Math.min(0.1, bank * (leftIsInside ? 0.12 : 0.06)));
+      out.rightHipY += Math.max(-0.1, Math.min(0.1, bank * (leftIsInside ? 0.06 : 0.12)));
+      out.leftHipZ = Math.max(
+        TURN_CONFIG.minHipAbduct,
+        out.leftHipZ + turnMag * (leftIsInside ? 0.075 : 0.11)
+      );
+      out.rightHipZ = Math.min(
+        -TURN_CONFIG.minHipAbduct,
+        out.rightHipZ - turnMag * (leftIsInside ? 0.11 : 0.075)
+      );
+
+      // Asymmetric arms: inner arm tucks slightly closer/shorter; outer arm swings wider as counterbalance
+      if (leftIsInside) {
+        out.leftShoulderX *= 1 - 0.24 * turnMag;
+        out.leftElbowX -= 0.14 * turnMag;
+        out.leftShoulderZ = Math.max(0.095, out.leftShoulderZ + 0.03 * turnMag);
+        out.rightShoulderX *= 1 + 0.16 * turnMag;
+        out.rightShoulderZ = Math.min(-0.095, out.rightShoulderZ - 0.15 * turnMag);
+      } else {
+        out.rightShoulderX *= 1 - 0.24 * turnMag;
+        out.rightElbowX -= 0.14 * turnMag;
+        out.rightShoulderZ = Math.min(-0.095, out.rightShoulderZ - 0.03 * turnMag);
+        out.leftShoulderX *= 1 + 0.16 * turnMag;
+        out.leftShoulderZ = Math.max(0.095, out.leftShoulderZ + 0.15 * turnMag);
+      }
+    }
   } else {
     // Calm relaxed anatomical IDLE with subtle chest & clavicle breathing, close arms (~0.095 rad), and soft bent elbows
     const b = Math.sin(sim.idleTime * 2.0);
@@ -5452,6 +6463,7 @@ export function evaluateGymPose(sim: GymCharacterState, out: GymPose): void {
 
 export const STAIR_SOLE_OFFSET = 0.025; // positive sole padding above elevated stepTopY (prevents tread/nosing clipping)
 export const STAIR_FLOOR_SOLE_OFFSET = 0.004; // flush grounding when resting on base Floor (stepIndex === 0)
+export const CROUCH_HAND_SOLE_PADDING = 0.012; // positive padding keeping CROUCH_IDLE support hand flush above walkableSurfaces
 export const STAIR_NOSING_OVERHANG = 0.015; // covers visual cap (+0.01m) and amber nosing (+0.0105m) past st.maxZ
 
 /**
@@ -6054,8 +7066,21 @@ export function applyPerFootStepIK(
 
   const refRootY = sim.stairVisualY;
 
-  // Keep SLIDE / SLIDE_EXIT pose intact (post-render clampRigFeetToStairs handles surface height safely)
-  if (sim.state === 'SLIDE' || sim.slideTimer > 0 || sim.state === 'SLIDE_EXIT' || sim.slideExitTimer > 0) {
+  // Keep SLIDE / SLIDE_EXIT / FALL_DEATH / DEAD / LAND_HEAVY_DAMAGE / LAND_ABSORB poses intact
+  // (post-render clampRigFeetToStairs handles surface height safely)
+  if (
+    sim.dead ||
+    sim.state === 'FALL_DEATH' ||
+    sim.state === 'DEAD' ||
+    sim.state === 'LAND_HEAVY_DAMAGE' ||
+    sim.staggerTimer > 0 ||
+    sim.state === 'LAND_ABSORB' ||
+    sim.hardLandTimer > 0 ||
+    sim.state === 'SLIDE' ||
+    sim.slideTimer > 0 ||
+    sim.state === 'SLIDE_EXIT' ||
+    sim.slideExitTimer > 0
+  ) {
     sim.stairPelvisShiftY = 0;
     return;
   }
@@ -6376,23 +7401,25 @@ export function dampGymPose(
   lockedStanceFoot: StanceFoot | null = null,
   crispJump = false,
   onStairs = false,
-  fastSlide = false
+  fastSlide = false,
+  crispStrafe = false,
+  fastDeath = false
 ): void {
-  const bodyRate = fastSlide ? 26 : crispJump ? 24 : 15;
-  const legRate = fastSlide ? 28 : crispJump ? 24 : onStairs ? 24 : isPunching ? 30 : bodyRate;
+  const bodyRate = fastDeath ? 24 : fastSlide ? 26 : crispJump ? 24 : 15;
+  const legRate = fastDeath ? 24 : fastSlide ? 28 : crispStrafe ? 34 : crispJump ? 24 : onStairs ? 24 : isPunching ? 30 : bodyRate;
   const punchRate = 30;
   const guardRate = 26;
   const lRate = isPunching ? (isRightPunch ? guardRate : punchRate) : bodyRate;
   const rRate = isPunching ? (isRightPunch ? punchRate : guardRate) : bodyRate;
   const twistRate = isPunching ? punchRate : bodyRate;
 
-  const stancePelvisRate = lockedStanceFoot !== null ? 28 : 18;
-  const spineLagRate = isPunching ? punchRate : 12.5;
-  const chestLagRate = isPunching ? punchRate : 9.5;
-  const headLagRate = isPunching ? punchRate : 7.5;
+  const stancePelvisRate = lockedStanceFoot !== null || crispStrafe ? 28 : fastSlide || fastDeath ? 26 : 18;
+  const spineLagRate = isPunching ? punchRate : fastDeath ? 22 : fastSlide ? 22 : 12.5;
+  const chestLagRate = isPunching ? punchRate : fastDeath ? 20 : fastSlide ? 18 : 9.5;
+  const headLagRate = isPunching ? punchRate : fastDeath ? 16 : fastSlide ? 15 : 7.5;
   current.hipsX = damp(current.hipsX, target.hipsX, stancePelvisRate, dt);
   // Elastic crisp vertical response on hipsY (never sluggish mush, zero 1-frame micro-jump)
-  const hipsYRate = lockedStanceFoot !== null ? 24 : onStairs ? 22 : 19;
+  const hipsYRate = lockedStanceFoot !== null ? 24 : fastSlide || fastDeath ? 26 : onStairs ? 22 : 19;
   current.hipsY = damp(current.hipsY, target.hipsY, hipsYRate, dt);
   current.hipsZ = damp(current.hipsZ, target.hipsZ, stancePelvisRate, dt);
   current.hipsPitch = damp(current.hipsPitch, target.hipsPitch, stancePelvisRate, dt);
@@ -6401,7 +7428,7 @@ export function dampGymPose(
   if (Math.abs(target.hipsYaw) < 0.85 && Math.abs(current.hipsYaw) > Math.PI) {
     current.hipsYaw = Math.atan2(Math.sin(current.hipsYaw), Math.cos(current.hipsYaw));
   }
-  current.hipsYaw = damp(current.hipsYaw, target.hipsYaw, lockedStanceFoot !== null ? stancePelvisRate : (isPunching ? punchRate : 18), dt);
+  current.hipsYaw = damp(current.hipsYaw, target.hipsYaw, lockedStanceFoot !== null || fastSlide || fastDeath ? stancePelvisRate : (isPunching ? punchRate : 18), dt);
 
   // Staggered anti-rigidity cascade: pelvis (18) -> waist (12.5) -> chest (9.5) -> head (7.5)
   current.spinePitch = damp(current.spinePitch, target.spinePitch, spineLagRate, dt);
@@ -6415,6 +7442,7 @@ export function dampGymPose(
 
   current.headPitch = damp(current.headPitch, target.headPitch, headLagRate, dt);
   current.headYaw = damp(current.headYaw, target.headYaw, isPunching ? twistRate : headLagRate, dt);
+  current.headRoll = damp(current.headRoll, target.headRoll, headLagRate, dt);
 
   current.leftClavicleZ = damp(current.leftClavicleZ, target.leftClavicleZ, lRate, dt);
   current.leftShoulderX = damp(current.leftShoulderX, target.leftShoulderX, lRate, dt);
@@ -6468,3 +7496,55 @@ export function dampGymPose(
     current.rightToeX = damp(current.rightToeX, target.rightToeX, legRate, dt);
   }
 }
+
+/**
+ * Applies melee combat damage (e.g. from an NPC counterattack) to the player character,
+ * reusing the exact FALL_DEATH prone collapse transition when HP reaches 0.
+ */
+export function applyPlayerCombatDamage(
+  sim: GymCharacterState,
+  damage: number
+): { killed: boolean; damage: number } {
+  if (sim.dead || damage <= 0) {
+    return { killed: false, damage: 0 };
+  }
+  const applied = Math.max(1, Math.round(damage));
+  sim.hp = Math.max(0, sim.hp - applied);
+
+  if (sim.hp <= 0) {
+    sim.hp = 0;
+    sim.fallDeathEvent = true;
+    sim.dead = true;
+    sim.landSeverity = 'DEAD';
+    sim.landSeverityValue = 1;
+    sim.landActionLocked = true;
+    sim.deathTimer = 0.72;
+    sim.deathSide = Math.sin(sim.yaw) >= 0 ? 1 : -1;
+    sim.vx = 0;
+    sim.vz = 0;
+    sim.horizontalSpeed = 0;
+    sim.speedNorm = 0;
+    sim.punchTimer = 0;
+    sim.punchQueued = false;
+    sim.kickQueuedMove = null;
+    sim.attackPhase = 'NONE';
+    sim.slideTimer = 0;
+    sim.slideExitTimer = 0;
+    sim.crouching = false;
+    sim.crouchExitTimer = 0;
+    sim.hardLandTimer = 0;
+    sim.staggerTimer = 0;
+    sim.landTimer = 0;
+    sim.jumpLandDuration = 0;
+    sim.jumpPhase = 'none';
+    sim.activeObstacleId = null;
+    sim.colliderHeight = 0.36;
+    sim.lastLandStrength = 1;
+    sim.landEvent = 1;
+    sim.state = 'FALL_DEATH';
+    return { killed: true, damage: applied };
+  }
+
+  return { killed: false, damage: applied };
+}
+
