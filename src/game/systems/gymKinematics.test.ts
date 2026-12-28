@@ -13,6 +13,7 @@ import {
   KICK_COMBO_SEQUENCE,
   KICK_COMBO_WINDOW,
   RUN_CONFIG,
+  STAMINA_CONFIG,
   TORSO_LEAN_RATIOS,
   TURN_CONFIG,
   PUNCH_BAG_REACH,
@@ -3068,6 +3069,149 @@ test('Progressive fallDamageModel scales severity, flex depth, duration, and act
   assert.equal(armoredSim.state, 'LAND_ABSORB');
   assert.equal(armoredSim.landActionLocked, false);
   assert.equal(requestGymAttack(armoredSim, 'PUNCH'), true, 'PUNCH must remain unlocked when damageRatio < 0.20');
+});
+
+test('Stamina drains on SPRINT/JUMP/SLIDE/PUNCH/KICK, locks actions until 20%, never jams combos, regenerates after delay, and preserves FALL_DEATH', () => {
+  const dt = 1 / 60;
+  const sim = createInitialGymCharacter();
+  sim.x = 0;
+  sim.z = 8.0;
+  assert.equal(sim.stamina, STAMINA_CONFIG.maxStamina);
+  assert.equal(sim.maxStamina, STAMINA_CONFIG.maxStamina);
+  assert.equal(sim.staminaExhausted, false);
+
+  // 1. PUNCH (6) and KICK (9) consume stamina and reject when insufficient or exhausted
+  assert.equal(requestGymAttack(sim, 'PUNCH'), true);
+  assert.equal(sim.stamina, STAMINA_CONFIG.maxStamina - STAMINA_CONFIG.punchCost);
+  for (let i = 0; i < 40; i++) stepGymCharacter(sim, idleInput, dt);
+
+  sim.stamina = STAMINA_CONFIG.maxStamina;
+  sim.staminaExhausted = false;
+  sim.staminaRegenDelay = 0;
+  assert.equal(requestGymAttack(sim, 'KICK'), true);
+  assert.equal(sim.stamina, STAMINA_CONFIG.maxStamina - STAMINA_CONFIG.kickCost);
+  for (let i = 0; i < 45; i++) stepGymCharacter(sim, idleInput, dt);
+
+  // Insufficient stamina for KICK (7 < 9) blocks KICK while allowing PUNCH (7 >= 6)
+  sim.stamina = 7;
+  sim.staminaExhausted = false;
+  sim.staminaRegenDelay = 0;
+  assert.equal(requestGymAttack(sim, 'KICK'), false);
+  assert.equal(requestSpinKick(sim), false);
+  assert.equal(requestGymAttack(sim, 'PUNCH'), true);
+  assert.equal(sim.stamina, 1);
+
+  // Queued follow-up clears cleanly instead of jamming when stamina cannot afford next strike
+  sim.punchQueued = true;
+  for (let i = 0; i < 40; i++) stepGymCharacter(sim, idleInput, dt);
+  assert.equal(sim.punchQueued, false);
+  assert.equal(sim.punchTimer, 0);
+  assert.equal(sim.attackPhase, 'NONE');
+
+  // Exhausted player cannot start PUNCH or KICK
+  sim.stamina = 0;
+  sim.staminaExhausted = true;
+  assert.equal(requestGymAttack(sim, 'PUNCH'), false);
+  assert.equal(requestGymAttack(sim, 'KICK'), false);
+
+  // Reset full for movement stamina checks
+  sim.stamina = sim.maxStamina;
+  sim.staminaExhausted = false;
+  sim.staminaRegenDelay = 0;
+  sim.punchComboWindow = 0;
+  sim.kickComboWindow = 0;
+
+  // 2. JUMP consumes jumpCost (5) and sets regenDelay (0.7s)
+  stepGymCharacter(sim, { ...idleInput, jumpHeld: true, jumpJustPressed: true }, dt);
+  assert.equal(sim.stamina, STAMINA_CONFIG.maxStamina - STAMINA_CONFIG.jumpCost);
+  assert.ok(sim.staminaRegenDelay > 0);
+
+  // Land & let regenDelay hold stamina before regenerating in IDLE
+  for (let i = 0; i < 60 && !sim.grounded; i++) {
+    stepGymCharacter(sim, idleInput, dt);
+  }
+  const afterLand = sim.stamina;
+  stepGymCharacter(sim, idleInput, 0.2);
+  assert.equal(sim.stamina, afterLand, 'Stamina must wait for regenDelay before regenerating');
+
+  for (let i = 0; i < 90; i++) {
+    stepGymCharacter(sim, idleInput, dt);
+  }
+  assert.equal(sim.stamina, STAMINA_CONFIG.maxStamina, 'IDLE should regenerate stamina back to full');
+
+  // 3. SPRINT drains stamina smoothly (11/s -> ~9.1s) and triggers exhaustion at 0
+  let sprintedSteps = 0;
+  for (let i = 0; i < 660; i++) {
+    stepGymCharacter(sim, { ...idleInput, moveY: 1, sprint: true }, dt);
+    sprintedSteps++;
+    if (sim.staminaExhausted) break;
+  }
+  assert.equal(sim.staminaExhausted, true, `Expected exhaustion within 11s of continuous sprint (steps=${sprintedSteps})`);
+  assert.ok(sprintedSteps >= 480, `Softened sprint (11/s) should last at least ~8s, got ${sprintedSteps} steps`);
+  assert.equal(sim.stamina, 0);
+
+  // 4. While exhausted, sprint downgrades to JOG, jump & slide are blocked
+  stepGymCharacter(sim, { ...idleInput, moveY: 1, sprint: true }, dt);
+  assert.notEqual(sim.state, 'SPRINT');
+  assert.ok(sim.horizontalSpeed <= GYM_PHYSICS.jogSpeed + 0.5 || sim.state === 'JOG' || sim.state === 'JOG_TURN');
+
+  const yBeforeJump = sim.y;
+  stepGymCharacter(sim, { ...idleInput, jumpHeld: true, jumpJustPressed: true }, dt);
+  assert.equal(sim.grounded, true, 'Exhausted player must not jump');
+  assert.equal(sim.y, yBeforeJump);
+
+  stepGymCharacter(sim, { ...idleInput, moveY: 1, sprint: true, crouchHeld: false, crouchJustPressed: true }, dt);
+  assert.notEqual(sim.state, 'SLIDE', 'Exhausted player must not slide');
+
+  // 5. Regen while CROUCH until crossing 20% threshold clears exhaustion
+  for (let i = 0; i < 150; i++) {
+    stepGymCharacter(sim, { ...idleInput, crouchHeld: true }, dt);
+    if (!sim.staminaExhausted) break;
+  }
+  assert.equal(sim.staminaExhausted, false, 'Exhaustion must clear once stamina reaches 20%');
+  assert.ok(sim.stamina >= sim.maxStamina * STAMINA_CONFIG.exhaustRecoverRatio);
+
+  // 6. SLIDE consumes slideCost (14) when not exhausted
+  sim.x = 0;
+  sim.z = 14.0;
+  sim.y = 0;
+  sim.groundY = 0;
+  sim.grounded = true;
+  sim.crouching = false;
+  sim.crouchExitTimer = 0;
+  sim.slideTimer = 0;
+  sim.slideExitTimer = 0;
+  sim.slideCooldown = 0;
+  sim.vx = 0;
+  sim.vz = 0;
+  sim.stamina = sim.maxStamina;
+  sim.staminaExhausted = false;
+  sim.staminaRegenDelay = 0;
+  for (let i = 0; i < 45; i++) {
+    stepGymCharacter(sim, { ...idleInput, moveY: 1, sprint: true }, dt);
+  }
+  const beforeSlide = sim.stamina;
+  stepGymCharacter(sim, { ...idleInput, moveY: 1, sprint: true, crouchHeld: false, crouchJustPressed: true }, dt);
+  assert.equal(sim.state, 'SLIDE');
+  assert.ok(beforeSlide - sim.stamina >= STAMINA_CONFIG.slideCost - 0.5);
+
+  // 7. Exhaustion never breaks FALL_DEATH
+  const fallSim = createInitialGymCharacter();
+  fallSim.stamina = 0;
+  fallSim.staminaExhausted = true;
+  fallSim.x = 0;
+  fallSim.z = 5;
+  fallSim.y = 10.0;
+  fallSim.groundY = 0;
+  fallSim.grounded = false;
+  fallSim.fallTracking = true;
+  fallSim.fallStartY = 10.0;
+  fallSim.vy = -21.0;
+  for (let i = 0; i < 60 && !fallSim.dead; i++) {
+    stepGymCharacter(fallSim, idleInput, dt);
+  }
+  assert.equal(fallSim.dead, true);
+  assert.equal(fallSim.state, 'FALL_DEATH');
 });
 
 

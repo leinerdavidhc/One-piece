@@ -1,7 +1,20 @@
 import React, { useRef, useState } from 'react';
-import { MessageSquare, RotateCcw, Smartphone, X } from 'lucide-react';
+import {
+  Anchor,
+  MessageSquare,
+  Pause,
+  Play,
+  RotateCcw,
+  ScrollText,
+  Smartphone,
+  X,
+} from 'lucide-react';
 import type { GymHudSnapshot } from '../../game/engine/AnimationGymScene';
 import type { NpcBehaviorMode } from '../../game/systems/npcBrain';
+import {
+  getFactionDisplayName,
+  getMarineRankName,
+} from '../../game/systems/playerProfile';
 
 interface GymHudProps {
   hud: GymHudSnapshot;
@@ -17,7 +30,17 @@ interface GymHudProps {
   onLedgeDrop: () => void;
   onNpcTalk: () => void;
   onNpcDialogClose: () => void;
+  onQuestOpen: () => void;
+  onQuestClose: () => void;
+  onQuestAccept: (questId: string) => void;
+  onQuestClaim: (questId: string) => void;
   onNpcBehaviorModeChange: (mode: NpcBehaviorMode) => void;
+  onRecruiterOpen: () => void;
+  onRecruiterClose: () => void;
+  onStartMarineTrial: () => void;
+  onCancelMarineTrial: () => void;
+  onPauseToggle: () => void;
+  onResume: () => void;
   onReset: () => void;
 }
 
@@ -37,7 +60,16 @@ export const GymHud: React.FC<GymHudProps> = ({
   onLedgeDrop,
   onNpcTalk,
   onNpcDialogClose,
-  onNpcBehaviorModeChange,
+  onQuestOpen,
+  onQuestClose,
+  onQuestAccept,
+  onQuestClaim,
+  onRecruiterOpen,
+  onRecruiterClose,
+  onStartMarineTrial,
+  onCancelMarineTrial,
+  onPauseToggle,
+  onResume,
   onReset,
 }) => {
   const baseRef = useRef<HTMLDivElement | null>(null);
@@ -72,98 +104,46 @@ export const GymHud: React.FC<GymHudProps> = ({
     (hud.nearLadder || hud.onLadder) &&
     !hud.ladderExiting &&
     hud.state !== 'CLIMB_EXIT';
+  const overlayOpen = hud.isPaused || hud.recruiterModalOpen;
+  const showRecruiterBtn =
+    !overlayOpen &&
+    hud.nearRecruiter &&
+    !hud.dead &&
+    !hud.npcDialogOpen &&
+    !hud.questPanelOpen;
   const showNpcTalk =
-    hud.npcNear && !hud.dead && !hud.npcKnockedOut && !hud.npcDialogOpen;
-
-  const npcDominantEmotion =
-    hud.npcAiState === 'KNOCKED_OUT'
-      ? 'KO'
-      : hud.npcFear >= hud.npcAnger && hud.npcFear >= 10
-        ? `Miedo ${hud.npcFear}`
-        : hud.npcAnger >= 10
-          ? `Enojo ${hud.npcAnger}`
-          : `Conf. ${hud.npcTrust}`;
-
-  const npcStateLabel =
-    hud.npcAiState === 'FIGHT'
-      ? hud.npcCombatPhase === 'NPC_ATTACK'
-        ? `FIGHT (${hud.npcAttackType})`
-        : hud.npcCombatPhase === 'TELEGRAPH'
-          ? 'FIGHT (TELEGRAPH)'
-          : hud.npcCombatPhase === 'COOLDOWN'
-            ? 'FIGHT (GUARD)'
-            : 'FIGHT'
-      : hud.npcAiState === 'FLEE' && hud.npcJumping
-        ? 'FLEE (JUMP)'
-        : hud.npcAiState;
-
-  const npcStateColor =
-    hud.npcAiState === 'KNOCKED_OUT'
-      ? 'text-red-400'
-      : hud.npcAiState === 'FIGHT'
-        ? 'text-red-300'
-        : hud.npcAiState === 'CORNERED'
-          ? 'text-rose-300'
-          : hud.npcAiState === 'FLEE'
-            ? 'text-amber-300'
-            : hud.npcAiState === 'WARN'
-              ? 'text-orange-300'
-              : hud.npcAiState === 'SITTING' ||
-                  hud.npcAiState === 'SIT_DOWN' ||
-                  hud.npcAiState === 'STAND_UP' ||
-                  hud.npcAiState === 'GO_TO_BENCH'
-                ? 'text-sky-300'
-                : hud.npcAiState === 'WORK_TEND' || hud.npcAiState === 'WORK_HARVEST'
-                  ? 'text-lime-300'
-                  : hud.npcAiState === 'TAKE_BREATHER' || hud.npcAiState === 'INSPECT_POI'
-                    ? 'text-indigo-200'
-                    : hud.npcAiState === 'NPC_CHAT' ||
-                        hud.npcAiState === 'TALK' ||
-                        hud.npcAiState === 'GREET'
-                      ? 'text-teal-300'
-                      : 'text-slate-200';
+    !overlayOpen &&
+    !showRecruiterBtn &&
+    hud.npcNear &&
+    !hud.dead &&
+    !hud.npcKnockedOut &&
+    !hud.npcDialogOpen &&
+    !hud.questPanelOpen;
+  const showQuestBtn =
+    !overlayOpen &&
+    hud.nearQuestGiver &&
+    !hud.dead &&
+    !hud.questPanelOpen;
+  const factionLabel = getFactionDisplayName(hud.profile.faction);
+  const rankLabel =
+    hud.profile.faction === 'MARINE'
+      ? (getMarineRankName(hud.profile.marineRank) ?? 'Sin rango')
+      : 'Sin rango';
+  const recruiterActionLabel =
+    hud.profile.faction === 'MARINE' ? 'Hablar' : 'Alistarse';
 
   return (
     <div className="pointer-events-none fixed inset-0 z-10 flex h-[100dvh] w-[100vw] flex-col justify-between p-2.5 sm:p-3 [padding-top:max(0.6rem,env(safe-area-inset-top))] [padding-right:max(0.75rem,env(safe-area-inset-right))] [padding-bottom:max(0.65rem,env(safe-area-inset-bottom))] [padding-left:max(0.75rem,env(safe-area-inset-left))]">
-      {/* TOP BAR: Single compact landscape row (Estado | Steps L/R | HP | Reiniciar | NPC chip | AUTO/HUIDA/PELEA) */}
-      <div className="flex flex-wrap items-center justify-between gap-1 [@media(orientation:landscape)]:flex-nowrap">
-        <div className="flex flex-wrap items-center gap-1 [@media(orientation:landscape)]:flex-nowrap">
+      {/* TOP BAR: Gameplay essentials only (minimal player HP bar + Reiniciar button) */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="pointer-events-none flex shrink-0 flex-col gap-1">
           <div
-            className="pointer-events-none flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 font-mono text-[9.5px] font-bold tracking-tight text-slate-100 whitespace-nowrap"
-            style={{ backgroundColor: 'rgba(15, 23, 42, 0.78)' }}
-            data-testid="state-debug"
+            className="flex h-7 shrink-0 items-center gap-2 rounded-full px-2.5 shadow-sm"
+            style={{ backgroundColor: 'rgba(15, 23, 42, 0.72)' }}
+            aria-label="Vida del jugador"
+            data-testid="player-hp-bar"
           >
-          <span
-            className={
-              hud.state === 'DEAD' || hud.state === 'FALL_DEATH'
-                ? 'text-red-400'
-                : hud.state === 'LAND_HEAVY_DAMAGE'
-                  ? 'text-amber-300'
-                  : hud.state === 'LAND_ABSORB'
-                    ? 'text-sky-300'
-                    : hud.state === 'SPRINT_TURN'
-                      ? 'text-cyan-300'
-                      : hud.state === 'JOG_TURN'
-                        ? 'text-emerald-300'
-                        : ''
-            }
-          >
-            Estado:{' '}
-            {hud.state === 'CROUCH_WALK' ? hud.crouchDirLabel : hud.state}
-            {hud.state === 'JUMP' ? ` · ${hud.jumpVariant}` : ''}
-            {hud.state === 'PUNCH' ? ` (${hud.punchMove})` : ''}
-            {hud.state === 'KICK' ? ` (${hud.kickMove.replace('KICK_', '')})` : ''}
-          </span>
-          <span className="text-slate-400">|</span>
-          <span className="text-teal-300" data-testid="steps-debug">
-            Steps:{' '}
-            {hud.leftStepIndex === 0 && hud.rightStepIndex === 0
-              ? 'Floor'
-              : `${hud.leftStepIndex}/${hud.rightStepIndex}`}
-          </span>
-          <span className="text-slate-400">|</span>
-          <span className="flex items-center gap-1" data-testid="hp-debug">
-            <span className="inline-block h-1.5 w-8 overflow-hidden rounded-full bg-slate-700/90">
+            <span className="inline-block h-2.5 w-24 overflow-hidden rounded-full bg-slate-700/90 sm:w-28">
               <span
                 className={`block h-full transition-all duration-150 ${
                   hud.hp <= 30
@@ -172,116 +152,67 @@ export const GymHud: React.FC<GymHudProps> = ({
                       ? 'bg-amber-400'
                       : 'bg-emerald-400'
                 }`}
-                style={{ width: `${Math.max(0, Math.min(100, (hud.hp / Math.max(1, hud.maxHp)) * 100))}%` }}
+                style={{
+                  width: `${Math.max(0, Math.min(100, (hud.hp / Math.max(1, hud.maxHp)) * 100))}%`,
+                }}
               />
             </span>
-            <span className={hud.dead ? 'text-red-400' : 'text-slate-100'}>
-              {hud.hp}/{hud.maxHp}
+          </div>
+          <div
+            className="flex h-4 shrink-0 items-center rounded-full px-2 shadow-sm"
+            style={{ backgroundColor: 'rgba(15, 23, 42, 0.68)' }}
+            aria-label="Estamina del jugador"
+            data-testid="player-stamina-bar"
+          >
+            <span className="inline-block h-1.5 w-24 overflow-hidden rounded-full bg-slate-700/90 sm:w-28">
+              <span
+                className={`block h-full transition-all duration-75 ${
+                  hud.staminaExhausted
+                    ? 'animate-pulse bg-orange-500'
+                    : hud.stamina <= 20
+                      ? 'bg-amber-400'
+                      : 'bg-sky-400'
+                }`}
+                style={{
+                  width: `${Math.max(
+                    0,
+                    Math.min(100, (hud.stamina / Math.max(1, hud.maxStamina)) * 100)
+                  )}%`,
+                }}
+              />
             </span>
-          </span>
-          {hud.lastFallDistance >= 2.0 && (
-            <>
-              <span className="text-slate-400">|</span>
-              <span className="text-amber-200" data-testid="fall-debug">
-                {hud.lastFallDistance.toFixed(1)}m {hud.lastFallDamage > 0 ? `-${hud.lastFallDamage}` : '0'}
-              </span>
-            </>
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {hud.dead && !hud.isPaused && (
+            <button
+              type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={onReset}
+              aria-label="Reiniciar posición"
+              data-testid="btn-reset"
+              className="pointer-events-auto flex h-7 shrink-0 items-center gap-1 rounded-full border border-red-300/90 px-3 text-[11px] font-semibold text-white shadow-md transition active:scale-95"
+              style={{ backgroundColor: 'rgba(185, 28, 28, 0.94)' }}
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Reiniciar</span>
+            </button>
           )}
-        </div>
-        <button
-          type="button"
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={onReset}
-          aria-label="Reiniciar posición"
-          data-testid="btn-reset"
-          className={`pointer-events-auto flex h-6 shrink-0 items-center gap-1 rounded-lg px-2 text-[9.5px] font-semibold transition active:scale-95 ${
-            hud.dead
-              ? 'border border-red-300/90 text-white shadow-md'
-              : 'text-slate-100'
-          }`}
-          style={{
-            backgroundColor: hud.dead
-              ? 'rgba(185, 28, 28, 0.92)'
-              : 'rgba(15, 23, 42, 0.72)',
-          }}
-        >
-          <RotateCcw className="h-3 w-3" />
-          <span>Reiniciar</span>
-        </button>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1 [@media(orientation:landscape)]:flex-nowrap">
-          {/* Compact reactive NPC state/emotion chip */}
-          <div
-            className="pointer-events-none flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 font-mono text-[9.5px] font-bold tracking-tight text-slate-100 whitespace-nowrap"
-            style={{ backgroundColor: 'rgba(15, 23, 42, 0.74)' }}
-            data-testid="npc-chip"
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={onPauseToggle}
+            aria-label={hud.isPaused ? 'Reanudar juego' : 'Pausar juego'}
+            data-testid="btn-pause"
+            className="pointer-events-auto flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/15 text-slate-100 shadow-sm transition active:scale-95"
+            style={{ backgroundColor: 'rgba(15, 23, 42, 0.76)' }}
           >
-            <span className={npcStateColor}>
-              {hud.npcName}
-              <span className="ml-0.5 text-slate-400">[{hud.npcRole}]</span>:{' '}
-              {npcStateLabel}
-            </span>
-            <span className="text-slate-500">|</span>
-            <span className="text-amber-200/90" data-testid="npc-phase">
-              {hud.npcRoutinePhase}
-            </span>
-            {hud.lockedNpcId && (
-              <>
-                <span className="text-slate-500">|</span>
-                <span className="text-cyan-300" data-testid="lock-badge">
-                  ◎ {hud.lockedNpcDistance.toFixed(1)}m
-                </span>
-              </>
+            {hud.isPaused ? (
+              <Play className="h-4 w-4 fill-current" />
+            ) : (
+              <Pause className="h-4 w-4 fill-current" />
             )}
-            <span className="text-slate-500">|</span>
-            <span className="text-slate-200">{npcDominantEmotion}</span>
-            <span className="text-slate-500">|</span>
-            <span className={hud.npcKnockedOut ? 'text-red-400' : 'text-emerald-300'}>
-              {hud.npcHp}/{hud.npcMaxHp}
-            </span>
-          </div>
-
-          {/* Compact mobile-first NPC behavior selector (persisted in localStorage) */}
-          <div
-            className="pointer-events-auto flex shrink-0 items-center gap-0.5 rounded-lg p-0.5 font-mono text-[9.5px] font-bold tracking-tight"
-            style={{ backgroundColor: 'rgba(15, 23, 42, 0.78)' }}
-            role="group"
-            aria-label="Modo NPC"
-            data-testid="npc-mode-group"
-          >
-            <span className="px-1 text-slate-400">NPC:</span>
-            {(['AUTO', 'HUIDA', 'PELEA'] as const).map((mode) => {
-              const active = hud.npcBehaviorMode === mode;
-              const activeCls =
-                mode === 'PELEA'
-                  ? 'bg-red-600/90 text-white'
-                  : mode === 'HUIDA'
-                    ? 'bg-amber-500/90 text-slate-950'
-                    : 'bg-teal-500/90 text-slate-950';
-              const testId =
-                mode === 'AUTO'
-                  ? 'npc-mode-auto'
-                  : mode === 'HUIDA'
-                    ? 'npc-mode-flee'
-                    : 'npc-mode-fight';
-              return (
-                <button
-                  key={mode}
-                  type="button"
-                  aria-pressed={active}
-                  data-testid={testId}
-                  onPointerDown={(e) => e.stopPropagation()}
-                  onClick={() => onNpcBehaviorModeChange(mode)}
-                  className={`h-6 touch-none rounded px-2 transition active:scale-95 ${
-                    active ? activeCls : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  {mode}
-                </button>
-              );
-            })}
-          </div>
+          </button>
         </div>
       </div>
 
@@ -300,7 +231,7 @@ export const GymHud: React.FC<GymHudProps> = ({
       </div>
 
       {/* Non-blocking NPC-to-NPC social chat bubble right below top bar */}
-      {!hud.npcDialogOpen && hud.npcChatText && (
+      {!overlayOpen && !hud.npcDialogOpen && hud.npcChatText && (
         <div className="pointer-events-none mt-1.5 flex w-full justify-center px-2">
           <div
             data-testid="npc-chat-toast"
@@ -316,7 +247,7 @@ export const GymHud: React.FC<GymHudProps> = ({
       )}
 
       {/* Non-blocking NPC reaction toast right below top bar (never covers characters) */}
-      {!hud.npcDialogOpen && !hud.npcChatText && hud.npcLineToast && (
+      {!overlayOpen && !hud.npcDialogOpen && !hud.npcChatText && hud.npcLineToast && (
         <div className="pointer-events-none mt-1.5 flex w-full justify-center px-2">
           <div
             data-testid="npc-toast"
@@ -332,7 +263,7 @@ export const GymHud: React.FC<GymHudProps> = ({
       )}
 
       {/* Compact mobile-first offline dialog card anchored low-center between controls */}
-      {hud.npcDialogOpen && (
+      {!overlayOpen && hud.npcDialogOpen && (
         <div className="pointer-events-none absolute inset-x-0 bottom-4 flex justify-center px-36 [padding-bottom:env(safe-area-inset-bottom)]">
           <div
             data-testid="npc-dialog"
@@ -343,8 +274,6 @@ export const GymHud: React.FC<GymHudProps> = ({
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 font-mono text-[11px] font-bold">
                 <span className="text-teal-300">{hud.npcName}</span>
-                <span className="text-slate-500">·</span>
-                <span className={npcStateColor}>{npcStateLabel}</span>
               </div>
               <button
                 type="button"
@@ -363,33 +292,405 @@ export const GymHud: React.FC<GymHudProps> = ({
         </div>
       )}
 
+      {/* Compact offline quest card centered cleanly without covering touch controls */}
+      {!overlayOpen && hud.questPanelOpen && (
+        <div className="pointer-events-none absolute inset-x-0 top-12 flex justify-center px-4 sm:px-8">
+          <div
+            data-testid="quest-panel"
+            onPointerDown={(e) => e.stopPropagation()}
+            className="pointer-events-auto flex w-full max-w-sm flex-col gap-2 rounded-xl border border-amber-300/50 p-3 text-slate-100 shadow-xl"
+            style={{ backgroundColor: 'rgba(15, 23, 42, 0.93)' }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-extrabold tracking-wide text-amber-300">
+                <ScrollText className="h-4 w-4" />
+                <span>Misiones · Elena</span>
+              </div>
+              <button
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={onQuestClose}
+                aria-label="Cerrar misiones"
+                data-testid="btn-quest-close"
+                className="flex h-6 items-center gap-1 rounded-md bg-slate-700/80 px-2 text-[11px] font-semibold text-slate-100 transition active:scale-95"
+              >
+                <X className="h-3 w-3" />
+                <span>Cerrar</span>
+              </button>
+            </div>
+            <div className="flex max-h-52 flex-col gap-1.5 overflow-y-auto pr-0.5">
+              {hud.quests.map((q) => (
+                <div
+                  key={q.id}
+                  data-testid={`quest-item-${q.id}`}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-slate-800/70 px-2.5 py-1.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-xs font-bold text-slate-100">
+                      {q.title}
+                    </div>
+                    <div className="text-[11px] leading-tight text-slate-300">
+                      {q.description}
+                    </div>
+                    <div className="mt-0.5 text-[10px] font-semibold text-amber-300/90">
+                      {q.rewardLabel}
+                    </div>
+                  </div>
+                  {q.status === 'AVAILABLE' && (
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={() => onQuestAccept(q.id)}
+                      data-testid={`btn-accept-${q.id}`}
+                      className="shrink-0 rounded-full bg-amber-400 px-3 py-1 text-[11px] font-extrabold text-slate-950 transition active:scale-95"
+                    >
+                      Aceptar
+                    </button>
+                  )}
+                  {q.status === 'ACTIVE' && (
+                    <span className="shrink-0 rounded-full bg-slate-700/90 px-2.5 py-1 text-[11px] font-bold text-sky-300">
+                      {q.progress}/{q.targetCount}
+                    </span>
+                  )}
+                  {q.status === 'READY_TO_TURN_IN' && (
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={() => onQuestClaim(q.id)}
+                      data-testid={`btn-claim-${q.id}`}
+                      className="shrink-0 rounded-full bg-emerald-400 px-3 py-1 text-[11px] font-extrabold text-slate-950 transition active:scale-95"
+                    >
+                      Reclamar
+                    </button>
+                  )}
+                  {q.status === 'COMPLETED' && (
+                    <span className="shrink-0 rounded-full bg-emerald-900/70 px-2.5 py-1 text-[10px] font-bold text-emerald-300">
+                      Lista
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Clean landscape Pause & Profile modal */}
+      {hud.isPaused && (
+        <div
+          data-testid="pause-overlay"
+          onPointerDown={(e) => e.stopPropagation()}
+          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-slate-950/60 p-3 backdrop-blur-[2px]"
+        >
+          <div
+            data-testid="pause-modal"
+            className="flex max-h-[94dvh] w-full max-w-lg flex-col gap-2 overflow-y-auto rounded-2xl border border-white/15 p-3 text-slate-100 shadow-2xl sm:gap-2.5 sm:p-4"
+            style={{ backgroundColor: 'rgba(15, 23, 42, 0.95)' }}
+          >
+            {/* Header */}
+            <div className="flex items-center justify-between border-b border-white/10 pb-1.5">
+              <div className="flex items-center gap-2">
+                <Pause className="h-4 w-4 text-sky-300" />
+                <h2 className="text-sm font-extrabold tracking-wide text-white">
+                  Pausa · Perfil
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={onResume}
+                aria-label="Cerrar pausa"
+                data-testid="btn-pause-close"
+                className="flex h-7 w-7 items-center justify-center rounded-full bg-slate-800 text-slate-200 transition active:scale-95"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {/* Identidad */}
+            <div className="grid grid-cols-3 gap-2">
+              <div className="rounded-xl border border-white/10 bg-slate-800/70 px-2.5 py-1.5">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                  Facción
+                </div>
+                <div
+                  data-testid="profile-faction"
+                  className="truncate text-xs font-bold text-white"
+                >
+                  {factionLabel}
+                </div>
+              </div>
+              <div className="rounded-xl border border-white/10 bg-slate-800/70 px-2.5 py-1.5">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                  Rango
+                </div>
+                <div
+                  data-testid="profile-rank"
+                  className="truncate text-xs font-bold text-amber-300"
+                >
+                  {rankLabel}
+                </div>
+              </div>
+              <div className="rounded-xl border border-white/10 bg-slate-800/70 px-2.5 py-1.5">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                  Méritos
+                </div>
+                <div
+                  data-testid="profile-merits"
+                  className="text-xs font-bold text-sky-300"
+                >
+                  {hud.profile.merits}
+                </div>
+              </div>
+            </div>
+
+            {/* Monedas de progreso (separadas) */}
+            <div className="grid grid-cols-2 gap-2">
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-400/20 bg-emerald-950/35 px-3 py-1.5">
+                <span className="text-[11px] font-semibold leading-tight text-emerald-200">
+                  Puntos de Estadística
+                </span>
+                <span
+                  data-testid="profile-stat-points"
+                  className="shrink-0 text-sm font-extrabold text-emerald-300"
+                >
+                  {hud.profile.statPoints}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-violet-400/20 bg-violet-950/35 px-3 py-1.5">
+                <span className="text-[11px] font-semibold leading-tight text-violet-200">
+                  Puntos de Habilidad
+                </span>
+                <span
+                  data-testid="profile-skill-points"
+                  className="shrink-0 text-sm font-extrabold text-violet-300"
+                >
+                  {hud.profile.skillPoints}
+                </span>
+              </div>
+            </div>
+
+            {/* Estadísticas base */}
+            <div className="grid grid-cols-4 gap-1.5">
+              <div className="rounded-xl border border-white/10 bg-slate-800/60 px-2 py-1.5 text-center">
+                <div className="text-[10px] font-medium text-slate-400">Fuerza</div>
+                <div className="text-sm font-extrabold text-white">
+                  {hud.profile.stats.strength}
+                </div>
+              </div>
+              <div className="rounded-xl border border-white/10 bg-slate-800/60 px-2 py-1.5 text-center">
+                <div className="text-[10px] font-medium text-slate-400">Estamina</div>
+                <div className="text-sm font-extrabold text-white">
+                  {hud.profile.stats.stamina}
+                </div>
+              </div>
+              <div className="rounded-xl border border-white/10 bg-slate-800/60 px-2 py-1.5 text-center">
+                <div className="text-[10px] font-medium text-slate-400">Resistencia</div>
+                <div className="text-sm font-extrabold text-white">
+                  {hud.profile.stats.resistance}
+                </div>
+              </div>
+              <div className="rounded-xl border border-white/10 bg-slate-800/60 px-2 py-1.5 text-center">
+                <div className="text-[10px] font-medium text-slate-400">Agilidad</div>
+                <div className="text-sm font-extrabold text-white">
+                  {hud.profile.stats.agility}
+                </div>
+              </div>
+            </div>
+
+            {/* Actions */}
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={onReset}
+                data-testid="btn-pause-reset"
+                className="flex h-9 items-center gap-1.5 rounded-xl border border-white/15 bg-slate-800 px-4 text-xs font-bold text-slate-100 transition active:scale-95"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>Reiniciar</span>
+              </button>
+              <button
+                type="button"
+                onClick={onResume}
+                data-testid="btn-pause-resume"
+                className="flex h-9 items-center gap-1.5 rounded-xl bg-emerald-400 px-5 text-xs font-extrabold text-slate-950 shadow transition active:scale-95"
+              >
+                <Play className="h-3.5 w-3.5 fill-current" />
+                <span>Reanudar</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Clean landscape Marine Recruiter enlistment modal */}
+      {hud.recruiterModalOpen && (
+        <div
+          data-testid="recruiter-overlay"
+          onPointerDown={(e) => e.stopPropagation()}
+          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-slate-950/60 p-3 backdrop-blur-[2px]"
+        >
+          <div
+            data-testid="recruiter-modal"
+            className="flex max-h-[92dvh] w-full max-w-md flex-col gap-2.5 overflow-y-auto rounded-2xl border border-sky-300/30 p-3.5 text-slate-100 shadow-2xl sm:p-4"
+            style={{ backgroundColor: 'rgba(15, 23, 42, 0.96)' }}
+          >
+            <div className="flex items-center justify-between border-b border-white/10 pb-1.5">
+              <div className="flex items-center gap-2">
+                <Anchor className="h-4 w-4 text-sky-300" />
+                <h2 className="text-sm font-extrabold tracking-wide text-white">
+                  Reclutador · {hud.recruiterName}
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={onRecruiterClose}
+                aria-label="Cerrar reclutador"
+                data-testid="btn-recruiter-close"
+                className="flex h-7 w-7 items-center justify-center rounded-full bg-slate-800 text-slate-200 transition active:scale-95"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {hud.profile.faction === 'MARINE' ? (
+              <>
+                <p className="text-xs leading-relaxed text-slate-200">
+                  ¡Saludos, <span className="font-bold text-amber-300">{rankLabel}</span>!
+                  Mantén la disciplina en la base y sigue perfeccionando tu técnica física.
+                </p>
+                <div className="flex justify-end pt-1">
+                  <button
+                    type="button"
+                    onClick={onRecruiterClose}
+                    data-testid="btn-recruiter-ok"
+                    className="flex h-9 items-center rounded-xl bg-sky-400 px-5 text-xs font-extrabold text-slate-950 shadow transition active:scale-95"
+                  >
+                    Cerrar
+                  </button>
+                </div>
+              </>
+            ) : hud.profile.recruitmentStatus === 'IN_TRIAL' ? (
+              <>
+                <p className="text-xs leading-relaxed text-slate-200">
+                  Tu inscripción a la prueba física de la Marina está <span className="font-bold text-emerald-300">activa</span>.
+                  Prepárate para el circuito de agilidad, resistencia y combate cuerpo a cuerpo.
+                </p>
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={onCancelMarineTrial}
+                    data-testid="btn-recruiter-cancel-trial"
+                    className="flex h-9 items-center rounded-xl border border-red-300/35 bg-red-950/55 px-4 text-xs font-bold text-red-200 transition active:scale-95"
+                  >
+                    Cancelar prueba
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onRecruiterClose}
+                    data-testid="btn-recruiter-continue"
+                    className="flex h-9 items-center rounded-xl bg-emerald-400 px-5 text-xs font-extrabold text-slate-950 shadow transition active:scale-95"
+                  >
+                    Continuar
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="text-xs leading-relaxed text-slate-200">
+                  ¿Listo para servir en la Marina? El examen de ingreso es una prueba física
+                  con circuito de agilidad, resistencia y combate base{' '}
+                  <span className="font-semibold text-sky-300">(sin armas de fuego)</span>.
+                </p>
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={onRecruiterClose}
+                    data-testid="btn-recruiter-later"
+                    className="flex h-9 items-center rounded-xl border border-white/15 bg-slate-800 px-4 text-xs font-bold text-slate-100 transition active:scale-95"
+                  >
+                    Ahora no
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onStartMarineTrial}
+                    data-testid="btn-recruiter-start-trial"
+                    className="flex h-9 items-center rounded-xl bg-sky-400 px-5 text-xs font-extrabold text-slate-950 shadow transition active:scale-95"
+                  >
+                    Iniciar prueba
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Spacer keeps top row at top and controls at bottom */}
       <div className="flex-1" />
 
       {/* BOTTOM CONTROLS: Left joystick | Right simple touch buttons */}
       <div
         className={`flex items-end justify-between transition-opacity ${
-          hud.dead ? 'pointer-events-none opacity-30' : ''
+          hud.dead || overlayOpen ? 'pointer-events-none opacity-25' : ''
         }`}
       >
-        {/* Left thumb: contextual Hablar button above translucent joystick (AUTO_LOCK needs no button) */}
+        {/* Left thumb: contextual Alistarse / Hablar / Misión buttons above translucent joystick */}
         <div className="flex flex-col items-start gap-2">
-          {showNpcTalk && (
-            <button
-              type="button"
-              aria-label={`Hablar con ${hud.npcName}`}
-              data-testid="btn-npc-talk"
-              onPointerDown={(e) => {
-                e.stopPropagation();
-                onNpcTalk();
-              }}
-              className="pointer-events-auto flex h-10 touch-none items-center gap-1.5 rounded-full border-2 border-teal-300/90 px-3.5 text-xs font-extrabold tracking-wide text-slate-950 shadow-md transition active:scale-95"
-              style={{ backgroundColor: 'rgba(94, 234, 212, 0.92)' }}
-            >
-              <MessageSquare className="h-3.5 w-3.5" />
-              <span>Hablar</span>
-            </button>
-          )}
+          <div className="flex items-center gap-2">
+            {showRecruiterBtn && (
+              <button
+                type="button"
+                aria-label={`${recruiterActionLabel} con ${hud.recruiterName}`}
+                data-testid="btn-recruiter-open"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={onRecruiterOpen}
+                className="pointer-events-auto flex h-10 touch-none items-center gap-1.5 rounded-full border-2 border-sky-200/95 px-3.5 text-xs font-extrabold tracking-wide text-white shadow-md transition active:scale-95"
+                style={{ backgroundColor: 'rgba(30, 58, 95, 0.95)' }}
+              >
+                <Anchor className="h-3.5 w-3.5 text-sky-300" />
+                <span>{recruiterActionLabel}</span>
+              </button>
+            )}
+            {showQuestBtn && (
+              <button
+                type="button"
+                aria-label="Abrir misiones"
+                data-testid="btn-quest-open"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onQuestOpen();
+                }}
+                className="pointer-events-auto flex h-10 touch-none items-center gap-1.5 rounded-full border-2 px-3.5 text-xs font-extrabold tracking-wide text-slate-950 shadow-md transition active:scale-95"
+                style={{
+                  borderColor: hud.questHasReady
+                    ? 'rgba(110, 231, 183, 0.95)'
+                    : 'rgba(252, 211, 77, 0.95)',
+                  backgroundColor: hud.questHasReady
+                    ? 'rgba(52, 211, 153, 0.94)'
+                    : 'rgba(251, 191, 36, 0.94)',
+                }}
+              >
+                <ScrollText className="h-3.5 w-3.5" />
+                <span>Misión</span>
+              </button>
+            )}
+            {showNpcTalk && (
+              <button
+                type="button"
+                aria-label={`Hablar con ${hud.npcName}`}
+                data-testid="btn-npc-talk"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onNpcTalk();
+                }}
+                className="pointer-events-auto flex h-10 touch-none items-center gap-1.5 rounded-full border-2 border-teal-300/90 px-3.5 text-xs font-extrabold tracking-wide text-slate-950 shadow-md transition active:scale-95"
+                style={{ backgroundColor: 'rgba(94, 234, 212, 0.92)' }}
+              >
+                <MessageSquare className="h-3.5 w-3.5" />
+                <span>Hablar</span>
+              </button>
+            )}
+          </div>
           <div
             ref={baseRef}
             aria-label="Joystick"

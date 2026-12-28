@@ -42,11 +42,12 @@ import {
   buildGymNpcObstacles,
   clearNpcsState,
   closeNpcDialog as closeNpcDialogState,
+  computeNpcSeatAnchorY,
   computePlayerNpcHitCheck,
   createDefaultNpcs,
   createGymBenchSlots,
   evaluateNpcPose,
-  interruptNpcSocialAndReact,
+  broadcastNpcWitnessEvent,
   loadNpcsState,
   saveNpcsState,
   selectAutoLockByGaze,
@@ -64,12 +65,35 @@ import {
   type NpcState,
 } from '../systems/npcBrain';
 import {
+  NPC_ROUTINE_TIMING,
+  QUEST_GIVER_ANCHOR,
+  MARINE_RECRUITER_ANCHOR,
   createDefaultFarmState,
   loadFarmState,
   saveFarmState,
   stepFarmState,
   type FarmZoneState,
 } from '../systems/npcSchedules';
+import {
+  acceptQuest as acceptQuestState,
+  buildQuestViewList,
+  claimQuestReward as claimQuestRewardState,
+  computeClaimedMaxHpBonus,
+  hasQuestStatus,
+  loadQuestState,
+  recordQuestEvent,
+  saveQuestState,
+  type QuestSystemState,
+  type QuestViewItem,
+} from '../systems/questSystem';
+import {
+  computeProfileMaxHp,
+  computeProfileMaxStamina,
+  loadPlayerProfile,
+  savePlayerProfile,
+  setRecruitmentStatus,
+  type PlayerProfile,
+} from '../systems/playerProfile';
 import { PrototypeAudio } from '../systems/audio';
 import { createGymTextures, type GymTextureSet } from './gymTextures';
 import { applyUeMannequinPose, buildUeMannequin, type UeMannequinRig } from './ueMannequin';
@@ -97,6 +121,9 @@ export interface GymHudSnapshot {
   rightStepIndex: number;
   hp: number;
   maxHp: number;
+  stamina: number;
+  maxStamina: number;
+  staminaExhausted: boolean;
   dead: boolean;
   staggered: boolean;
   lastFallDistance: number;
@@ -134,6 +161,19 @@ export interface GymHudSnapshot {
   npcChatSpeaker: string;
   npcChatText: string;
   farmHarvestCount: number;
+  // Compact offline quest snapshot
+  nearQuestGiver: boolean;
+  questPanelOpen: boolean;
+  questHasReady: boolean;
+  questHasAvailable: boolean;
+  quests: QuestViewItem[];
+  // Marine recruiter contextual interaction
+  nearRecruiter: boolean;
+  recruiterModalOpen: boolean;
+  recruiterName: string;
+  // Pause & saved player profile snapshot
+  isPaused: boolean;
+  profile: PlayerProfile;
 }
 
 const FALL_STORAGE_KEY = 'animation_gym_fall_stats_v1';
@@ -214,6 +254,7 @@ export class AnimationGymScene {
   private npcRigs: UeMannequinRig[] = [];
   private npcPoses: GymPose[] = [];
   private npcTargetPoses: GymPose[] = [];
+  private npcHipClampOffsets: number[] = [];
   private benchSlots: BenchSlot[] = createGymBenchSlots();
   private farmState: FarmZoneState = loadFarmState();
   private cropMesh!: THREE.InstancedMesh;
@@ -234,6 +275,15 @@ export class AnimationGymScene {
   private activeDialogNpcId: string | null = null;
   private autoLockedNpcId: string | null = null;
   private autoLockTimer = 0;
+  private questState: QuestSystemState = loadQuestState();
+  private playerProfile: PlayerProfile = loadPlayerProfile();
+  private paused = false;
+  private recruiterModalOpen = false;
+  private questPanelOpen = false;
+  private questRingMesh: THREE.Mesh | null = null;
+  private questMarkerMesh: THREE.Mesh | null = null;
+  private recruiterRingMesh: THREE.Mesh | null = null;
+  private recruiterMarkerMesh: THREE.Mesh | null = null;
   private lockRingGroup!: THREE.Group;
   private lockRingMesh!: THREE.Mesh;
   private lockChevronMesh!: THREE.Mesh;
@@ -437,16 +487,22 @@ export class AnimationGymScene {
     this.rig.root.rotation.y = this.sim.yaw;
     this.scene.add(this.rig.root);
 
-    // === THREE REACTIVE LOCAL-AI NPCs (Mateo GUARD, Lucía CITIZEN, Tomás FARMER) ===
+    // === FIVE OFFLINE LOCAL-AI NPCs (Mateo GUARD, Lucía CITIZEN, Tomás FARMER, Elena QUEST_GIVER, Oficial Marco MARINE_RECRUITER) ===
+    this.applyProfileBaseCaps(true);
     const npcTints = [
       { bodyColor: 0x93b6b0, bodyShadeColor: 0x739690, jointColor: 0x263534 },
       { bodyColor: 0xc9a38c, bodyShadeColor: 0xa47d67, jointColor: 0x3b2c25 },
       { bodyColor: 0x8ea36f, bodyShadeColor: 0x6b7f50, jointColor: 0x5c4632 },
+      { bodyColor: 0xe6b85c, bodyShadeColor: 0xc29239, jointColor: 0x4a3519 },
+      { bodyColor: 0xf1f5f9, bodyShadeColor: 0x1e3a5f, jointColor: 0x0f172a },
     ];
     for (let i = 0; i < this.npcs.length; i++) {
       const npc = this.npcs[i];
       const rig = buildUeMannequin(npcTints[i % npcTints.length]);
       rig.root.name = npc.id;
+      if (npc.role === 'MARINE_RECRUITER') {
+        this.attachNavalUniformAccents(rig);
+      }
       const pose = createZeroGymPose();
       const targetPose = createZeroGymPose();
       evaluateNpcPose(npc, pose);
@@ -454,12 +510,62 @@ export class AnimationGymScene {
       applyUeMannequinPose(rig, pose);
       rig.root.position.set(npc.x, npc.y, npc.z);
       rig.root.rotation.y = npc.yaw;
+      rig.root.updateMatrixWorld(true);
       this.scene.add(rig.root);
       this.npcRigs.push(rig);
       this.npcPoses.push(pose);
       this.npcTargetPoses.push(targetPose);
-      this.clampNpcRigToGround(npc, rig);
+      this.npcHipClampOffsets.push(0);
+      this.clampNpcRigToGround(npc, rig, i, 0.016, true);
     }
+
+    // Diegetic golden anchor ring & subtle floating diamond above Elena (QUEST_GIVER)
+    const qRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.55, 0.68, 32),
+      new THREE.MeshBasicMaterial({
+        color: 0xfbbf24,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.65,
+        depthWrite: false,
+      })
+    );
+    qRing.rotation.x = -Math.PI / 2;
+    qRing.position.set(QUEST_GIVER_ANCHOR.x, 0.015, QUEST_GIVER_ANCHOR.z);
+    this.questRingMesh = qRing;
+    this.scene.add(qRing);
+
+    const qMarker = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.14, 0),
+      new THREE.MeshBasicMaterial({ color: 0xfbbf24 })
+    );
+    qMarker.position.set(QUEST_GIVER_ANCHOR.x, 2.25, QUEST_GIVER_ANCHOR.z);
+    this.questMarkerMesh = qMarker;
+    this.scene.add(qMarker);
+
+    // Diegetic naval anchor ring & subtle floating marker above Oficial Marco (MARINE_RECRUITER)
+    const rRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.55, 0.69, 32),
+      new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.65,
+        depthWrite: false,
+      })
+    );
+    rRing.rotation.x = -Math.PI / 2;
+    rRing.position.set(MARINE_RECRUITER_ANCHOR.x, 0.015, MARINE_RECRUITER_ANCHOR.z);
+    this.recruiterRingMesh = rRing;
+    this.scene.add(rRing);
+
+    const rMarker = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.14, 0),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8 })
+    );
+    rMarker.position.set(MARINE_RECRUITER_ANCHOR.x, 2.28, MARINE_RECRUITER_ANCHOR.z);
+    this.recruiterMarkerMesh = rMarker;
+    this.scene.add(rMarker);
 
     // === LIGHTWEIGHT LOCK_ON VISUAL INDICATOR (ground ring + subtle overhead diamond) ===
     const lockIndicator = this.buildLockOnIndicator();
@@ -725,33 +831,35 @@ export class AnimationGymScene {
     crate.receiveShadow = true;
     group.add(crate);
 
-    // Subtle low border fence on north (-Z) and west (-X) sides so camera sightline stays clear
-    const postGeo = new THREE.BoxGeometry(0.08, 0.58, 0.08);
-    const northPosts = [-7.95, -6.2, -4.45];
+    // Subtle low border fences aligned strictly to GYM_PROPS.farm.fences colliders
+    const northFence = f.fences[0];
+    const westFence = f.fences[1];
+    const postGeo = new THREE.BoxGeometry(0.08, northFence.height, 0.08);
+    const northPosts = [northFence.minX + 0.04, northFence.x, northFence.maxX - 0.04];
     for (const px of northPosts) {
       const post = new THREE.Mesh(postGeo, fenceMat);
-      post.position.set(px, 0.29, 1.35);
+      post.position.set(px, northFence.height / 2, northFence.z);
       post.castShadow = true;
       post.receiveShadow = true;
       group.add(post);
     }
-    const northRailGeo = new THREE.BoxGeometry(3.58, 0.06, 0.05);
+    const northRailGeo = new THREE.BoxGeometry(northFence.width - 0.04, 0.06, 0.06);
     const northRail = new THREE.Mesh(northRailGeo, fenceMat);
-    northRail.position.set(-6.2, 0.44, 1.35);
+    northRail.position.set(northFence.x, 0.44, northFence.z);
     northRail.castShadow = true;
     group.add(northRail);
 
-    const westPosts = [2.6, 4.4];
+    const westPosts = [westFence.minZ + 0.08, westFence.z, westFence.maxZ - 0.08];
     for (const pz of westPosts) {
       const post = new THREE.Mesh(postGeo, fenceMat);
-      post.position.set(-7.95, 0.29, pz);
+      post.position.set(westFence.x, westFence.height / 2, pz);
       post.castShadow = true;
       post.receiveShadow = true;
       group.add(post);
     }
-    const westRailGeo = new THREE.BoxGeometry(0.05, 0.06, 3.12);
+    const westRailGeo = new THREE.BoxGeometry(0.06, 0.06, westFence.depth - 0.04);
     const westRail = new THREE.Mesh(westRailGeo, fenceMat);
-    westRail.position.set(-7.95, 0.44, 2.9);
+    westRail.position.set(westFence.x, 0.44, westFence.z);
     westRail.castShadow = true;
     group.add(westRail);
 
@@ -799,6 +907,69 @@ export class AnimationGymScene {
     if (this.cropMesh.instanceColor) {
       this.cropMesh.instanceColor.needsUpdate = true;
     }
+  }
+
+  private attachNavalUniformAccents(rig: UeMannequinRig): void {
+    const navyMat = new THREE.MeshStandardMaterial({
+      color: 0x16325c,
+      roughness: 0.58,
+      metalness: 0.12,
+    });
+    const whiteMat = new THREE.MeshStandardMaterial({
+      color: 0xf8fafc,
+      roughness: 0.62,
+      metalness: 0.05,
+    });
+    const goldMat = new THREE.MeshStandardMaterial({
+      color: 0xfbbf24,
+      roughness: 0.34,
+      metalness: 0.65,
+    });
+    this.disposables.push(navyMat, whiteMat, goldMat);
+
+    const addPart = (
+      parent: THREE.Group,
+      geo: THREE.BufferGeometry,
+      mat: THREE.Material,
+      x: number,
+      y: number,
+      z: number,
+      rx = 0,
+      ry = 0,
+      rz = 0,
+      sx = 1,
+      sy = 1,
+      sz = 1
+    ): THREE.Mesh => {
+      this.disposables.push(geo);
+      const m = new THREE.Mesh(geo, mat);
+      m.position.set(x, y, z);
+      m.rotation.set(rx, ry, rz);
+      m.scale.set(sx, sy, sz);
+      m.castShadow = true;
+      m.receiveShadow = true;
+      parent.add(m);
+      return m;
+    };
+
+    // Officer cap (navy band, crisp white top, dark visor brim, gold badge)
+    addPart(rig.head, new THREE.CylinderGeometry(0.094, 0.09, 0.042, 18), navyMat, 0, 0.194, -0.004);
+    addPart(rig.head, new THREE.CylinderGeometry(0.106, 0.096, 0.032, 18), whiteMat, 0, 0.224, 0.002, 0.04);
+    addPart(rig.head, new THREE.BoxGeometry(0.125, 0.014, 0.072), navyMat, 0, 0.18, 0.09, 0.16);
+    addPart(rig.head, new THREE.BoxGeometry(0.036, 0.022, 0.014), goldMat, 0, 0.2, 0.09);
+
+    // Naval collar, front sash & gold epaulettes on shoulders
+    addPart(rig.chest, new THREE.CylinderGeometry(0.088, 0.096, 0.038, 16), navyMat, 0, 0.298, 0.004);
+    addPart(rig.chest, new THREE.BoxGeometry(0.046, 0.21, 0.024), navyMat, 0, 0.16, 0.168);
+    addPart(rig.chest, new THREE.BoxGeometry(0.07, 0.02, 0.016), goldMat, 0, 0.245, 0.165);
+    addPart(rig.chest, new THREE.BoxGeometry(0.094, 0.024, 0.068), navyMat, -0.17, 0.285, 0, 0, 0, 0.18);
+    addPart(rig.chest, new THREE.BoxGeometry(0.094, 0.024, 0.068), navyMat, 0.17, 0.285, 0, 0, 0, -0.18);
+    addPart(rig.chest, new THREE.BoxGeometry(0.092, 0.012, 0.024), goldMat, -0.172, 0.299, 0, 0, 0, 0.18);
+    addPart(rig.chest, new THREE.BoxGeometry(0.092, 0.012, 0.024), goldMat, 0.172, 0.299, 0, 0, 0, -0.18);
+
+    // Waist belt & gold buckle
+    addPart(rig.hips, new THREE.CylinderGeometry(0.128, 0.128, 0.038, 18), navyMat, 0, 0.08, 0, 0, 0, 0, 1.18, 1, 0.88);
+    addPart(rig.hips, new THREE.BoxGeometry(0.048, 0.036, 0.02), goldMat, 0, 0.08, 0.114);
   }
 
   private buildLockOnIndicator(): {
@@ -1233,6 +1404,11 @@ export class AnimationGymScene {
     this.audio.playUiClick();
     this.clearInputs();
     this.sim = createInitialGymCharacter();
+    this.playerProfile = loadPlayerProfile();
+    this.applyProfileBaseCaps(true);
+    this.paused = false;
+    this.recruiterModalOpen = false;
+    this.questPanelOpen = false;
     this.dummy = createInitialDummy();
     this.resetNpc();
     this.landCamDip = 0;
@@ -1247,6 +1423,127 @@ export class AnimationGymScene {
     this.rig.root.updateMatrixWorld(true);
     this.snapCamera();
     this.emitHud(true);
+  }
+
+  public setPaused(nextPaused: boolean): void {
+    if (this.paused === nextPaused) return;
+    this.audio.unlock();
+    this.audio.playUiClick();
+    this.paused = nextPaused;
+    if (nextPaused) {
+      this.recruiterModalOpen = false;
+      this.clearInputs();
+      this.playerProfile = loadPlayerProfile();
+      this.applyProfileBaseCaps(false);
+    } else {
+      this.lastTimeMs = performance.now();
+    }
+    this.emitHud(true);
+  }
+
+  public togglePause(): void {
+    this.setPaused(!this.paused);
+  }
+
+  public openRecruiterModal(): void {
+    if (this.paused || this.sim.dead) return;
+    this.audio.unlock();
+    this.audio.playUiClick();
+    this.clearInputs();
+    this.playerProfile = loadPlayerProfile();
+    this.applyProfileBaseCaps(false);
+    this.recruiterModalOpen = true;
+    this.questPanelOpen = false;
+    this.activeDialogNpcId = null;
+    this.npcDialogText = '';
+    for (let i = 0; i < this.npcs.length; i++) {
+      this.npcs[i].dialogOpen = false;
+    }
+    this.emitHud(true);
+  }
+
+  public closeRecruiterModal(): void {
+    if (!this.recruiterModalOpen) return;
+    this.audio.unlock();
+    this.audio.playUiClick();
+    this.recruiterModalOpen = false;
+    this.lastTimeMs = performance.now();
+    this.emitHud(true);
+  }
+
+  public startMarineTrial(): void {
+    this.audio.unlock();
+    this.audio.playUiClick();
+    const updated = setRecruitmentStatus(loadPlayerProfile(), 'IN_TRIAL');
+    savePlayerProfile(updated);
+    this.playerProfile = updated;
+    this.recruiterModalOpen = false;
+    this.lastTimeMs = performance.now();
+    this.emitHud(true);
+  }
+
+  public cancelMarineTrial(): void {
+    this.audio.unlock();
+    this.audio.playUiClick();
+    const updated = setRecruitmentStatus(loadPlayerProfile(), 'NONE');
+    savePlayerProfile(updated);
+    this.playerProfile = updated;
+    this.recruiterModalOpen = false;
+    this.lastTimeMs = performance.now();
+    this.emitHud(true);
+  }
+
+  public openQuestPanel(): void {
+    if (this.paused || this.recruiterModalOpen) return;
+    this.audio.unlock();
+    this.audio.playUiClick();
+    this.questPanelOpen = true;
+    this.activeDialogNpcId = null;
+    this.npcDialogText = '';
+    for (let i = 0; i < this.npcs.length; i++) {
+      this.npcs[i].dialogOpen = false;
+    }
+    this.emitHud(true);
+  }
+
+  public closeQuestPanel(): void {
+    this.questPanelOpen = false;
+    this.emitHud(true);
+  }
+
+  public acceptQuest(questId: string): void {
+    this.audio.unlock();
+    if (acceptQuestState(this.questState, questId)) {
+      this.audio.playUiClick();
+      saveQuestState(this.questState);
+      this.emitHud(true);
+    }
+  }
+
+  public claimQuestReward(questId: string): void {
+    this.audio.unlock();
+    const res = claimQuestRewardState(this.questState, questId);
+    if (res.claimed && res.reward) {
+      this.audio.playUiClick();
+      this.applyProfileBaseCaps(false);
+      this.sim.hp = Math.min(this.sim.maxHp, this.sim.hp + res.reward.healAmount);
+      saveQuestState(this.questState);
+      this.emitHud(true);
+    }
+  }
+
+  private applyProfileBaseCaps(refill: boolean): void {
+    const baseMaxHp = computeProfileMaxHp(this.playerProfile, 100);
+    const bonusMaxHp = computeClaimedMaxHpBonus(this.questState);
+    this.sim.maxHp = baseMaxHp + bonusMaxHp;
+    this.sim.maxStamina = computeProfileMaxStamina(this.playerProfile, 100);
+    if (refill) {
+      this.sim.hp = this.sim.maxHp;
+      this.sim.stamina = this.sim.maxStamina;
+    } else {
+      this.sim.hp = Math.min(this.sim.maxHp, this.sim.hp);
+      this.sim.stamina = Math.min(this.sim.maxStamina, this.sim.stamina);
+    }
   }
 
   private getLockedNpc(): NpcState | null {
@@ -1308,12 +1605,13 @@ export class AnimationGymScene {
       npc.behaviorMode = prevMode;
       const rig = this.npcRigs[i];
       if (!rig) continue;
+      this.npcHipClampOffsets[i] = 0;
       evaluateNpcPose(npc, this.npcPoses[i]);
       evaluateNpcPose(npc, this.npcTargetPoses[i]);
       applyUeMannequinPose(rig, this.npcPoses[i]);
       rig.root.position.set(npc.x, npc.y, npc.z);
       rig.root.rotation.y = npc.yaw;
-      this.clampNpcRigToGround(npc, rig);
+      this.clampNpcRigToGround(npc, rig, i, 0.016, true);
     }
     if (prevMode !== 'AUTO') {
       saveNpcsState(this.npcs);
@@ -1338,7 +1636,7 @@ export class AnimationGymScene {
   }
 
   public triggerNpcTalk(): void {
-    if (this.sim.dead) return;
+    if (this.paused || this.recruiterModalOpen || this.sim.dead) return;
     const locked = this.getLockedNpc();
     const candidate = locked && locked.nearPlayer ? locked : this.getNearestNpc(true);
     if (!candidate || candidate.aiState === 'KNOCKED_OUT' || !candidate.nearPlayer) return;
@@ -1364,7 +1662,7 @@ export class AnimationGymScene {
   }
 
   public setVirtualMove(x: number, y: number): void {
-    if (this.sim.dead) {
+    if (this.paused || this.recruiterModalOpen || this.sim.dead) {
       this.virtualMoveX = 0;
       this.virtualMoveY = 0;
       return;
@@ -1374,7 +1672,7 @@ export class AnimationGymScene {
   }
 
   public setVirtualSprint(active: boolean): void {
-    if (this.sim.dead) {
+    if (this.paused || this.recruiterModalOpen || this.sim.dead) {
       this.virtualSprint = false;
       return;
     }
@@ -1384,7 +1682,7 @@ export class AnimationGymScene {
   }
 
   public triggerCrouchToggle(): void {
-    if (this.sim.dead || this.sim.staggerTimer > 0) return;
+    if (this.paused || this.recruiterModalOpen || this.sim.dead || this.sim.staggerTimer > 0) return;
     this.audio.unlock();
     if (this.sim.ledgeActive) {
       this.triggerLedgeDrop();
@@ -1408,7 +1706,7 @@ export class AnimationGymScene {
   }
 
   public triggerJump(pressed: boolean): void {
-    if (this.sim.dead) {
+    if (this.paused || this.recruiterModalOpen || this.sim.dead) {
       this.virtualJumpHeld = false;
       this.queuedJump = false;
       return;
@@ -1428,28 +1726,31 @@ export class AnimationGymScene {
   }
 
   public triggerPunch(): void {
-    if (this.sim.dead || this.sim.staggerTimer > 0) return;
+    if (this.paused || this.recruiterModalOpen || this.sim.dead || this.sim.staggerTimer > 0) return;
     this.audio.unlock();
-    this.orientTowardLockedNpc();
-    requestGymAttack(this.sim, 'PUNCH', this.dummy);
+    if (requestGymAttack(this.sim, 'PUNCH', this.dummy)) {
+      this.orientTowardLockedNpc();
+    }
   }
 
   public triggerKick(): void {
-    if (this.sim.dead || this.sim.staggerTimer > 0) return;
+    if (this.paused || this.recruiterModalOpen || this.sim.dead || this.sim.staggerTimer > 0) return;
     this.audio.unlock();
-    this.orientTowardLockedNpc();
-    requestGymAttack(this.sim, 'KICK', this.dummy);
+    if (requestGymAttack(this.sim, 'KICK', this.dummy)) {
+      this.orientTowardLockedNpc();
+    }
   }
 
   public triggerSpinKick(side?: 'L' | 'R'): void {
-    if (this.sim.dead || this.sim.staggerTimer > 0) return;
+    if (this.paused || this.recruiterModalOpen || this.sim.dead || this.sim.staggerTimer > 0) return;
     this.audio.unlock();
-    this.orientTowardLockedNpc();
-    requestSpinKick(this.sim, side);
+    if (requestSpinKick(this.sim, side)) {
+      this.orientTowardLockedNpc();
+    }
   }
 
   public triggerClimb(): void {
-    if (this.sim.dead || this.sim.staggerTimer > 0) return;
+    if (this.paused || this.recruiterModalOpen || this.sim.dead || this.sim.staggerTimer > 0) return;
     this.audio.unlock();
     if (requestClimbToggle(this.sim)) {
       this.audio.playJump();
@@ -1458,6 +1759,7 @@ export class AnimationGymScene {
   }
 
   public triggerLedgeClimbUp(): void {
+    if (this.paused || this.recruiterModalOpen) return;
     this.audio.unlock();
     if (requestLedgeClimbUp(this.sim)) {
       this.audio.playJump();
@@ -1466,6 +1768,7 @@ export class AnimationGymScene {
   }
 
   public triggerLedgeDrop(): void {
+    if (this.paused || this.recruiterModalOpen) return;
     this.audio.unlock();
     if (requestLedgeDrop(this.sim)) {
       this.emitHud(true);
@@ -1473,6 +1776,7 @@ export class AnimationGymScene {
   }
 
   public orbitCamera(dx: number, dy: number, isTouch = false): void {
+    if (this.paused || this.recruiterModalOpen) return;
     const sens = isTouch ? 0.0085 : 0.0055;
     this.targetCamYaw -= dx * sens;
     this.targetCamPitch = THREE.MathUtils.clamp(
@@ -1483,6 +1787,7 @@ export class AnimationGymScene {
   }
 
   public zoomCamera(deltaY: number): void {
+    if (this.paused || this.recruiterModalOpen) return;
     this.targetCamDist = THREE.MathUtils.clamp(
       this.targetCamDist + deltaY * 0.0045,
       3.0,
@@ -1525,6 +1830,21 @@ export class AnimationGymScene {
       e.preventDefault();
     }
     this.audio.unlock();
+    if (e.code === 'Escape' && !e.repeat) {
+      if (this.recruiterModalOpen) {
+        this.closeRecruiterModal();
+      } else if (this.paused) {
+        this.setPaused(false);
+      } else if (this.npcs.some((n) => n.dialogOpen)) {
+        this.closeNpcDialog();
+      } else if (this.questPanelOpen) {
+        this.closeQuestPanel();
+      } else {
+        this.setPaused(true);
+      }
+      return;
+    }
+    if (this.paused || this.recruiterModalOpen) return;
     if (e.code === 'KeyR' && !e.repeat) {
       this.resetPosition();
       return;
@@ -1561,9 +1881,6 @@ export class AnimationGymScene {
       } else if (this.npcs.some((n) => n.nearPlayer && n.aiState !== 'KNOCKED_OUT')) {
         this.triggerNpcTalk();
       }
-    }
-    if (e.code === 'Escape' && this.npcs.some((n) => n.dialogOpen)) {
-      this.closeNpcDialog();
     }
     this.heldKeys.add(e.code);
   };
@@ -1630,7 +1947,23 @@ export class AnimationGymScene {
       : 0;
     const npcChatSpeaker = chatSpeakerNpc ? chatSpeakerNpc.name : '';
     const npcChatText = chatSpeakerNpc ? chatSpeakerNpc.chatLine : '';
-    const key = `${this.sim.state}|${crouchDirLabel}|${jumpVariant}|${this.sim.punchMove}|${this.sim.kickMove}|${this.sim.nearLadder}|${this.sim.ladderActive}|${this.sim.ladderCresting}|${this.sim.ledgeActive}|${sprinting}|${crouching}|${sliding}|${this.sim.leftStepIndex}|${this.sim.rightStepIndex}|${this.sim.hp}|${this.sim.dead}|${staggered}|${fallDistRounded}|${this.sim.lastFallDamage}|${fallSevRounded}|${this.fallStats.deaths}|${primaryNpc.id}|${primaryNpc.role}|${primaryNpc.routinePhase}|${primaryNpc.aiState}|${primaryNpc.behaviorMode}|${primaryNpc.combatPhase}|${primaryNpc.attackType}|${primaryNpc.jumping}|${npcFearRounded}|${npcAngerRounded}|${npcHpRounded}|${anyNear}|${primaryNpc.dialogOpen}|${npcLineToast}|${this.autoLockedNpcId}|${lockedDistRounded}|${npcChatSpeaker}|${npcChatText}|${this.farmState.harvestCount}`;
+    const qgNpc = this.npcs.find((n) => n.role === 'QUEST_GIVER');
+    const nearQuestGiver = Boolean(
+      qgNpc &&
+        (qgNpc.nearPlayer ||
+          Math.hypot(qgNpc.x - this.sim.x, qgNpc.z - this.sim.z) <= NPC_CONFIG.talkRange + 0.6)
+    );
+    const recNpc = this.npcs.find((n) => n.role === 'MARINE_RECRUITER');
+    const nearRecruiter = Boolean(
+      recNpc &&
+        !this.sim.dead &&
+        Math.hypot(recNpc.x - this.sim.x, recNpc.z - this.sim.z) <= 2.5
+    );
+    const questSig = Object.values(this.questState.quests)
+      .map((q) => `${q.id}:${q.status}:${q.progress}:${q.rewardClaimed ? 1 : 0}`)
+      .join(',');
+    const staminaRounded = Math.round(this.sim.stamina);
+    const key = `${this.sim.state}|${crouchDirLabel}|${jumpVariant}|${this.sim.punchMove}|${this.sim.kickMove}|${this.sim.nearLadder}|${this.sim.ladderActive}|${this.sim.ladderCresting}|${this.sim.ledgeActive}|${sprinting}|${crouching}|${sliding}|${this.sim.leftStepIndex}|${this.sim.rightStepIndex}|${this.sim.hp}|${this.sim.maxHp}|${staminaRounded}|${this.sim.maxStamina}|${this.sim.staminaExhausted}|${this.sim.dead}|${staggered}|${fallDistRounded}|${this.sim.lastFallDamage}|${fallSevRounded}|${this.fallStats.deaths}|${primaryNpc.id}|${primaryNpc.role}|${primaryNpc.routinePhase}|${primaryNpc.aiState}|${primaryNpc.behaviorMode}|${primaryNpc.combatPhase}|${primaryNpc.attackType}|${primaryNpc.jumping}|${npcFearRounded}|${npcAngerRounded}|${npcHpRounded}|${anyNear}|${primaryNpc.dialogOpen}|${npcLineToast}|${this.autoLockedNpcId}|${lockedDistRounded}|${npcChatSpeaker}|${npcChatText}|${this.farmState.harvestCount}|${nearQuestGiver}|${this.questPanelOpen}|${questSig}|${nearRecruiter}|${this.recruiterModalOpen}|${this.paused}|${this.playerProfile.faction}|${this.playerProfile.marineRank}|${this.playerProfile.recruitmentStatus}|${this.playerProfile.merits}|${this.playerProfile.statPoints}|${this.playerProfile.skillPoints}|${this.playerProfile.stats.strength}|${this.playerProfile.stats.stamina}|${this.playerProfile.stats.resistance}|${this.playerProfile.stats.agility}`;
     if (!force && key === this.lastHudKey) return;
     this.lastHudKey = key;
     this.onHudUpdate({
@@ -1656,6 +1989,9 @@ export class AnimationGymScene {
       rightStepIndex: this.sim.rightStepIndex,
       hp: Math.round(this.sim.hp),
       maxHp: this.sim.maxHp,
+      stamina: staminaRounded,
+      maxStamina: this.sim.maxStamina,
+      staminaExhausted: this.sim.staminaExhausted,
       dead: this.sim.dead,
       staggered,
       lastFallDistance: fallDistRounded,
@@ -1691,6 +2027,16 @@ export class AnimationGymScene {
       npcChatSpeaker,
       npcChatText,
       farmHarvestCount: this.farmState.harvestCount,
+      nearQuestGiver,
+      questPanelOpen: this.questPanelOpen,
+      questHasReady: hasQuestStatus(this.questState, 'READY_TO_TURN_IN'),
+      questHasAvailable: hasQuestStatus(this.questState, 'AVAILABLE'),
+      quests: buildQuestViewList(this.questState),
+      nearRecruiter,
+      recruiterModalOpen: this.recruiterModalOpen,
+      recruiterName: recNpc ? recNpc.name : 'Oficial Marco',
+      isPaused: this.paused,
+      profile: this.playerProfile,
     });
   }
 
@@ -1698,6 +2044,12 @@ export class AnimationGymScene {
     if (this.disposed) return;
 
     const now = performance.now();
+    if (this.paused || this.recruiterModalOpen) {
+      this.lastTimeMs = now;
+      this.renderer.render(this.scene, this.camera);
+      this.scheduleNextFrame();
+      return;
+    }
     const dt = Math.min(Math.max((now - this.lastTimeMs) / 1000, 0.001), 0.05);
     this.lastTimeMs = now;
 
@@ -1758,6 +2110,8 @@ export class AnimationGymScene {
       this.stairHipClampOffset = 0;
       this.teleportCameraSnap = true;
       this.landCamDip = 0;
+      const qRes = recordQuestEvent(this.questState, 'USE_TELEPORTER', 1);
+      if (qRes.changed) saveQuestState(this.questState);
       this.emitHud(true);
     }
     if (this.sim.punchHitEvent) {
@@ -1771,6 +2125,8 @@ export class AnimationGymScene {
         triggerDummyHit(this.dummy, this.sim.x, this.sim.z, power);
         this.audio.playPunchHit();
         this.shakeTrauma = Math.min(0.36, this.shakeTrauma + 0.18 * power);
+        const qRes = recordQuestEvent(this.questState, 'HIT_DUMMY', 1);
+        if (qRes.changed) saveQuestState(this.questState);
       }
 
       // Check real punch/kick reach prioritizing AUTO_LOCK target first
@@ -1803,21 +2159,30 @@ export class AnimationGymScene {
           if (result.applied) {
             this.audio.playPunchHit();
             this.shakeTrauma = Math.min(0.4, this.shakeTrauma + 0.19 * power);
-            for (let j = 0; j < this.npcs.length; j++) {
-              interruptNpcSocialAndReact(
-                this.npcs[j],
-                candidate.id,
-                candidate.name,
-                this.npcTime,
+            if (!candidate.questProtected) {
+              const severity = candidate.aiState === 'KNOCKED_OUT' ? 'KILL' : 'HIT';
+              broadcastNpcWitnessEvent(
+                this.npcs,
+                {
+                  type: severity === 'KILL' ? 'WITNESS_KILL' : 'WITNESS_ASSAULT',
+                  perpetrator: 'PLAYER',
+                  victimId: candidate.id,
+                  victimName: candidate.name,
+                  position: { x: candidate.x, z: candidate.z },
+                  severity,
+                  timestamp: this.npcTime,
+                },
                 this.benchSlots
               );
             }
             if (candidate.aiState === 'KNOCKED_OUT') {
+              const qRes = recordQuestEvent(this.questState, 'DEFEAT_NPC', 1);
+              if (qRes.changed) saveQuestState(this.questState);
               if (this.autoLockedNpcId === candidate.id) {
                 this.autoLockedNpcId = null;
                 this.autoLockTimer = 0;
               }
-            } else {
+            } else if (!candidate.questProtected) {
               // AUTO_LOCK by hit: lock onto struck NPC and refresh 5s timer
               this.autoLockedNpcId = candidate.id;
               this.autoLockTimer = NPC_CONFIG.autoLockDurationSec;
@@ -1875,6 +2240,15 @@ export class AnimationGymScene {
           this.emitHud(true);
         }
       }
+      if (npcStep.bagHitEvent) {
+        triggerDummyHit(
+          this.dummy,
+          npcStep.bagHitEvent.x,
+          npcStep.bagHitEvent.z,
+          npcStep.bagHitEvent.power
+        );
+        this.audio.playPunchHit();
+      }
       if (npcStep.stateChanged) anyNpcChanged = true;
 
       evaluateNpcPose(npc, targetPose);
@@ -1894,7 +2268,7 @@ export class AnimationGymScene {
       applyUeMannequinPose(rig, pose);
       rig.root.position.set(npc.x, npc.y, npc.z);
       rig.root.rotation.y = npc.yaw;
-      this.clampNpcRigToGround(npc, rig);
+      this.clampNpcRigToGround(npc, rig, i, dt, false);
     }
     if (anyNpcChanged) {
       saveNpcsState(this.npcs);
@@ -2075,6 +2449,53 @@ export class AnimationGymScene {
       tv.ring.position.y = 0.028 + pulse * 0.022;
       (tv.disc.material as THREE.MeshBasicMaterial).opacity = 0.24 + pulse * 0.2;
       (tv.beacon.material as THREE.MeshBasicMaterial).opacity = 0.09 + pulse * 0.1;
+    }
+
+    // Subtle bobbing diegetic marker over Elena (QUEST_GIVER)
+    const qgNpc = this.npcs.find((n) => n.role === 'QUEST_GIVER');
+    if (qgNpc && this.questMarkerMesh) {
+      const showMarker =
+        hasQuestStatus(this.questState, 'READY_TO_TURN_IN') ||
+        hasQuestStatus(this.questState, 'AVAILABLE');
+      this.questMarkerMesh.visible = showMarker;
+      if (showMarker) {
+        this.questMarkerMesh.position.set(
+          qgNpc.x,
+          qgNpc.y + 2.22 + Math.sin(tSec * 1.4) * 0.08,
+          qgNpc.z
+        );
+        this.questMarkerMesh.rotation.y = tSec * 0.9;
+        const mat = this.questMarkerMesh.material as THREE.MeshBasicMaterial;
+        mat.color.setHex(
+          hasQuestStatus(this.questState, 'READY_TO_TURN_IN') ? 0x34d399 : 0xfbbf24
+        );
+      }
+    }
+    if (this.questRingMesh) {
+      const pulse = 0.5 + 0.5 * Math.sin(tSec * 0.9);
+      (this.questRingMesh.material as THREE.MeshBasicMaterial).opacity = 0.42 + pulse * 0.25;
+    }
+
+    // Subtle floating naval indicator over MARINE_RECRUITER ONLY while player is CIVILIAN and not in trial
+    const recNpc = this.npcs.find((n) => n.role === 'MARINE_RECRUITER');
+    if (recNpc && this.recruiterMarkerMesh) {
+      const showRecruiterMarker =
+        this.playerProfile.faction === 'CIVILIAN' &&
+        this.playerProfile.recruitmentStatus !== 'IN_TRIAL';
+      this.recruiterMarkerMesh.visible = showRecruiterMarker;
+      if (showRecruiterMarker) {
+        this.recruiterMarkerMesh.position.set(
+          recNpc.x,
+          recNpc.y + 2.28 + Math.sin(tSec * 1.35 + 1.1) * 0.08,
+          recNpc.z
+        );
+        this.recruiterMarkerMesh.rotation.y = -tSec * 0.85;
+      }
+    }
+    if (this.recruiterRingMesh) {
+      const pulse = 0.5 + 0.5 * Math.sin(tSec * 0.85 + 1.1);
+      (this.recruiterRingMesh.material as THREE.MeshBasicMaterial).opacity =
+        0.38 + pulse * 0.24;
     }
 
     if (this.shakeTrauma > 0.002) {
@@ -2481,18 +2902,46 @@ export class AnimationGymScene {
     this.npcPlayerSnap.speed = this.sim.horizontalSpeed;
     this.npcPlayerSnap.crouching = this.sim.crouching;
     this.npcPlayerSnap.dead = this.sim.dead;
+    this.npcPlayerSnap.jumping = !this.sim.grounded;
+    this.npcPlayerSnap.hitDummyRecent = this.dummy.flashTimer > 0;
     this.npcPlayerSnap.attackMode = this.sim.attackMode;
     this.npcPlayerSnap.punchMove = this.sim.punchMove;
     this.npcPlayerSnap.kickMove = this.sim.kickMove;
   }
 
   /**
-   * Final post-animation Box3 grounding clamp for any NPC rig against walkableSurfaces
-   * so NPCs never float or sink when idling, fleeing, fighting, sitting on bench, or KO.
+   * Single-pass post-animation grounding clamp for any NPC rig against walkableSurfaces.
+   * - SITTING/SIT_DOWN/STAND_UP anchor pelvis cleanly to bench seatHeight and skip floor-sole clamping.
+   * - Grounded states run updateMatrixWorld(true) once before measuring soles, using a symmetric deadzone
+   *   and damped per-NPC offset to eliminate micro-vibration/jitter.
    */
-  private clampNpcRigToGround(npc: NpcState, rig: UeMannequinRig): void {
+  private clampNpcRigToGround(
+    npc: NpcState,
+    rig: UeMannequinRig,
+    rigIndex: number,
+    dt: number,
+    immediate = false
+  ): void {
+    const isSeated =
+      npc.aiState === 'SITTING' ||
+      npc.aiState === 'SIT_DOWN' ||
+      npc.aiState === 'STAND_UP';
+    if (isSeated) {
+      const slot = npc.benchSlotId
+        ? this.benchSlots.find((s) => s.id === npc.benchSlotId)
+        : undefined;
+      const seatY = slot ? slot.seatY : GYM_PROPS.bench.seatHeight;
+      rig.hips.position.y = computeNpcSeatAnchorY(npc.sitProgress, seatY);
+      this.npcHipClampOffsets[rigIndex] = 0;
+      rig.root.updateMatrixWorld(true);
+      return;
+    }
+
+    // Run updateMatrixWorld(true) exactly once before measuring world-space bounds
     rig.root.updateMatrixWorld(true);
+
     if (npc.aiState === 'KNOCKED_OUT') {
+      this.npcHipClampOffsets[rigIndex] = 0;
       this._npcBodyBox.setFromObject(rig.hips);
       this._npcBodyBox.getCenter(this._npcCenter);
       const surf = getSurfaceHeightAt(
@@ -2505,42 +2954,54 @@ export class AnimationGymScene {
       );
       const targetMinY = surf.topY + STAIR_FLOOR_SOLE_OFFSET;
       const deltaY = targetMinY - this._npcBodyBox.min.y;
-      if (Math.abs(deltaY) > 0.002) {
+      if (Math.abs(deltaY) > NPC_ROUTINE_TIMING.soleClampDeadzoneM) {
         const safeDelta = deltaY > 0 ? Math.min(0.7, deltaY) : Math.max(-0.25, deltaY);
         rig.hips.position.y += safeDelta;
-        rig.root.updateMatrixWorld(true);
       }
       return;
     }
+
     this._npcBoxL.setFromObject(rig.leftFoot);
     this._npcBoxR.setFromObject(rig.rightFoot);
     const minSole = Math.min(this._npcBoxL.min.y, this._npcBoxR.min.y);
-    const isSeated =
-      npc.aiState === 'SITTING' ||
-      npc.aiState === 'SIT_DOWN' ||
-      npc.aiState === 'STAND_UP';
-    const surf = isSeated
-      ? { topY: 0 }
-      : getSurfaceHeightAt(npc.x, npc.z, npc.y, 0.04, 0.45, true);
+    const surf = getSurfaceHeightAt(npc.x, npc.z, npc.y, 0.04, 0.45, true);
     const targetMinY = surf.topY + STAIR_FLOOR_SOLE_OFFSET;
-    const pen = targetMinY - minSole;
+    const rawPen = targetMinY - minSole;
+
     if (npc.jumping || !npc.grounded) {
-      if (pen > 0.002) {
-        rig.hips.position.y += Math.min(0.45, pen);
-        rig.root.updateMatrixWorld(true);
+      this.npcHipClampOffsets[rigIndex] = 0;
+      if (rawPen > NPC_ROUTINE_TIMING.soleClampDeadzoneM) {
+        rig.hips.position.y += Math.min(0.45, rawPen);
       }
       return;
     }
-    if (pen > 0.001) {
-      rig.hips.position.y += Math.min(0.35, pen);
-      rig.root.updateMatrixWorld(true);
+
+    const deadzone = NPC_ROUTINE_TIMING.soleClampDeadzoneM;
+    let targetOffset = 0;
+    if (rawPen > deadzone) {
+      targetOffset = Math.min(0.35, rawPen);
     } else if (
-      pen < -0.004 &&
+      rawPen < -deadzone &&
       npc.aiState !== 'FLEE' &&
       npc.aiState !== 'FIGHT'
     ) {
-      rig.hips.position.y += Math.max(-0.25, pen);
-      rig.root.updateMatrixWorld(true);
+      targetOffset = Math.max(-0.25, rawPen);
+    }
+
+    const prevOffset = this.npcHipClampOffsets[rigIndex] ?? 0;
+    let nextOffset: number;
+    if (immediate || rawPen > 0.025) {
+      // Immediate lift only on spawn/reset or clear deep penetration
+      nextOffset = targetOffset;
+    } else if (Math.abs(targetOffset - prevOffset) <= deadzone) {
+      nextOffset = prevOffset;
+    } else {
+      nextOffset = damp(prevOffset, targetOffset, 14, dt);
+    }
+    this.npcHipClampOffsets[rigIndex] = nextOffset;
+
+    if (Math.abs(nextOffset) > 0.0005) {
+      rig.hips.position.y += nextOffset;
     }
   }
 

@@ -1,11 +1,16 @@
 import { GYM_PROPS, damp, getSurfaceHeightAt, type GymPose } from './gymKinematics';
 import {
+  BAG_TRAIN_STATION,
   FARMER_CHAT_LINES,
   FARM_WORK_STATIONS,
   FRESH_AIR_SPOTS,
   GENERAL_CHAT_LINES,
   GUARD_PATROL_STATIONS,
   INSPECT_POIS,
+  NPC_ROUTINE_TIMING,
+  OBSERVE_AREA_STATIONS,
+  QUEST_GIVER_ANCHOR,
+  MARINE_RECRUITER_ANCHOR,
   applyFarmerWorkToBed,
   chooseNextRoutinePhase,
   createDefaultNeeds,
@@ -33,13 +38,18 @@ export type NpcAiState =
   | 'WORK_HARVEST'
   | 'TAKE_BREATHER'
   | 'INSPECT_POI'
+  | 'TRAIN_BAG'
+  | 'OBSERVE_AREA'
   | 'WARN'
+  | 'WATCH_REACT'
   | 'FIGHT'
   | 'FLEE'
   | 'CORNERED'
   | 'KNOCKED_OUT';
 
 export type NpcBehaviorMode = 'AUTO' | 'HUIDA' | 'PELEA';
+
+export type NpcCombatStance = 'NONE' | 'FIGHT' | 'FLEE';
 
 export type NpcCombatPhase =
   | 'NONE'
@@ -51,6 +61,34 @@ export type NpcCombatPhase =
 export interface NpcAttackHitEvent {
   damage: number;
   type: 'PUNCH' | 'KICK';
+}
+
+export interface NpcBagHitEvent {
+  power: number;
+  type: 'PUNCH' | 'KICK';
+  x: number;
+  z: number;
+}
+
+export type NpcWorldEventSeverity = 'HIT' | 'KILL';
+
+export type NpcWitnessReaction = 'FIGHT' | 'FLEE' | 'WATCH_REACT' | 'IGNORE';
+
+export interface WitnessReactionWeights {
+  fight: number;
+  flee: number;
+  watch: number;
+  ignore: number;
+}
+
+export interface NpcWitnessEvent {
+  type: 'WITNESS_ASSAULT' | 'WITNESS_KILL';
+  perpetrator: 'PLAYER';
+  victimId: string;
+  victimName: string;
+  position: { x: number; z: number };
+  severity: NpcWorldEventSeverity;
+  timestamp: number;
 }
 
 export interface NpcPersonality {
@@ -129,6 +167,13 @@ export interface NpcState {
   escapeDirX: number;
   escapeDirZ: number;
   escapeDirTimer: number;
+  steerSideLock: -1 | 0 | 1;
+  steerSideLockTimer: number;
+  spinTimer: number;
+  spinYawAccum: number;
+  spinRefX: number;
+  spinRefZ: number;
+  spinPauseTimer: number;
   corneredRetryTimer: number;
 
   // Pursuit persistence & calm delay
@@ -136,8 +181,11 @@ export interface NpcState {
   calmTimer: number;
   lastDistanceToPlayer: number;
 
-  // Combat counterattack FSM (FIGHT)
+  // Combat counterattack FSM (FIGHT) & conflict-scoped stance commitment
   behaviorMode: NpcBehaviorMode;
+  combatStance: NpcCombatStance;
+  combatLocked: boolean;
+  combatReleaseTimer: number;
   combatPhase: NpcCombatPhase;
   combatTimer: number;
   attackType: 'PUNCH' | 'KICK';
@@ -148,6 +196,9 @@ export interface NpcState {
   benchSlotId: string | null;
   sitProgress: number; // 0 = standing, 1 = seated
   routineTimer: number;
+  dwellTimer: number;
+  routineCooldown: number;
+  atStation: boolean;
   roamTargetX: number | null;
   roamTargetZ: number | null;
   socialCooldown: number;
@@ -168,6 +219,21 @@ export interface NpcState {
   lineTimer: number;
   nearPlayer: boolean;
   distanceToPlayer: number;
+  trainBagStrikesLeft: number;
+  trainBagCooldown: number;
+  headLookYaw: number;
+  headLookPitch: number;
+  lookAtAlertTimer: number;
+  lookAtAlertX: number;
+  lookAtAlertZ: number;
+  witnessDecisionCooldownTimer: number;
+  lastWitnessEventAt: number;
+  lastWitnessSeverity: NpcWorldEventSeverity | null;
+  anchorX: number | null;
+  anchorZ: number | null;
+  anchorRadiusM: number;
+  questProtected: boolean;
+  questHitCooldownTimer: number;
   dialogOpen: boolean;
 }
 
@@ -181,6 +247,8 @@ export interface NpcPlayerSnapshot {
   speed?: number;
   crouching: boolean;
   dead: boolean;
+  jumping?: boolean;
+  hitDummyRecent?: boolean;
   attackMode?: 'PUNCH' | 'KICK';
   punchMove?: string;
   kickMove?: string;
@@ -229,6 +297,7 @@ export interface NpcStepResult {
   trigger: NpcDialogueTrigger | null;
   stateChanged: boolean;
   attackHitEvent: NpcAttackHitEvent | null;
+  bagHitEvent: NpcBagHitEvent | null;
 }
 
 export interface NpcHitResult {
@@ -299,11 +368,17 @@ export const NPC_CONFIG = {
   talkRange: 3.1,
   greetRange: 4.4,
   contactRange: 1.38,
+  witnessHitRangeM: 16.0,
+  witnessKillRangeM: 22.0,
+  witnessDecisionCooldownSec: 1.6,
+  witnessWatchDurationHitSec: 2.8,
+  witnessWatchDurationKillSec: 4.2,
   fleeSafeRange: 15.5,
   pursuitRange: 15.0,
   pursuitCloseRange: 8.5,
   pursuitRecentHitSec: 2.5,
   calmDelaySec: 7.0,
+  combatStanceReleaseSec: 16.0,
   grudgeDecayPerSec: 0.12,
   fleeSpeed: 4.35,
   fightApproachSpeed: 3.8,
@@ -354,6 +429,50 @@ function shortestAngle(from: number, to: number): number {
   let diff = (to - from + Math.PI) % (Math.PI * 2);
   if (diff < 0) diff += Math.PI * 2;
   return diff - Math.PI;
+}
+
+/** Frame-rate independent shortest-angle damp that ignores tiny deltas below deadzone. */
+export function dampYawWithDeadzone(
+  currentYaw: number,
+  targetYaw: number,
+  lambda: number,
+  dt: number,
+  deadzoneRad: number = NPC_ROUTINE_TIMING.yawDeadzoneRad
+): number {
+  const diff = shortestAngle(currentYaw, targetYaw);
+  if (Math.abs(diff) < deadzoneRad) return currentYaw;
+  const alpha = 1 - Math.exp(-lambda * dt);
+  return currentYaw + diff * alpha;
+}
+
+/** Computes exact world-space pelvis Y for seated/transitioning NPCs anchored to bench seatHeight. */
+export function computeNpcSeatAnchorY(
+  sitProgress: number,
+  seatHeight: number,
+  standingPelvisY: number = NPC_ROUTINE_TIMING.standingPelvisY
+): number {
+  const clamped = clamp(sitProgress, 0, 1);
+  const eased = clamped * clamped * (3 - 2 * clamped);
+  const seatedPelvisY = seatHeight + NPC_ROUTINE_TIMING.seatPelvisOffsetM;
+  return standingPelvisY + (seatedPelvisY - standingPelvisY) * eased;
+}
+
+function isStationRoutineState(state: NpcAiState): boolean {
+  return (
+    state === 'WORK_TEND' ||
+    state === 'WORK_HARVEST' ||
+    state === 'TAKE_BREATHER' ||
+    state === 'INSPECT_POI' ||
+    state === 'TRAIN_BAG' ||
+    state === 'OBSERVE_AREA'
+  );
+}
+
+/** Releases the conflict-scoped stance lock so a future conflict can roll freshly. */
+export function clearNpcCombatStance(npc: NpcState): void {
+  npc.combatStance = 'NONE';
+  npc.combatLocked = false;
+  npc.combatReleaseTimer = 0;
 }
 
 function pickLine(pool: readonly string[], seed: number): string {
@@ -556,11 +675,36 @@ export function createInitialNpc(
     escapeDirX: 0,
     escapeDirZ: 0,
     escapeDirTimer: 0,
+    steerSideLock: 0,
+    steerSideLockTimer: 0,
+    spinTimer: 0,
+    spinYawAccum: 0,
+    spinRefX: x,
+    spinRefZ: z,
+    spinPauseTimer: 0,
     corneredRetryTimer: 0,
+    trainBagStrikesLeft: 0,
+    trainBagCooldown: 0,
+    headLookYaw: 0,
+    headLookPitch: 0,
+    lookAtAlertTimer: 0,
+    lookAtAlertX: x,
+    lookAtAlertZ: z,
+    witnessDecisionCooldownTimer: 0,
+    lastWitnessEventAt: -999,
+    lastWitnessSeverity: null,
+    anchorX: null,
+    anchorZ: null,
+    anchorRadiusM: 0,
+    questProtected: role === 'QUEST_GIVER' || role === 'MARINE_RECRUITER',
+    questHitCooldownTimer: 0,
     isBeingPursued: false,
     calmTimer: 0,
     lastDistanceToPlayer: Math.hypot(0 - x, 2.2 - z),
     behaviorMode: 'AUTO',
+    combatStance: 'NONE',
+    combatLocked: false,
+    combatReleaseTimer: 0,
     combatPhase: 'NONE',
     combatTimer: 0,
     attackType: 'PUNCH',
@@ -569,6 +713,9 @@ export function createInitialNpc(
     benchSlotId: null,
     sitProgress: 0,
     routineTimer: 3.5,
+    dwellTimer: 0,
+    routineCooldown: 0,
+    atStation: false,
     roamTargetX: null,
     roamTargetZ: null,
     socialCooldown: 4.0,
@@ -678,24 +825,63 @@ export function createDefaultNpcs(): NpcState[] {
   lucia.socialCooldown = 2.5;
   lucia.yaw = Math.atan2(0 - lucia.x, 2.2 - lucia.z);
 
+  const startFarmStation = FARM_WORK_STATIONS[0];
   const tomas = createInitialNpc({
     id: 'npc_tomas',
     name: 'Tomás',
     role: 'FARMER',
-    x: -6.2,
-    z: 3.15,
+    x: startFarmStation.x,
+    z: startFarmStation.z,
     personality: { bravery: 0.56, patience: 0.76, pride: 0.62 },
   });
   tomas.aiState = 'WORK_TEND';
   tomas.routinePhase = 'WORK';
-  tomas.activeStationId = 'farm_tend_0';
-  tomas.workBedIndex = 0;
+  tomas.activeStationId = startFarmStation.id;
+  tomas.workBedIndex = startFarmStation.bedIndex ?? 0;
+  tomas.atStation = true;
+  tomas.walkPhase = 0;
   tomas.stateTimer = 4.2;
   tomas.routineTimer = 4.2;
   tomas.socialCooldown = 4.0;
-  tomas.yaw = -Math.PI / 2;
+  tomas.yaw = startFarmStation.yaw;
 
-  return [mateo, lucia, tomas];
+  const elena = createInitialNpc({
+    id: 'npc_elena',
+    name: 'Elena',
+    role: 'QUEST_GIVER',
+    x: QUEST_GIVER_ANCHOR.x,
+    z: QUEST_GIVER_ANCHOR.z,
+    personality: { bravery: 0.65, patience: 0.95, pride: 0.35 },
+  });
+  elena.aiState = 'IDLE';
+  elena.routinePhase = 'OBSERVE_AREA';
+  elena.anchorX = QUEST_GIVER_ANCHOR.x;
+  elena.anchorZ = QUEST_GIVER_ANCHOR.z;
+  elena.anchorRadiusM = QUEST_GIVER_ANCHOR.maxRadiusM;
+  elena.questProtected = true;
+  elena.yaw = QUEST_GIVER_ANCHOR.yaw;
+  elena.routineTimer = 3.0;
+  elena.socialCooldown = 999;
+
+  const recruiter = createInitialNpc({
+    id: 'npc_recruiter',
+    name: 'Oficial Marco',
+    role: 'MARINE_RECRUITER',
+    x: MARINE_RECRUITER_ANCHOR.x,
+    z: MARINE_RECRUITER_ANCHOR.z,
+    personality: { bravery: 0.9, patience: 0.9, pride: 0.72 },
+  });
+  recruiter.aiState = 'IDLE';
+  recruiter.routinePhase = 'OBSERVE_AREA';
+  recruiter.anchorX = MARINE_RECRUITER_ANCHOR.x;
+  recruiter.anchorZ = MARINE_RECRUITER_ANCHOR.z;
+  recruiter.anchorRadiusM = MARINE_RECRUITER_ANCHOR.maxRadiusM;
+  recruiter.questProtected = true;
+  recruiter.yaw = MARINE_RECRUITER_ANCHOR.yaw;
+  recruiter.routineTimer = 4.0;
+  recruiter.socialCooldown = 999;
+
+  return [mateo, lucia, tomas, elena, recruiter];
 }
 
 const NPC_CHAT_LINES: readonly [string, string, string] = GENERAL_CHAT_LINES;
@@ -762,7 +948,7 @@ export function selectAutoLockByGaze(
 
   for (let i = 0; i < npcs.length; i++) {
     const n = npcs[i];
-    if (n.aiState === 'KNOCKED_OUT') continue;
+    if (n.aiState === 'KNOCKED_OUT' || n.questProtected) continue;
     const dx = n.x - originX;
     const dz = n.z - originZ;
     const dist = Math.hypot(dx, dz);
@@ -928,7 +1114,7 @@ export function buildGymNpcObstacles(): NpcObstacleBox[] {
       maxX: bed.maxX,
       minZ: bed.minZ,
       maxZ: bed.maxZ,
-      height: bed.height,
+      height: bed.height + 0.48,
     });
   }
   const fc = GYM_PROPS.farm.crate;
@@ -938,8 +1124,19 @@ export function buildGymNpcObstacles(): NpcObstacleBox[] {
     maxX: fc.maxX,
     minZ: fc.minZ,
     maxZ: fc.maxZ,
-    height: fc.height,
+    height: fc.height + 0.2,
   });
+  for (let i = 0; i < GYM_PROPS.farm.fences.length; i++) {
+    const fn = GYM_PROPS.farm.fences[i];
+    boxes.push({
+      id: fn.id,
+      minX: fn.minX,
+      maxX: fn.maxX,
+      minZ: fn.minZ,
+      maxZ: fn.maxZ,
+      height: fn.height + 0.2,
+    });
+  }
   return boxes;
 }
 
@@ -997,7 +1194,8 @@ export function applyNpcHit(
   nowSec: number,
   provider: NpcDialogueProvider = defaultNpcDialogueProvider,
   attackType: 'PUNCH' | 'KICK' = 'PUNCH',
-  benchSlots?: BenchSlot[]
+  benchSlots?: BenchSlot[],
+  rng: () => number = Math.random
 ): NpcHitResult {
   if (npc.aiState === 'KNOCKED_OUT') {
     return {
@@ -1006,6 +1204,34 @@ export function applyNpcHit(
       nextState: 'KNOCKED_OUT',
       line: '',
       trigger: 'KNOCKED_OUT',
+    };
+  }
+
+  // Protected QUEST_GIVER: brief defensive recoil + scolding cooldown; never FIGHT/FLEE/KO
+  if (npc.questProtected) {
+    npc.hitFlashTimer = 0.16;
+    npc.hitRecoilTimer = NPC_CONFIG.hitRecoilSec * 0.85;
+    npc.questHitCooldownTimer = 2.0;
+    npc.stateTimer = 1.8;
+    npc.aiState = 'WATCH_REACT';
+    npc.lookAtAlertTimer = 2.2;
+    npc.lookAtAlertX = attackerX;
+    npc.lookAtAlertZ = attackerZ;
+    npc.vx = 0;
+    npc.vz = 0;
+    npc.speed = 0;
+    const scoldLine =
+      npc.role === 'MARINE_RECRUITER'
+        ? '¡Alto ahí, ciudadano! Guarde sus golpes para el examen.'
+        : '¡Ey, tranquilo! Aquí estoy para encargos, no para pelear.';
+    npc.lastLine = scoldLine;
+    npc.lineTimer = NPC_CONFIG.lineToastSec;
+    return {
+      applied: true,
+      damage: 0,
+      nextState: 'WATCH_REACT',
+      line: scoldLine,
+      trigger: 'CLOSE_CONTACT',
     };
   }
 
@@ -1027,6 +1253,9 @@ export function applyNpcHit(
   npc.chatTurnTimer = 0;
   npc.activeStationId = null;
   npc.workBedIndex = null;
+  npc.atStation = false;
+  npc.dwellTimer = 0;
+  npc.routineCooldown = 0;
   npc.socialCooldown = Math.max(npc.socialCooldown, NPC_CONFIG.socialCooldownSec);
 
   const dmg = Math.max(1, Math.round(damage));
@@ -1060,6 +1289,7 @@ export function applyNpcHit(
 
   if (npc.hp <= 0) {
     npc.aiState = 'KNOCKED_OUT';
+    clearNpcCombatStance(npc);
     npc.combatPhase = 'NONE';
     npc.combatTimer = 0;
     npc.attackDidHit = false;
@@ -1088,31 +1318,47 @@ export function applyNpcHit(
     };
   }
 
-  // Evaluate aggroScore vs panicScore (respecting forced AUTO | HUIDA | PELEA selector)
+  // Evaluate weighted probabilistic reaction between FIGHT and FLEE (respecting explicit HUIDA/PELEA overrides)
   const hpRatio = npc.hp / Math.max(1, npc.maxHp);
+  const roleFightBonus = npc.role === 'GUARD' ? 28 : npc.role === 'FARMER' ? 6 : 0;
   const aggroScore =
     npc.emotions.anger * 0.95 +
     bravery * 45 +
     pride * 35 +
+    roleFightBonus +
     Math.min(4, npc.memory.hitsTaken) * 10;
   const panicScore =
     npc.emotions.fear * 0.95 +
-    (hpRatio < 0.3 ? 38 : 0) +
-    (1 - bravery) * 28;
+    (hpRatio < 0.35 ? 36 : 0) +
+    (1 - bravery) * 32;
 
-  let nextState: NpcAiState;
-  if (npc.behaviorMode === 'PELEA') {
+  let nextState: 'FIGHT' | 'FLEE';
+  if (npc.combatLocked && npc.combatStance !== 'NONE') {
+    // Conflict stance is locked: never re-roll or flip between FIGHT and FLEE mid-conflict
+    nextState = npc.combatStance;
+  } else if (npc.behaviorMode === 'PELEA') {
     nextState = 'FIGHT';
+    npc.combatStance = 'FIGHT';
+    npc.combatLocked = true;
   } else if (npc.behaviorMode === 'HUIDA') {
     nextState = 'FLEE';
+    npc.combatStance = 'FLEE';
+    npc.combatLocked = true;
   } else {
-    nextState = aggroScore >= panicScore ? 'FIGHT' : 'FLEE';
+    const fightWeight = Math.max(10, aggroScore);
+    const fleeWeight = Math.max(10, panicScore);
+    const draw = clamp(rng(), 0, 0.9999999) * (fightWeight + fleeWeight);
+    nextState = draw < fightWeight ? 'FIGHT' : 'FLEE';
+    npc.combatStance = nextState;
+    npc.combatLocked = true;
   }
+  npc.combatReleaseTimer = NPC_CONFIG.combatStanceReleaseSec;
 
   const trigger: NpcDialogueTrigger = nextState === 'FIGHT' ? 'HIT_FIGHT' : 'HIT_FLEE';
   const wasFighting = npc.aiState === 'FIGHT';
 
   npc.aiState = nextState;
+  npc.trainBagStrikesLeft = 0;
   if (nextState === 'FIGHT') {
     if (!wasFighting || npc.combatPhase === 'NONE') {
       npc.combatPhase = 'FIGHT_APPROACH';
@@ -1172,9 +1418,15 @@ export function setNpcBehaviorMode(
 
   if (mode === 'HUIDA' && npc.aiState === 'FIGHT') {
     npc.aiState = 'FLEE';
+    npc.combatStance = 'FLEE';
+    npc.combatLocked = true;
+    npc.combatReleaseTimer = NPC_CONFIG.combatStanceReleaseSec;
     npc.combatPhase = 'NONE';
     npc.combatTimer = 0;
     npc.attackDidHit = false;
+    npc.atStation = false;
+    npc.dwellTimer = 0;
+    npc.routineCooldown = 0;
     npc.stateTimer = 6.0;
     npc.fleeCooldown = 4.0;
     npc.calmTimer = NPC_CONFIG.calmDelaySec;
@@ -1194,10 +1446,16 @@ export function setNpcBehaviorMode(
     npc.lineTimer = NPC_CONFIG.lineToastSec;
   } else if (mode === 'PELEA' && !playerDead) {
     npc.aiState = 'FIGHT';
+    npc.combatStance = 'FIGHT';
+    npc.combatLocked = true;
+    npc.combatReleaseTimer = NPC_CONFIG.combatStanceReleaseSec;
     npc.combatPhase = 'FIGHT_APPROACH';
     npc.combatTimer = 0;
     npc.attackDidHit = false;
     npc.attackCooldownTimer = 0;
+    npc.atStation = false;
+    npc.dwellTimer = 0;
+    npc.routineCooldown = 0;
     npc.dialogOpen = false;
     npc.stateTimer = 8.0;
     npc.fleeCooldown = 0;
@@ -1220,32 +1478,179 @@ export function setNpcBehaviorMode(
 }
 
 /**
- * Interrupts a bystander NPC when another NPC is struck (breaking any NPC_CHAT cleanly)
- * and chooses WARN / FLEE / FIGHT based on the bystander's bravery and trust.
+ * Computes weighted probabilities for a witness NPC reacting to an assault or kill.
+ * Weights scale with role, proximity to victim, severity, personality, and current emotions.
  */
-export function interruptNpcSocialAndReact(
+export function computeWitnessReactionWeights(
   bystander: NpcState,
-  victimId: string,
-  victimName: string,
-  nowSec: number,
-  benchSlots?: BenchSlot[]
-): void {
-  if (bystander.id === victimId || bystander.aiState === 'KNOCKED_OUT') return;
+  event: NpcWitnessEvent,
+  distToIncident: number
+): WitnessReactionWeights {
+  const isKill = event.severity === 'KILL';
+  const maxRange = isKill ? NPC_CONFIG.witnessKillRangeM : NPC_CONFIG.witnessHitRangeM;
+  const prox = clamp(1 - distToIncident / Math.max(0.01, maxRange), 0, 1);
+  const bravery = bystander.personality.bravery;
+  const angerFactor = bystander.emotions.anger / 100;
+  const fearFactor = bystander.emotions.fear / 100;
+  const grudgeFactor = bystander.memory.grudgeLevel / 100;
 
-  const wasChattingWithVictim = bystander.chatPartnerId === victimId;
+  let fight = 0;
+  let flee = 0;
+  let watch = 0;
+  let ignore = 0;
+
+  if (bystander.role === 'GUARD') {
+    const closeGuard = distToIncident <= (isKill ? 8.5 : 6.0);
+    fight = (isKill ? 60 : 46) + prox * 22 + bravery * 14 + (angerFactor + grudgeFactor) * 18;
+    flee = (isKill ? 12 : 8) + (1 - bravery) * 10 + fearFactor * 14;
+    watch = (isKill ? 20 : 32) - prox * 8;
+    ignore = closeGuard ? 0 : isKill ? 5 : 10;
+  } else if (bystander.role === 'FARMER') {
+    fight = (isKill ? 24 : 18) + prox * 14 + bravery * 16 + (angerFactor + grudgeFactor) * 16;
+    flee = (isKill ? 46 : 32) + (1 - bravery) * 18 + fearFactor * 18;
+    watch = (isKill ? 24 : 34) + (1 - prox) * 6;
+    ignore = isKill ? 4 : 14;
+  } else {
+    // CITIZEN
+    fight = (isKill ? 18 : 12) + prox * 12 + bravery * 14 + (angerFactor + grudgeFactor) * 14;
+    flee = (isKill ? 50 : 38) + (1 - bravery) * 20 + fearFactor * 20;
+    watch = (isKill ? 26 : 34) + (1 - prox) * 6;
+    ignore = isKill ? 4 : 14;
+  }
+
+  return {
+    fight: Math.max(0, fight),
+    flee: Math.max(0, flee),
+    watch: Math.max(0, watch),
+    ignore: Math.max(0, ignore),
+  };
+}
+
+/** Draws a single weighted reaction outcome from `rng()` in `[0, 1)`. */
+export function rollWeightedWitnessReaction(
+  weights: WitnessReactionWeights,
+  rng: () => number = Math.random
+): NpcWitnessReaction {
+  const total = weights.fight + weights.flee + weights.watch + weights.ignore;
+  if (total <= 0) return 'WATCH_REACT';
+  let r = clamp(rng(), 0, 0.9999999) * total;
+  if (r < weights.fight) return 'FIGHT';
+  r -= weights.fight;
+  if (r < weights.flee) return 'FLEE';
+  r -= weights.flee;
+  if (r < weights.watch) return 'WATCH_REACT';
+  return 'IGNORE';
+}
+
+/**
+ * Evaluates a weighted probabilistic reaction for a single witness NPC when a
+ * WITNESS_ASSAULT (<=16m) or WITNESS_KILL (<=22m) event fires.
+ * Enforces a per-event decision cooldown so NPCs never re-roll every frame.
+ */
+export function reactNpcToWitnessEvent(
+  bystander: NpcState,
+  event: NpcWitnessEvent,
+  benchSlots?: BenchSlot[],
+  rng: () => number = Math.random
+): boolean {
+  if (bystander.id === event.victimId || bystander.aiState === 'KNOCKED_OUT') return false;
+  if (bystander.questProtected) {
+    bystander.lookAtAlertTimer = 2.4;
+    bystander.lookAtAlertX = event.position.x;
+    bystander.lookAtAlertZ = event.position.z;
+    return false;
+  }
+
+  const isKill = event.severity === 'KILL';
+  const withinCooldown =
+    bystander.witnessDecisionCooldownTimer > 0 ||
+    Math.abs(event.timestamp - bystander.lastWitnessEventAt) <
+      NPC_CONFIG.witnessDecisionCooldownSec;
+  const isEscalationToKill = isKill && bystander.lastWitnessSeverity !== 'KILL';
+  if (withinCooldown && !isEscalationToKill) return false;
+
+  const wasChattingWithVictim = bystander.chatPartnerId === event.victimId;
+  const maxRange = isKill ? NPC_CONFIG.witnessKillRangeM : NPC_CONFIG.witnessHitRangeM;
+  const distToIncident = Math.hypot(
+    event.position.x - bystander.x,
+    event.position.z - bystander.z
+  );
+  if (!wasChattingWithVictim && distToIncident > maxRange) return false;
+
+  // Record cooldown timestamp before evaluating so same event won't re-roll repeatedly
+  bystander.witnessDecisionCooldownTimer = NPC_CONFIG.witnessDecisionCooldownSec;
+  bystander.lastWitnessEventAt = event.timestamp;
+  bystander.lastWitnessSeverity = event.severity;
+
+  // Committed witness stance: NEVER re-roll or flip between FIGHT and FLEE during the same conflict
+  if (bystander.combatLocked && bystander.combatStance !== 'NONE') {
+    bystander.combatReleaseTimer = NPC_CONFIG.combatStanceReleaseSec;
+    bystander.lookAtAlertTimer = isKill ? 4.2 : 2.8;
+    bystander.lookAtAlertX = event.position.x;
+    bystander.lookAtAlertZ = event.position.z;
+    if (isKill) {
+      bystander.emotions.trust = clamp100(bystander.emotions.trust - 30);
+      bystander.memory.grudgeLevel = clamp100(bystander.memory.grudgeLevel + 28);
+      if (bystander.combatStance === 'FIGHT') {
+        bystander.emotions.anger = clamp100(bystander.emotions.anger + 45);
+        bystander.aiState = 'FIGHT';
+        if (bystander.combatPhase === 'NONE') {
+          bystander.combatPhase = 'FIGHT_APPROACH';
+        }
+        bystander.stateTimer = Math.max(bystander.stateTimer, 11.5);
+        bystander.lastLine = `¡No! ¡Vas a pagar por ${event.victimName}!`;
+        bystander.lineTimer = NPC_CONFIG.lineToastSec;
+      } else {
+        bystander.emotions.fear = clamp100(bystander.emotions.fear + 45);
+        bystander.aiState = 'FLEE';
+        bystander.isBeingPursued = true;
+        bystander.fleeCooldown = Math.max(bystander.fleeCooldown, 5.0);
+        bystander.stateTimer = Math.max(bystander.stateTimer, 8.5);
+        bystander.lastLine = `¡Mató a ${event.victimName}! ¡Corran!`;
+        bystander.lineTimer = NPC_CONFIG.lineToastSec;
+      }
+    }
+    return true;
+  }
+
+  let reaction: NpcWitnessReaction;
+  if (bystander.behaviorMode === 'HUIDA') {
+    reaction = 'FLEE';
+  } else if (bystander.behaviorMode === 'PELEA') {
+    reaction = 'FIGHT';
+  } else {
+    const weights = computeWitnessReactionWeights(bystander, event, distToIncident);
+    reaction = rollWeightedWitnessReaction(weights, rng);
+  }
+
+  // IGNORE: keep routine, bench slot, and work station intact
+  if (reaction === 'IGNORE' && !wasChattingWithVictim) {
+    return false;
+  }
+  if (reaction === 'IGNORE' && wasChattingWithVictim) {
+    reaction = 'WATCH_REACT';
+  }
+
+  // Break chat immediately when committing to any visible witness reaction
   if (bystander.aiState === 'NPC_CHAT' || wasChattingWithVictim) {
     bystander.chatPartnerId = null;
     bystander.chatLine = '';
     bystander.chatTurnTimer = 0;
     bystander.socialCooldown = Math.max(bystander.socialCooldown, NPC_CONFIG.socialCooldownSec);
   }
-  if (!wasChattingWithVictim && bystander.distanceToPlayer > 6.5) return;
 
+  // Immediately turn head/gaze alert toward the assault or kill position
+  bystander.lookAtAlertTimer = isKill ? 4.2 : 2.8;
+  bystander.lookAtAlertX = event.position.x;
+  bystander.lookAtAlertZ = event.position.z;
+
+  // Interrupt any bench, work, bag-training, breather, inspect, or chat routine cleanly
   if (
     bystander.benchSlotId ||
     bystander.aiState === 'SITTING' ||
     bystander.aiState === 'SIT_DOWN' ||
-    bystander.aiState === 'STAND_UP'
+    bystander.aiState === 'STAND_UP' ||
+    bystander.aiState === 'GO_TO_BENCH'
   ) {
     if (bystander.aiState === 'SITTING' || bystander.aiState === 'SIT_DOWN') {
       bystander.z = Math.max(bystander.z, GYM_PROPS.bench.maxZ + 0.36);
@@ -1257,39 +1662,116 @@ export function interruptNpcSocialAndReact(
   bystander.dialogOpen = false;
   bystander.activeStationId = null;
   bystander.workBedIndex = null;
-  bystander.emotions.trust = clamp100(bystander.emotions.trust - 16);
+  bystander.atStation = false;
+  bystander.trainBagStrikesLeft = 0;
+  bystander.combatPhase = 'NONE';
+  bystander.combatTimer = 0;
+  bystander.attackDidHit = false;
+  bystander.dwellTimer = 0;
+  bystander.routineCooldown = 0;
   bystander.calmTimer = NPC_CONFIG.calmDelaySec;
-  bystander.memory.lastWarnAt = nowSec;
+  bystander.memory.lastWarnAt = event.timestamp;
 
-  if (bystander.aiState === 'FIGHT' || bystander.aiState === 'FLEE') return;
+  const trustDrop = isKill ? 36 : 14;
+  bystander.emotions.trust = clamp100(bystander.emotions.trust - trustDrop);
+  bystander.memory.grudgeLevel = clamp100(
+    bystander.memory.grudgeLevel + (isKill ? 34 : 12)
+  );
 
-  if (
-    bystander.behaviorMode === 'HUIDA' ||
-    bystander.personality.bravery < 0.48
-  ) {
-    bystander.aiState = 'FLEE';
-    bystander.emotions.fear = clamp100(bystander.emotions.fear + 42);
-    bystander.stateTimer = 5.5;
-    bystander.fleeCooldown = 3.5;
-    bystander.lastLine = `¡Cuidado, ${victimName}! ¡Me voy de aquí!`;
-    bystander.lineTimer = NPC_CONFIG.lineToastSec;
-  } else if (
-    bystander.behaviorMode === 'PELEA' ||
-    (bystander.personality.bravery >= 0.7 && bystander.emotions.trust < 36)
-  ) {
+  if (reaction === 'FIGHT') {
+    bystander.combatStance = 'FIGHT';
+    bystander.combatLocked = true;
+    bystander.combatReleaseTimer = NPC_CONFIG.combatStanceReleaseSec;
+    bystander.emotions.anger = clamp100(bystander.emotions.anger + (isKill ? 68 : 34));
+    bystander.emotions.fear = clamp100(bystander.emotions.fear + (isKill ? 14 : 8));
     bystander.aiState = 'FIGHT';
     bystander.combatPhase = 'FIGHT_APPROACH';
-    bystander.emotions.anger = clamp100(bystander.emotions.anger + 45);
-    bystander.stateTimer = 7.0;
-    bystander.lastLine = `¡Oye, deja a ${victimName} en paz!`;
+    bystander.stateTimer = isKill ? 11.5 : 8.0;
+    bystander.fleeCooldown = 0;
+    bystander.lastLine = isKill
+      ? `¡No! ¡Vas a pagar por ${event.victimName}!`
+      : `¡Oye, deja a ${event.victimName} en paz!`;
     bystander.lineTimer = NPC_CONFIG.lineToastSec;
-  } else {
-    bystander.aiState = 'WARN';
-    bystander.emotions.anger = clamp100(bystander.emotions.anger + 28);
-    bystander.stateTimer = 3.2;
-    bystander.lastLine = `¡Ey! ¿Por qué golpeaste a ${victimName}?`;
-    bystander.lineTimer = NPC_CONFIG.lineToastSec;
+    return true;
   }
+
+  if (reaction === 'FLEE') {
+    bystander.combatStance = 'FLEE';
+    bystander.combatLocked = true;
+    bystander.combatReleaseTimer = NPC_CONFIG.combatStanceReleaseSec;
+    bystander.emotions.fear = clamp100(bystander.emotions.fear + (isKill ? 70 : 38));
+    bystander.emotions.anger = clamp100(bystander.emotions.anger + (isKill ? 16 : 8));
+    bystander.aiState = 'FLEE';
+    bystander.stateTimer = isKill ? 8.5 : 5.5;
+    bystander.fleeCooldown = isKill ? 5.0 : 3.5;
+    bystander.isBeingPursued = isKill;
+    bystander.lastLine = isKill
+      ? `¡Mató a ${event.victimName}! ¡Corran!`
+      : `¡Cuidado! ¡Me voy de aquí!`;
+    bystander.lineTimer = NPC_CONFIG.lineToastSec;
+    return true;
+  }
+
+  // WATCH_REACT: pause task, look/step cautiously toward/away from incident without committing
+  bystander.emotions.fear = clamp100(bystander.emotions.fear + (isKill ? 28 : 14));
+  bystander.emotions.anger = clamp100(bystander.emotions.anger + (isKill ? 22 : 10));
+  bystander.aiState = 'WATCH_REACT';
+  bystander.stateTimer = isKill
+    ? NPC_CONFIG.witnessWatchDurationKillSec
+    : NPC_CONFIG.witnessWatchDurationHitSec;
+  bystander.lastLine = isKill
+    ? `¿Qué hiciste? ¡${event.victimName}!`
+    : `¡Ey! ¿Qué está pasando ahí?`;
+  bystander.lineTimer = NPC_CONFIG.lineToastSec;
+  return true;
+}
+
+/** Broadcasts a WITNESS_ASSAULT / WITNESS_KILL event to every living bystander NPC in range. */
+export function broadcastNpcWitnessEvent(
+  npcs: readonly NpcState[],
+  event: NpcWitnessEvent,
+  benchSlots?: BenchSlot[],
+  rng: () => number = Math.random
+): number {
+  let reacted = 0;
+  for (let i = 0; i < npcs.length; i++) {
+    if (reactNpcToWitnessEvent(npcs[i], event, benchSlots, rng)) {
+      reacted += 1;
+    }
+  }
+  return reacted;
+}
+
+/**
+ * Backward-compatible wrapper around reactNpcToWitnessEvent for witness alerts.
+ */
+export function interruptNpcSocialAndReact(
+  bystander: NpcState,
+  victimId: string,
+  victimName: string,
+  nowSec: number,
+  benchSlots?: BenchSlot[],
+  incidentX?: number,
+  incidentZ?: number,
+  severity: NpcWorldEventSeverity = 'HIT',
+  rng: () => number = Math.random
+): void {
+  const posX = Number.isFinite(incidentX) ? Number(incidentX) : bystander.x;
+  const posZ = Number.isFinite(incidentZ) ? Number(incidentZ) : bystander.z;
+  reactNpcToWitnessEvent(
+    bystander,
+    {
+      type: severity === 'KILL' ? 'WITNESS_KILL' : 'WITNESS_ASSAULT',
+      perpetrator: 'PLAYER',
+      victimId,
+      victimName,
+      position: { x: posX, z: posZ },
+      severity,
+      timestamp: nowSec,
+    },
+    benchSlots,
+    rng
+  );
 }
 
 /** Triggers player-initiated conversation (`Hablar`), returning the offline dialogue line. */
@@ -1454,7 +1936,8 @@ export function probeEscapeDirection(
   let forwardBlocker: NpcObstacleBox | null = null;
 
   for (let i = 0; i < FAN_PROBE_ANGLES_RAD.length; i++) {
-    const ang = baseAngle + FAN_PROBE_ANGLES_RAD[i];
+    const offsetAngle = FAN_PROBE_ANGLES_RAD[i];
+    const ang = baseAngle + offsetAngle;
     const dx = Math.sin(ang);
     const dz = Math.cos(ang);
     const probe = detectObstacleAhead(
@@ -1479,9 +1962,18 @@ export function probeEscapeDirection(
     const alignBonus = (dx * baseDirX + dz * baseDirZ) * 0.55;
     const continuityBonus =
       npc.escapeDirTimer > 0 ? (dx * npc.escapeDirX + dz * npc.escapeDirZ) * 0.75 : 0;
+    // Hysteresis bonus keeps chosen left (+1) / right (-1) evasion side locked for ~1.25s
+    const candidateSide: -1 | 0 | 1 =
+      Math.abs(offsetAngle) < 0.05 ? 0 : offsetAngle > 0 ? 1 : -1;
+    const sideLockBonus =
+      npc.steerSideLockTimer > 0 && npc.steerSideLock !== 0 && candidateSide === npc.steerSideLock
+        ? 1.65
+        : npc.steerSideLockTimer > 0 && npc.steerSideLock !== 0 && candidateSide === -npc.steerSideLock
+          ? -1.1
+          : 0;
 
     // Slight preference for valid non-blocked corridor even if it angles sideways
-    const score = clearBonus + distGain * 0.95 + alignBonus + continuityBonus;
+    const score = clearBonus + distGain * 0.95 + alignBonus + continuityBonus + sideLockBonus;
     if (!probe.blocker) anyFree = true;
     if (score > bestScore) {
       bestScore = score;
@@ -1497,6 +1989,117 @@ export function probeEscapeDirection(
     blocker: forwardBlocker,
     score: bestScore,
   };
+}
+
+/**
+ * Selects a locked lateral evasion vector with hysteresis (steerSideLock + steerSideLockTimer)
+ * so NPCs never toggle left/right frame-by-frame and spin around obstacles.
+ */
+function pickHystereticSteerDir(
+  npc: NpcState,
+  player: NpcPlayerSnapshot,
+  obstacles: readonly NpcObstacleBox[],
+  baseDirX: number,
+  baseDirZ: number
+): { dirX: number; dirZ: number; hasExit: boolean } {
+  const probed = probeEscapeDirection(npc, player, obstacles, baseDirX, baseDirZ);
+  if (!probed.hasExit) {
+    return { dirX: baseDirX, dirZ: baseDirZ, hasExit: false };
+  }
+  const crossY = baseDirZ * probed.dirX - baseDirX * probed.dirZ;
+  if (npc.steerSideLockTimer <= 0 && Math.abs(crossY) > 0.08) {
+    npc.steerSideLock = crossY > 0 ? 1 : -1;
+    npc.steerSideLockTimer = NPC_ROUTINE_TIMING.steerSideLockSec;
+  }
+  npc.escapeDirX = probed.dirX;
+  npc.escapeDirZ = probed.dirZ;
+  npc.escapeDirTimer = Math.max(npc.escapeDirTimer, 0.5);
+  return { dirX: probed.dirX, dirZ: probed.dirZ, hasExit: true };
+}
+
+function resetSpinTracking(npc: NpcState): void {
+  npc.spinTimer = 0;
+  npc.spinYawAccum = 0;
+  npc.spinRefX = npc.x;
+  npc.spinRefZ = npc.z;
+}
+
+/**
+ * Detects spinning-in-place (high |deltaYaw| with < 0.15m movement over ~0.8s).
+ * Returns true when an immediate unstuck action (pause turn, short backstep or NPC_JUMP, flip lock) fired.
+ */
+function checkAndRecoverFromSpin(
+  npc: NpcState,
+  yawDeltaAbs: number,
+  blocker: NpcObstacleBox | null,
+  obstacles: readonly NpcObstacleBox[],
+  dt: number
+): boolean {
+  npc.spinTimer += dt;
+  npc.spinYawAccum += yawDeltaAbs;
+  const moved = Math.hypot(npc.x - npc.spinRefX, npc.z - npc.spinRefZ);
+  if (moved >= NPC_ROUTINE_TIMING.spinMaxMoveM) {
+    resetSpinTracking(npc);
+    return false;
+  }
+  if (
+    npc.spinTimer >= NPC_ROUTINE_TIMING.spinWindowSec &&
+    npc.spinYawAccum >= NPC_ROUTINE_TIMING.spinMinYawAccumRad
+  ) {
+    npc.spinPauseTimer = NPC_ROUTINE_TIMING.spinPauseSec;
+    npc.steerSideLock = npc.steerSideLock === 1 ? -1 : 1;
+    npc.steerSideLockTimer = NPC_ROUTINE_TIMING.steerSideLockSec;
+    npc.escapeDirTimer = 0;
+    resetSpinTracking(npc);
+
+    if (
+      blocker &&
+      blocker.id !== 'arena_wall' &&
+      (blocker.height ?? 2.0) <= NPC_CONFIG.jumpableHeight &&
+      npc.grounded &&
+      npc.jumpCooldown <= 0
+    ) {
+      triggerNpcJump(npc);
+    } else {
+      // Short clean backward step away from current facing to unhook obstacle corner
+      const backX = npc.x - Math.sin(npc.yaw) * 0.34;
+      const backZ = npc.z - Math.cos(npc.yaw) * 0.34;
+      if (!pointBlocked(backX, backZ, npc.y, npc.radius * 0.85, obstacles)) {
+        npc.x = backX;
+        npc.z = backZ;
+      }
+      npc.vx = 0;
+      npc.vz = 0;
+      npc.speed = 0;
+    }
+    return true;
+  }
+  return false;
+}
+
+function chooseDifferentRoamWaypoint(
+  currentX: number | null,
+  currentZ: number | null,
+  npc: NpcState,
+  obstacles: readonly NpcObstacleBox[],
+  seed: number
+): { x: number; z: number } {
+  const count = ROAM_WAYPOINTS.length;
+  const start = Math.abs(Math.floor(seed)) % count;
+  for (let i = 0; i < count; i++) {
+    const wp = ROAM_WAYPOINTS[(start + i) % count];
+    if (
+      currentX !== null &&
+      currentZ !== null &&
+      Math.hypot(wp.x - currentX, wp.z - currentZ) < 1.2
+    ) {
+      continue;
+    }
+    if (!pointBlocked(wp.x, wp.z, npc.y, npc.radius * 0.8, obstacles)) {
+      return wp;
+    }
+  }
+  return ROAM_WAYPOINTS[start];
 }
 
 function chooseFlankWaypoint(
@@ -1593,13 +2196,20 @@ export function stepNpcBrain(
     npc.attackDidHit = false;
     // Monotonic smooth collapse to prone floor pose (no bounce/oscillation)
     npc.knockoutProgress = Math.min(1, npc.knockoutProgress + safeDt * 2.6);
-    return { lineEmitted: null, trigger: null, stateChanged: false, attackHitEvent: null };
+    return {
+      lineEmitted: null,
+      trigger: null,
+      stateChanged: false,
+      attackHitEvent: null,
+      bagHitEvent: null,
+    };
   }
 
   const prevState = npc.aiState;
   let lineEmitted: string | null = null;
   let emittedTrigger: NpcDialogueTrigger | null = null;
   let attackHitEvent: NpcAttackHitEvent | null = null;
+  let bagHitEvent: NpcBagHitEvent | null = null;
 
   const emitLine = (trigger: NpcDialogueTrigger, force = false): void => {
     if (!force && npc.dialogOpen) return;
@@ -1631,6 +2241,12 @@ export function stepNpcBrain(
   if (npc.routineTimer > 0) {
     npc.routineTimer = Math.max(0, npc.routineTimer - safeDt);
   }
+  if (npc.dwellTimer > 0) {
+    npc.dwellTimer = Math.max(0, npc.dwellTimer - safeDt);
+  }
+  if (npc.routineCooldown > 0) {
+    npc.routineCooldown = Math.max(0, npc.routineCooldown - safeDt);
+  }
   if (npc.flankTimer > 0) {
     npc.flankTimer = Math.max(0, npc.flankTimer - safeDt);
     if (npc.flankTimer <= 0) {
@@ -1640,6 +2256,27 @@ export function stepNpcBrain(
   }
   if (npc.escapeDirTimer > 0) {
     npc.escapeDirTimer = Math.max(0, npc.escapeDirTimer - safeDt);
+  }
+  if (npc.steerSideLockTimer > 0) {
+    npc.steerSideLockTimer = Math.max(0, npc.steerSideLockTimer - safeDt);
+    if (npc.steerSideLockTimer <= 0) {
+      npc.steerSideLock = 0;
+    }
+  }
+  if (npc.spinPauseTimer > 0) {
+    npc.spinPauseTimer = Math.max(0, npc.spinPauseTimer - safeDt);
+  }
+  if (npc.trainBagCooldown > 0) {
+    npc.trainBagCooldown = Math.max(0, npc.trainBagCooldown - safeDt);
+  }
+  if (npc.lookAtAlertTimer > 0) {
+    npc.lookAtAlertTimer = Math.max(0, npc.lookAtAlertTimer - safeDt);
+  }
+  if (npc.witnessDecisionCooldownTimer > 0) {
+    npc.witnessDecisionCooldownTimer = Math.max(0, npc.witnessDecisionCooldownTimer - safeDt);
+  }
+  if (npc.questHitCooldownTimer > 0) {
+    npc.questHitCooldownTimer = Math.max(0, npc.questHitCooldownTimer - safeDt);
   }
   if (npc.corneredRetryTimer > 0) {
     npc.corneredRetryTimer = Math.max(0, npc.corneredRetryTimer - safeDt);
@@ -1676,7 +2313,27 @@ export function stepNpcBrain(
   }
   npc.isBeingPursued = pursuedNow;
 
-  // Maintain calmTimer (7s) after pursuit ends; lock fear decay while actively pursued
+  // Maintain calmTimer (7s) after pursuit ends and release locked combatStance after long calm (16s) or player death
+  if (player.dead) {
+    if (npc.combatLocked || npc.combatStance !== 'NONE') {
+      clearNpcCombatStance(npc);
+    }
+  } else if (
+    pursuedNow ||
+    npc.aiState === 'FIGHT' ||
+    npc.aiState === 'FLEE' ||
+    npc.aiState === 'CORNERED'
+  ) {
+    if (npc.combatLocked) {
+      npc.combatReleaseTimer = NPC_CONFIG.combatStanceReleaseSec;
+    }
+  } else if (npc.combatLocked && npc.calmTimer <= 0) {
+    npc.combatReleaseTimer = Math.max(0, npc.combatReleaseTimer - safeDt);
+    if (npc.combatReleaseTimer <= 0) {
+      clearNpcCombatStance(npc);
+    }
+  }
+
   if (pursuedNow) {
     npc.calmTimer = NPC_CONFIG.calmDelaySec;
   } else if (npc.calmTimer > 0) {
@@ -1733,9 +2390,97 @@ export function stepNpcBrain(
   }
 
   // === STATE MACHINE ===
-  if (npc.aiState === 'FIGHT') {
+  if (
+    (npc.role === 'QUEST_GIVER' || npc.role === 'MARINE_RECRUITER') &&
+    npc.anchorX !== null &&
+    npc.anchorZ !== null
+  ) {
+    // Anchored micro-routine within <= 1.5m radius; never leaves post to fight, flee, or roam far
+    const maxR = Math.min(1.5, Math.max(0.4, npc.anchorRadiusM));
+    if (npc.questHitCooldownTimer > 0) {
+      npc.aiState = 'WATCH_REACT';
+      npc.vx = damp(npc.vx, 0, 14, safeDt);
+      npc.vz = damp(npc.vz, 0, 14, safeDt);
+      npc.speed = Math.hypot(npc.vx, npc.vz);
+      npc.walkPhase = 0;
+    } else {
+      if (npc.aiState !== 'IDLE' && npc.aiState !== 'ROAM' && npc.aiState !== 'TALK') {
+        npc.aiState = 'IDLE';
+        npc.routineTimer = 3.2;
+      }
+      if (npc.routineTimer <= 0 && !npc.dialogOpen) {
+        if (npc.aiState === 'IDLE') {
+          const angle = (npc.routineCycle * 2.15 + nowSec * 0.25) % (Math.PI * 2);
+          const distR = maxR * (0.45 + ((npc.routineCycle * 37) % 10) * 0.045);
+          npc.roamTargetX = npc.anchorX + Math.cos(angle) * distR;
+          npc.roamTargetZ = npc.anchorZ + Math.sin(angle) * distR;
+          npc.aiState = 'ROAM';
+          npc.routineTimer = 3.4;
+          npc.routineCycle += 1;
+        } else {
+          npc.aiState = 'IDLE';
+          npc.roamTargetX = null;
+          npc.roamTargetZ = null;
+          npc.routineTimer = 4.2;
+        }
+      }
+      if (npc.aiState === 'ROAM' && npc.roamTargetX !== null && npc.roamTargetZ !== null) {
+        const tx = npc.roamTargetX - npc.x;
+        const tz = npc.roamTargetZ - npc.z;
+        const tdist = Math.hypot(tx, tz);
+        if (tdist <= 0.2) {
+          npc.aiState = 'IDLE';
+          npc.vx = 0;
+          npc.vz = 0;
+          npc.speed = 0;
+          npc.walkPhase = 0;
+          npc.routineTimer = 4.5;
+        } else {
+          const spd = 0.65;
+          const nx = tx / tdist;
+          const nz = tz / tdist;
+          npc.vx = nx * spd;
+          npc.vz = nz * spd;
+          npc.x += npc.vx * safeDt;
+          npc.z += npc.vz * safeDt;
+          npc.speed = spd;
+          npc.walkPhase += 4.2 * safeDt;
+          npc.yaw = dampYawWithDeadzone(npc.yaw, Math.atan2(nx, nz), 6.5, safeDt);
+        }
+      } else {
+        npc.vx = damp(npc.vx, 0, 14, safeDt);
+        npc.vz = damp(npc.vz, 0, 14, safeDt);
+        npc.speed = Math.hypot(npc.vx, npc.vz);
+        npc.walkPhase = 0;
+        if (!player.dead && dist <= NPC_CONFIG.greetRange + 1.8 && dist > 0.1) {
+          npc.yaw = dampYawWithDeadzone(
+            npc.yaw,
+            Math.atan2(dxToPlayer, dzToPlayer),
+            6.5,
+            safeDt
+          );
+        } else if (npc.role === 'MARINE_RECRUITER') {
+          npc.yaw = dampYawWithDeadzone(
+            npc.yaw,
+            MARINE_RECRUITER_ANCHOR.yaw,
+            3.5,
+            safeDt
+          );
+        }
+      }
+    }
+    // Hard clamp inside anchorRadiusM (<= 1.5m)
+    const adx = npc.x - npc.anchorX;
+    const adz = npc.z - npc.anchorZ;
+    const adist = Math.hypot(adx, adz);
+    if (adist > maxR) {
+      npc.x = npc.anchorX + (adx / adist) * maxR;
+      npc.z = npc.anchorZ + (adz / adist) * maxR;
+    }
+  } else if (npc.aiState === 'FIGHT') {
     if (player.dead) {
       npc.aiState = 'IDLE';
+      clearNpcCombatStance(npc);
       npc.combatPhase = 'NONE';
       npc.combatTimer = 0;
       npc.attackDidHit = false;
@@ -1765,6 +2510,9 @@ export function stepNpcBrain(
       npc.vx = 0;
       npc.vz = 0;
       npc.speed = 0;
+      npc.routineTimer = Math.min(npc.routineTimer, 2.2);
+      npc.dwellTimer = NPC_ROUTINE_TIMING.minIdleDwellSec;
+      npc.routineCooldown = NPC_ROUTINE_TIMING.stationCooldownSec;
       emitLine('CALM_DOWN');
     } else {
       const toPlayerX = dist > 0.001 ? dxToPlayer / dist : 0;
@@ -2000,6 +2748,9 @@ export function stepNpcBrain(
       npc.flankTimer = 0;
       resetNpcStuckTracking(npc);
       if (npc.aiState === 'IDLE') {
+        npc.routineTimer = Math.min(npc.routineTimer, 2.2);
+        npc.dwellTimer = NPC_ROUTINE_TIMING.minIdleDwellSec;
+        npc.routineCooldown = NPC_ROUTINE_TIMING.stationCooldownSec;
         emitLine('CALM_DOWN');
       }
     } else {
@@ -2176,11 +2927,12 @@ export function stepNpcBrain(
     npc.jumping = false;
     npc.grounded = true;
     npc.speed = 0;
+    npc.atStation = false;
     const slot = benchSlots?.find((s) => s.id === npc.benchSlotId);
     if (slot) {
-      npc.x = damp(npc.x, slot.seatX, 12, safeDt);
-      npc.z = damp(npc.z, slot.seatZ, 12, safeDt);
-      npc.yaw += shortestAngle(npc.yaw, slot.seatYaw) * Math.min(1, safeDt * 12);
+      npc.x = damp(npc.x, slot.seatX, 10, safeDt);
+      npc.z = damp(npc.z, slot.seatZ, 10, safeDt);
+      npc.yaw = dampYawWithDeadzone(npc.yaw, slot.seatYaw, 10, safeDt);
     }
 
     if (npc.aiState === 'SIT_DOWN') {
@@ -2193,10 +2945,11 @@ export function stepNpcBrain(
         npc.stateTimer =
           NPC_CONFIG.sitMinSec +
           (npc.personality.patience * (NPC_CONFIG.sitMaxSec - NPC_CONFIG.sitMinSec));
+        npc.dwellTimer = NPC_ROUTINE_TIMING.minSitDwellSec;
       }
     } else if (npc.aiState === 'SITTING') {
       npc.sitProgress = 1;
-      if (!npc.dialogOpen && npc.stateTimer <= 0) {
+      if (!npc.dialogOpen && npc.stateTimer <= 0 && npc.dwellTimer <= 0) {
         npc.aiState = 'STAND_UP';
       }
     } else {
@@ -2213,6 +2966,8 @@ export function stepNpcBrain(
         npc.z = exitZ;
         npc.aiState = 'ROAM';
         npc.routineTimer = 6.0;
+        npc.dwellTimer = NPC_ROUTINE_TIMING.minIdleDwellSec;
+        npc.routineCooldown = NPC_ROUTINE_TIMING.stationCooldownSec;
         const wp = ROAM_WAYPOINTS[Math.abs(Math.floor(nowSec * 3)) % ROAM_WAYPOINTS.length];
         npc.roamTargetX = wp.x;
         npc.roamTargetZ = wp.z;
@@ -2223,9 +2978,15 @@ export function stepNpcBrain(
       npc.dialogOpen = false;
     }
   } else if (npc.aiState === 'NPC_CHAT') {
-    npc.vx = damp(npc.vx, 0, 14, safeDt);
-    npc.vz = damp(npc.vz, 0, 14, safeDt);
-    npc.speed = Math.hypot(npc.vx, npc.vz);
+    if (Math.hypot(npc.vx, npc.vz) < 0.02) {
+      npc.vx = 0;
+      npc.vz = 0;
+      npc.speed = 0;
+    } else {
+      npc.vx = damp(npc.vx, 0, 14, safeDt);
+      npc.vz = damp(npc.vz, 0, 14, safeDt);
+      npc.speed = Math.hypot(npc.vx, npc.vz);
+    }
     const partner = allNpcs?.find((n) => n.id === npc.chatPartnerId);
     if (
       !partner ||
@@ -2237,12 +2998,14 @@ export function stepNpcBrain(
       npc.chatLine = '';
       npc.aiState = 'ROAM';
       npc.routineTimer = 4.0;
+      npc.dwellTimer = NPC_ROUTINE_TIMING.minIdleDwellSec;
+      npc.routineCooldown = NPC_ROUTINE_TIMING.stationCooldownSec;
     } else {
       const pdx = partner.x - npc.x;
       const pdz = partner.z - npc.z;
       if (Math.hypot(pdx, pdz) > 0.05) {
         const targetYaw = Math.atan2(pdx, pdz);
-        npc.yaw += shortestAngle(npc.yaw, targetYaw) * Math.min(1, safeDt * 9);
+        npc.yaw = dampYawWithDeadzone(npc.yaw, targetYaw, 8, safeDt);
       }
 
       // Deterministic speaker alternation driven by lexicographically smaller ID
@@ -2253,7 +3016,7 @@ export function stepNpcBrain(
           : NPC_CHAT_LINES;
       if (isInitiator) {
         npc.chatTurnTimer -= safeDt;
-        if (npc.chatTurnTimer <= 0) {
+        if (npc.chatTurnTimer <= 0 && npc.dwellTimer <= 0) {
           npc.chatTurnIndex += 1;
           if (npc.chatTurnIndex >= lines.length) {
             npc.chatPartnerId = null;
@@ -2262,13 +3025,20 @@ export function stepNpcBrain(
             npc.aiState = 'ROAM';
             npc.routinePhase = 'ROAM';
             npc.routineTimer = 5.0;
+            npc.dwellTimer = NPC_ROUTINE_TIMING.minIdleDwellSec;
+            npc.routineCooldown = NPC_ROUTINE_TIMING.stationCooldownSec;
 
             partner.chatPartnerId = null;
             partner.chatLine = '';
             partner.socialCooldown = NPC_CONFIG.socialCooldownSec;
-            partner.aiState = 'GO_TO_BENCH';
-            partner.routinePhase = 'REST_BENCH';
+            const partnerCanBench = Boolean(
+              benchSlots && findFreeBenchSlot(benchSlots, partner.id)
+            );
+            partner.aiState = partnerCanBench ? 'GO_TO_BENCH' : 'IDLE';
+            partner.routinePhase = partnerCanBench ? 'REST_BENCH' : 'ROAM';
             partner.routineTimer = 2.0;
+            partner.dwellTimer = NPC_ROUTINE_TIMING.minIdleDwellSec;
+            partner.routineCooldown = NPC_ROUTINE_TIMING.stationCooldownSec;
           } else {
             npc.chatTurnTimer = NPC_CONFIG.chatTurnSec;
             partner.chatTurnIndex = npc.chatTurnIndex;
@@ -2289,28 +3059,84 @@ export function stepNpcBrain(
     npc.aiState === 'WORK_TEND' ||
     npc.aiState === 'WORK_HARVEST' ||
     npc.aiState === 'TAKE_BREATHER' ||
-    npc.aiState === 'INSPECT_POI'
+    npc.aiState === 'INSPECT_POI' ||
+    npc.aiState === 'OBSERVE_AREA' ||
+    npc.aiState === 'TRAIN_BAG'
   ) {
-    // Role station & breather execution (reuses clean navigation to station, then performs animation)
+    // Role station, bag training & overlook execution (locks activeStationId & latches arrival with hysteresis)
     const stationPool =
-      npc.aiState === 'WORK_TEND' || npc.aiState === 'WORK_HARVEST'
-        ? npc.role === 'FARMER'
-          ? FARM_WORK_STATIONS
-          : GUARD_PATROL_STATIONS
-        : npc.aiState === 'TAKE_BREATHER'
-          ? FRESH_AIR_SPOTS
-          : INSPECT_POIS;
-    const station =
-      stationPool.find((s) => s.id === npc.activeStationId) ??
-      stationPool[npc.routineCycle % stationPool.length];
+      npc.aiState === 'TRAIN_BAG'
+        ? [BAG_TRAIN_STATION]
+        : npc.aiState === 'OBSERVE_AREA'
+          ? OBSERVE_AREA_STATIONS
+          : npc.aiState === 'WORK_TEND' || npc.aiState === 'WORK_HARVEST'
+            ? npc.role === 'FARMER'
+              ? FARM_WORK_STATIONS
+              : GUARD_PATROL_STATIONS
+            : npc.aiState === 'TAKE_BREATHER'
+              ? FRESH_AIR_SPOTS
+              : INSPECT_POIS;
+    let station = npc.activeStationId
+      ? stationPool.find((s) => s.id === npc.activeStationId)
+      : undefined;
+    if (!station) {
+      station = stationPool[Math.abs(npc.routineCycle) % stationPool.length];
+      npc.activeStationId = station.id;
+      if (npc.role === 'FARMER' && typeof station.bedIndex === 'number') {
+        npc.workBedIndex = station.bedIndex;
+      }
+    }
     const sdx = station.x - npc.x;
     const sdz = station.z - npc.z;
     const sdist = Math.hypot(sdx, sdz);
 
-    if (sdist > 0.42) {
-      // Walk gently toward assigned role station
-      let steerX = sdx / sdist;
-      let steerZ = sdz / sdist;
+    // Arrival hysteresis using realistic arriveRadius (0.60–0.62m) so NPC locks cleanly outside colliders
+    const arriveRadius =
+      npc.aiState === 'WORK_TEND' || npc.aiState === 'WORK_HARVEST'
+        ? NPC_ROUTINE_TIMING.workArriveRadiusM
+        : NPC_ROUTINE_TIMING.stationArriveDistM;
+    if (npc.atStation) {
+      if (sdist > NPC_ROUTINE_TIMING.stationLeaveDistM) {
+        npc.atStation = false;
+      }
+    } else if (sdist <= arriveRadius) {
+      npc.atStation = true;
+      npc.vx = 0;
+      npc.vz = 0;
+      npc.speed = 0;
+      npc.walkPhase = 0;
+      resetSpinTracking(npc);
+      npc.steerSideLock = 0;
+      npc.steerSideLockTimer = 0;
+      if (npc.aiState === 'TRAIN_BAG') {
+        if (npc.trainBagStrikesLeft <= 0) {
+          npc.trainBagStrikesLeft = npc.role === 'GUARD' ? 3 : 2;
+        }
+        npc.combatPhase = 'TELEGRAPH';
+        npc.combatTimer = 0;
+        npc.attackDidHit = false;
+        npc.attackType = npc.trainBagStrikesLeft % 2 === 0 ? 'KICK' : 'PUNCH';
+      }
+      // Only initialize minimum dwell if none was explicitly lowered for tests/spawn
+      if (npc.routineTimer > 0.5 && npc.dwellTimer <= 0) {
+        npc.dwellTimer =
+          npc.aiState === 'TAKE_BREATHER'
+            ? NPC_ROUTINE_TIMING.minBreatherDwellSec
+            : npc.aiState === 'OBSERVE_AREA'
+              ? NPC_ROUTINE_TIMING.minObserveDwellSec
+              : npc.aiState === 'TRAIN_BAG'
+                ? NPC_ROUTINE_TIMING.minTrainBagDwellSec
+                : npc.aiState === 'INSPECT_POI'
+                  ? NPC_ROUTINE_TIMING.minInspectDwellSec
+                  : NPC_ROUTINE_TIMING.minWorkDwellSec;
+      }
+    }
+
+    if (!npc.atStation) {
+      // Smooth deceleration near station + hysteretic side lock + spin detection
+      const prevYaw = npc.yaw;
+      let steerX = sdx / (sdist || 1);
+      let steerZ = sdz / (sdist || 1);
       const probe = detectObstacleAhead(
         npc.x,
         npc.z,
@@ -2319,46 +3145,141 @@ export function stepNpcBrain(
         steerZ,
         npc.radius,
         obstacles,
-        0.95
+        Math.min(1.05, Math.max(0.45, sdist))
       );
-      if (probe.blocker && npc.grounded) {
-        const probed = probeEscapeDirection(npc, player, obstacles, steerX, steerZ);
-        if (probed.hasExit) {
-          steerX = probed.dirX;
-          steerZ = probed.dirZ;
+      // If station center sits right behind a collider edge and NPC is already close, accept arrival cleanly
+      if (probe.blocker && sdist <= arriveRadius + 0.35 && npc.aiState !== 'TRAIN_BAG') {
+        npc.atStation = true;
+        npc.vx = 0;
+        npc.vz = 0;
+        npc.speed = 0;
+        npc.walkPhase = 0;
+        resetSpinTracking(npc);
+      } else {
+        if (probe.blocker && npc.grounded) {
+          if (npc.escapeDirTimer > 0 && npc.steerSideLockTimer > 0) {
+            steerX = npc.escapeDirX;
+            steerZ = npc.escapeDirZ;
+          } else {
+            const steered = pickHystereticSteerDir(npc, player, obstacles, steerX, steerZ);
+            if (steered.hasExit) {
+              steerX = steered.dirX;
+              steerZ = steered.dirZ;
+            }
+          }
+        }
+        const decel = clamp(sdist / 1.35, 0.38, 1.0);
+        const moveSpeed = NPC_CONFIG.roamSpeed * decel;
+        npc.vx = damp(npc.vx, steerX * moveSpeed, 9, safeDt);
+        npc.vz = damp(npc.vz, steerZ * moveSpeed, 9, safeDt);
+        npc.x += npc.vx * safeDt;
+        npc.z += npc.vz * safeDt;
+        let lastBlocker: NpcObstacleBox | null = probe.blocker;
+        for (let i = 0; i < obstacles.length; i++) {
+          const b = obstacles[i];
+          if (!boxBlocksAtY(b, npc.y)) continue;
+          const res = resolveCircleVsBox(npc.x, npc.z, npc.radius, b);
+          if (res.collided) {
+            npc.x = res.x;
+            npc.z = res.z;
+            lastBlocker = b;
+          }
+        }
+        npc.speed = Math.hypot(npc.vx, npc.vz);
+        if (npc.speed > 0.1 && npc.spinPauseTimer <= 0) {
+          const targetYaw = Math.atan2(npc.vx, npc.vz);
+          npc.yaw = dampYawWithDeadzone(npc.yaw, targetYaw, 9, safeDt);
+          npc.walkPhase += safeDt * (4.6 + npc.speed * 1.15);
+        }
+        const yawDelta = Math.abs(shortestAngle(prevYaw, npc.yaw));
+        if (checkAndRecoverFromSpin(npc, yawDelta, lastBlocker, obstacles, safeDt)) {
+          npc.activeStationId = null;
+          npc.workBedIndex = null;
+          npc.atStation = false;
+          npc.combatPhase = 'NONE';
+          npc.trainBagStrikesLeft = 0;
+          npc.aiState = 'ROAM';
+          const wp = chooseDifferentRoamWaypoint(npc.x, npc.z, npc, obstacles, nowSec * 5 + npc.routineCycle);
+          npc.roamTargetX = wp.x;
+          npc.roamTargetZ = wp.z;
+          npc.routineTimer = 3.2;
         }
       }
-      npc.vx = damp(npc.vx, steerX * NPC_CONFIG.roamSpeed, 9, safeDt);
-      npc.vz = damp(npc.vz, steerZ * NPC_CONFIG.roamSpeed, 9, safeDt);
-      npc.x += npc.vx * safeDt;
-      npc.z += npc.vz * safeDt;
-      for (let i = 0; i < obstacles.length; i++) {
-        const b = obstacles[i];
-        if (!boxBlocksAtY(b, npc.y)) continue;
-        const res = resolveCircleVsBox(npc.x, npc.z, npc.radius, b);
-        if (res.collided) {
-          npc.x = res.x;
-          npc.z = res.z;
+    } else if (npc.aiState === 'TRAIN_BAG') {
+      // Planted combat drill facing punching bag center; throws 2–3 real light strikes shaking the bag
+      npc.vx = 0;
+      npc.vz = 0;
+      npc.speed = 0;
+      npc.walkPhase = 0;
+      const toBagYaw = Math.atan2(GYM_PROPS.dummy.x - npc.x, GYM_PROPS.dummy.z - npc.z);
+      npc.yaw = dampYawWithDeadzone(npc.yaw, toBagYaw, 8, safeDt, NPC_ROUTINE_TIMING.yawDeadzoneRad);
+
+      npc.combatTimer += safeDt;
+      const telegraphSec =
+        npc.attackType === 'KICK'
+          ? NPC_CONFIG.fightTelegraphKickSec
+          : NPC_CONFIG.fightTelegraphPunchSec;
+
+      if (npc.combatPhase === 'TELEGRAPH') {
+        if (npc.combatTimer >= telegraphSec) {
+          npc.combatPhase = 'NPC_ATTACK';
+          npc.combatTimer = 0;
+          npc.attackDidHit = false;
         }
-      }
-      npc.speed = Math.hypot(npc.vx, npc.vz);
-      if (npc.speed > 0.1) {
-        const targetYaw = Math.atan2(npc.vx, npc.vz);
-        npc.yaw += shortestAngle(npc.yaw, targetYaw) * Math.min(1, safeDt * 9);
-        npc.walkPhase += safeDt * (4.6 + npc.speed * 1.15);
+      } else if (npc.combatPhase === 'NPC_ATTACK') {
+        if (!npc.attackDidHit && npc.combatTimer >= 0.08) {
+          npc.attackDidHit = true;
+          const isKick = npc.attackType === 'KICK';
+          bagHitEvent = {
+            power: isKick ? 0.95 : 0.72,
+            type: npc.attackType,
+            x: npc.x,
+            z: npc.z,
+          };
+          npc.trainBagStrikesLeft = Math.max(0, npc.trainBagStrikesLeft - 1);
+        }
+        if (npc.combatTimer >= NPC_CONFIG.fightAttackDurationSec) {
+          npc.combatPhase = 'COOLDOWN';
+          npc.combatTimer = 0;
+        }
+      } else if (npc.combatPhase === 'COOLDOWN') {
+        if (npc.combatTimer >= 0.48) {
+          if (npc.trainBagStrikesLeft > 0) {
+            npc.attackType = npc.attackType === 'PUNCH' ? 'KICK' : 'PUNCH';
+            npc.combatPhase = 'TELEGRAPH';
+            npc.combatTimer = 0;
+            npc.attackDidHit = false;
+          } else {
+            npc.combatPhase = 'NONE';
+            npc.activeStationId = null;
+            npc.atStation = false;
+            npc.routineCycle += 1;
+            npc.trainBagCooldown = 6.5;
+            npc.aiState = 'IDLE';
+            npc.routineTimer = 1.8;
+            npc.dwellTimer = NPC_ROUTINE_TIMING.minIdleDwellSec;
+            npc.routineCooldown = NPC_ROUTINE_TIMING.stationCooldownSec;
+          }
+        }
+      } else {
+        npc.combatPhase = 'TELEGRAPH';
+        npc.combatTimer = 0;
       }
     } else {
-      // Arrived at station: perform timed work/breather/inspect pose
-      npc.vx = damp(npc.vx, 0, 14, safeDt);
-      npc.vz = damp(npc.vz, 0, 14, safeDt);
-      npc.speed = Math.hypot(npc.vx, npc.vz);
-      const lookYaw =
-        npc.aiState === 'TAKE_BREATHER'
-          ? station.yaw + Math.sin(npc.animTime * 0.85) * 0.55
-          : station.yaw;
-      npc.yaw += shortestAngle(npc.yaw, lookYaw) * Math.min(1, safeDt * 6);
+      // Arrived at station: freeze horizontal translation, clear walk residual & damp yaw (>0.02 rad)
+      npc.vx = 0;
+      npc.vz = 0;
+      npc.speed = 0;
+      npc.walkPhase = 0;
+      npc.yaw = dampYawWithDeadzone(
+        npc.yaw,
+        station.yaw,
+        7,
+        safeDt,
+        NPC_ROUTINE_TIMING.yawDeadzoneRad
+      );
 
-      if (npc.routineTimer <= 0) {
+      if (npc.routineTimer <= 0 && npc.dwellTimer <= 0) {
         if (
           npc.role === 'FARMER' &&
           farmState &&
@@ -2373,38 +3294,55 @@ export function stepNpcBrain(
         }
         npc.activeStationId = null;
         npc.workBedIndex = null;
+        npc.atStation = false;
         npc.routineCycle += 1;
         npc.aiState = 'IDLE';
         npc.routineTimer = 1.6;
+        npc.dwellTimer = NPC_ROUTINE_TIMING.minIdleDwellSec;
+        npc.routineCooldown = NPC_ROUTINE_TIMING.stationCooldownSec;
       }
     }
     if (npc.dialogOpen && dist > NPC_CONFIG.talkRange + 1.6) {
       npc.dialogOpen = false;
     }
   } else if (npc.aiState === 'GO_TO_BENCH' || npc.aiState === 'ROAM') {
-    // Allow calm roaming/bench-seeking NPCs to start NPC_CHAT when crossing paths
+    // Allow calm roaming/bench-seeking NPCs to start NPC_CHAT without stealing valid reservations or active dwell
     let startedChat = false;
-    if (allNpcs && npc.socialCooldown <= 0 && !npc.dialogOpen) {
+    const npcHasLockedBench = Boolean(npc.aiState === 'GO_TO_BENCH' && npc.benchSlotId);
+    const npcHasLockedStation = Boolean(
+      isStationRoutineState(npc.aiState) && npc.activeStationId
+    );
+    if (
+      allNpcs &&
+      npc.socialCooldown <= 0 &&
+      !npc.dialogOpen &&
+      !npcHasLockedBench &&
+      !npcHasLockedStation &&
+      npc.dwellTimer <= 0
+    ) {
       for (let i = 0; i < allNpcs.length; i++) {
         const other = allNpcs[i];
         if (other.id === npc.id) continue;
-        if (other.socialCooldown > 0 || other.dialogOpen) continue;
+        if (other.socialCooldown > 0 || other.dialogOpen || other.dwellTimer > 0) continue;
+        const otherHasLockedBench = Boolean(
+          other.aiState === 'GO_TO_BENCH' && other.benchSlotId
+        );
+        const otherHasLockedStation = Boolean(
+          isStationRoutineState(other.aiState) && other.activeStationId
+        );
+        if (otherHasLockedBench || otherHasLockedStation) continue;
         if (
           other.aiState !== 'IDLE' &&
           other.aiState !== 'ROAM' &&
           other.aiState !== 'SOCIALIZE' &&
-          other.aiState !== 'GO_TO_BENCH' &&
-          other.aiState !== 'TAKE_BREATHER' &&
-          other.aiState !== 'INSPECT_POI'
+          other.aiState !== 'GO_TO_BENCH'
         ) {
           continue;
         }
         const od = Math.hypot(other.x - npc.x, other.z - npc.z);
         if (od <= NPC_CONFIG.socialRange) {
-          releaseNpcBenchSlot(npc, benchSlots);
-          releaseNpcBenchSlot(other, benchSlots);
-          npc.activeStationId = null;
-          other.activeStationId = null;
+          npc.atStation = false;
+          other.atStation = false;
           npc.aiState = 'NPC_CHAT';
           other.aiState = 'NPC_CHAT';
           npc.routinePhase = 'SOCIALIZE';
@@ -2415,6 +3353,8 @@ export function stepNpcBrain(
           other.chatTurnIndex = 0;
           npc.chatTurnTimer = NPC_CONFIG.chatTurnSec;
           other.chatTurnTimer = NPC_CONFIG.chatTurnSec;
+          npc.dwellTimer = NPC_ROUTINE_TIMING.minChatDwellSec;
+          other.dwellTimer = NPC_ROUTINE_TIMING.minChatDwellSec;
           const lines =
             npc.role === 'FARMER' || other.role === 'FARMER'
               ? FARMER_CHAT_LINES
@@ -2477,35 +3417,45 @@ export function stepNpcBrain(
         const tdz = targetZ - npc.z;
         const tdist = Math.hypot(tdx, tdz);
 
-        if (npc.aiState === 'GO_TO_BENCH' && activeSlot && tdist <= 0.44) {
-          npc.x = activeSlot.seatX;
-          npc.z = activeSlot.approachZ;
+        if (npc.aiState === 'GO_TO_BENCH' && activeSlot && tdist <= NPC_ROUTINE_TIMING.benchArriveRadiusM) {
+          npc.x = damp(npc.x, activeSlot.seatX, 10, safeDt);
+          npc.z = damp(npc.z, activeSlot.approachZ, 10, safeDt);
           npc.y = 0;
           npc.vy = 0;
           npc.jumping = false;
           npc.grounded = true;
-          npc.yaw = activeSlot.seatYaw;
+          npc.yaw = dampYawWithDeadzone(npc.yaw, activeSlot.seatYaw, 10, safeDt);
           npc.vx = 0;
           npc.vz = 0;
           npc.speed = 0;
           npc.sitProgress = 0;
+          npc.atStation = false;
+          resetSpinTracking(npc);
           npc.aiState = 'SIT_DOWN';
-        } else if (npc.aiState === 'ROAM' && tdist <= 0.45) {
+        } else if (npc.aiState === 'ROAM' && tdist <= NPC_ROUTINE_TIMING.roamArriveRadiusM) {
           npc.roamTargetX = null;
           npc.roamTargetZ = null;
+          resetSpinTracking(npc);
+          npc.steerSideLock = 0;
+          npc.steerSideLockTimer = 0;
           npc.aiState =
-            benchSlots && findFreeBenchSlot(benchSlots, npc.id) && npc.routineTimer <= 0
+            benchSlots &&
+            findFreeBenchSlot(benchSlots, npc.id) &&
+            npc.routineTimer <= 0 &&
+            npc.routineCooldown <= 0
               ? 'GO_TO_BENCH'
               : 'IDLE';
           npc.routineTimer = 3.8;
+          npc.dwellTimer = NPC_ROUTINE_TIMING.minIdleDwellSec;
         } else {
+          const prevYaw = npc.yaw;
           let steerX = tdx / (tdist || 1);
           let steerZ = tdz / (tdist || 1);
           const isApproachingTargetBench =
             npc.aiState === 'GO_TO_BENCH' && activeSlot !== null;
           const probeDist = isApproachingTargetBench
             ? Math.min(0.75, Math.max(0.25, tdist - 0.14))
-            : 1.15;
+            : Math.min(1.15, Math.max(0.45, tdist));
           const forwardProbe = detectObstacleAhead(
             npc.x,
             npc.z,
@@ -2521,59 +3471,161 @@ export function stepNpcBrain(
             activeSlot !== null &&
             forwardProbe.blocker?.id === activeSlot.benchId;
           const inFrontOfBench = npc.z >= GYM_PROPS.bench.maxZ - 0.08;
+
+          // If roam waypoint sits wedged against a collider and NPC is already close, finish it cleanly
           if (
+            npc.aiState === 'ROAM' &&
             forwardProbe.blocker &&
-            forwardProbe.blocker.id !== 'arena_wall' &&
-            !blockerIsTargetBench &&
-            (forwardProbe.blocker.height ?? 2.0) <= NPC_CONFIG.jumpableHeight &&
-            npc.grounded &&
-            npc.jumpCooldown <= 0 &&
-            forwardProbe.hitDist <= 1.05
+            tdist <= NPC_ROUTINE_TIMING.roamArriveRadiusM + 0.45
           ) {
-            triggerNpcJump(npc);
-          } else if (
-            forwardProbe.blocker &&
-            npc.grounded &&
-            !(blockerIsTargetBench && inFrontOfBench)
-          ) {
-            const probed = probeEscapeDirection(npc, player, obstacles, steerX, steerZ);
-            if (probed.hasExit) {
-              steerX = probed.dirX;
-              steerZ = probed.dirZ;
-            } else if (npc.aiState === 'ROAM') {
-              npc.roamTargetX = null;
-              npc.roamTargetZ = null;
+            npc.roamTargetX = null;
+            npc.roamTargetZ = null;
+            npc.vx = 0;
+            npc.vz = 0;
+            npc.speed = 0;
+            resetSpinTracking(npc);
+            npc.aiState = 'IDLE';
+            npc.routineTimer = 2.4;
+            npc.dwellTimer = NPC_ROUTINE_TIMING.minIdleDwellSec;
+          } else {
+            if (
+              forwardProbe.blocker &&
+              forwardProbe.blocker.id !== 'arena_wall' &&
+              !blockerIsTargetBench &&
+              (forwardProbe.blocker.height ?? 2.0) <= NPC_CONFIG.jumpableHeight &&
+              npc.grounded &&
+              npc.jumpCooldown <= 0 &&
+              forwardProbe.hitDist <= 1.05
+            ) {
+              triggerNpcJump(npc);
+            } else if (
+              forwardProbe.blocker &&
+              npc.grounded &&
+              !(blockerIsTargetBench && inFrontOfBench)
+            ) {
+              if (npc.escapeDirTimer > 0 && npc.steerSideLockTimer > 0) {
+                steerX = npc.escapeDirX;
+                steerZ = npc.escapeDirZ;
+              } else {
+                const steered = pickHystereticSteerDir(npc, player, obstacles, steerX, steerZ);
+                if (steered.hasExit) {
+                  steerX = steered.dirX;
+                  steerZ = steered.dirZ;
+                } else if (npc.aiState === 'ROAM') {
+                  const wp = chooseDifferentRoamWaypoint(
+                    npc.roamTargetX,
+                    npc.roamTargetZ,
+                    npc,
+                    obstacles,
+                    nowSec * 3 + npc.routineCycle
+                  );
+                  npc.roamTargetX = wp.x;
+                  npc.roamTargetZ = wp.z;
+                }
+              }
             }
-          }
 
-          npc.vx = damp(npc.vx, steerX * targetSpeed, 9, safeDt);
-          npc.vz = damp(npc.vz, steerZ * targetSpeed, 9, safeDt);
-          npc.x += npc.vx * safeDt;
-          npc.z += npc.vz * safeDt;
+            const decel = clamp(tdist / 1.45, 0.35, 1.0);
+            npc.vx = damp(npc.vx, steerX * targetSpeed * decel, 9, safeDt);
+            npc.vz = damp(npc.vz, steerZ * targetSpeed * decel, 9, safeDt);
+            npc.x += npc.vx * safeDt;
+            npc.z += npc.vz * safeDt;
 
-          for (let i = 0; i < obstacles.length; i++) {
-            const b = obstacles[i];
-            if (!boxBlocksAtY(b, npc.y)) continue;
-            const res = resolveCircleVsBox(npc.x, npc.z, npc.radius, b);
-            if (res.collided) {
-              npc.x = res.x;
-              npc.z = res.z;
+            let lastBlocker: NpcObstacleBox | null = forwardProbe.blocker;
+            for (let i = 0; i < obstacles.length; i++) {
+              const b = obstacles[i];
+              if (!boxBlocksAtY(b, npc.y)) continue;
+              const res = resolveCircleVsBox(npc.x, npc.z, npc.radius, b);
+              if (res.collided) {
+                npc.x = res.x;
+                npc.z = res.z;
+                lastBlocker = b;
+              }
             }
-          }
-          const maxPos = GYM_PROPS.arenaHalfSize - 1.2;
-          npc.x = clamp(npc.x, -maxPos, maxPos);
-          npc.z = clamp(npc.z, -maxPos, maxPos);
+            const maxPos = GYM_PROPS.arenaHalfSize - 1.2;
+            npc.x = clamp(npc.x, -maxPos, maxPos);
+            npc.z = clamp(npc.z, -maxPos, maxPos);
 
-          npc.speed = Math.hypot(npc.vx, npc.vz);
-          if (npc.speed > 0.12) {
-            const targetYaw = Math.atan2(npc.vx, npc.vz);
-            npc.yaw += shortestAngle(npc.yaw, targetYaw) * Math.min(1, safeDt * 10);
-            if (npc.grounded) {
-              npc.walkPhase += safeDt * (4.6 + npc.speed * 1.15);
+            npc.speed = Math.hypot(npc.vx, npc.vz);
+            if (npc.speed > 0.12 && npc.spinPauseTimer <= 0) {
+              const targetYaw = Math.atan2(npc.vx, npc.vz);
+              npc.yaw = dampYawWithDeadzone(npc.yaw, targetYaw, 10, safeDt);
+              if (npc.grounded) {
+                npc.walkPhase += safeDt * (4.6 + npc.speed * 1.15);
+              }
+            }
+
+            const yawDelta = Math.abs(shortestAngle(prevYaw, npc.yaw));
+            if (checkAndRecoverFromSpin(npc, yawDelta, lastBlocker, obstacles, safeDt)) {
+              if (npc.aiState === 'ROAM') {
+                const wp = chooseDifferentRoamWaypoint(
+                  npc.roamTargetX,
+                  npc.roamTargetZ,
+                  npc,
+                  obstacles,
+                  nowSec * 7 + npc.routineCycle + 1
+                );
+                npc.roamTargetX = wp.x;
+                npc.roamTargetZ = wp.z;
+              }
             }
           }
         }
       }
+    }
+  } else if (npc.aiState === 'WATCH_REACT') {
+    // Pause task, face incident with damped yaw, and optionally step back cautiously if very close
+    const ix = npc.lookAtAlertX - npc.x;
+    const iz = npc.lookAtAlertZ - npc.z;
+    const idist = Math.hypot(ix, iz);
+    if (idist > 0.25) {
+      const targetYaw = Math.atan2(ix, iz);
+      npc.yaw = dampYawWithDeadzone(
+        npc.yaw,
+        targetYaw,
+        7.5,
+        safeDt,
+        NPC_ROUTINE_TIMING.yawDeadzoneRad
+      );
+    }
+    if (idist < 4.2 && idist > 0.05) {
+      const backX = -ix / idist;
+      const backZ = -iz / idist;
+      const stepDist = 0.85 * safeDt;
+      const nextX = npc.x + backX * stepDist;
+      const nextZ = npc.z + backZ * stepDist;
+      const blocked = obstacles.some((b) => {
+        const cx = clamp(nextX, b.minX, b.maxX);
+        const cz = clamp(nextZ, b.minZ, b.maxZ);
+        return Math.hypot(nextX - cx, nextZ - cz) < npc.radius + 0.05;
+      });
+      if (!blocked) {
+        npc.vx = backX * 0.85;
+        npc.vz = backZ * 0.85;
+        npc.x = clamp(nextX, -GYM_PROPS.arenaHalfSize + 1.2, GYM_PROPS.arenaHalfSize - 1.2);
+        npc.z = clamp(nextZ, -GYM_PROPS.arenaHalfSize + 1.2, GYM_PROPS.arenaHalfSize - 1.2);
+        npc.speed = 0.85;
+        npc.walkPhase += 4.2 * safeDt;
+      } else {
+        npc.vx = damp(npc.vx, 0, 14, safeDt);
+        npc.vz = damp(npc.vz, 0, 14, safeDt);
+        npc.speed = Math.hypot(npc.vx, npc.vz);
+      }
+    } else {
+      npc.vx = damp(npc.vx, 0, 14, safeDt);
+      npc.vz = damp(npc.vz, 0, 14, safeDt);
+      npc.speed = Math.hypot(npc.vx, npc.vz);
+      npc.walkPhase = 0;
+    }
+    if (npc.stateTimer <= 0) {
+      npc.aiState = 'IDLE';
+      npc.vx = 0;
+      npc.vz = 0;
+      npc.speed = 0;
+      npc.walkPhase = 0;
+      npc.routineTimer = 1.8;
+      npc.dwellTimer = NPC_ROUTINE_TIMING.minIdleDwellSec;
+      npc.routineCooldown = NPC_ROUTINE_TIMING.stationCooldownSec;
     }
   } else {
     // Non-fleeing states decelerate smoothly and face the player when nearby
@@ -2589,7 +3641,7 @@ export function stepNpcBrain(
 
     if (!player.dead && dist <= NPC_CONFIG.greetRange + 1.5 && dist > 0.05) {
       const targetYaw = Math.atan2(dxToPlayer, dzToPlayer);
-      npc.yaw += shortestAngle(npc.yaw, targetYaw) * Math.min(1, safeDt * 7.5);
+      npc.yaw = dampYawWithDeadzone(npc.yaw, targetYaw, 7.5, safeDt);
     }
 
     // Close dialog automatically if player walks far away
@@ -2656,6 +3708,8 @@ export function stepNpcBrain(
       npc.aiState === 'IDLE' &&
       !npc.dialogOpen &&
       npc.routineTimer <= 0 &&
+      npc.dwellTimer <= 0 &&
+      npc.routineCooldown <= 0 &&
       npc.emotions.fear < 20 &&
       npc.emotions.anger < 35
     ) {
@@ -2668,10 +3722,26 @@ export function stepNpcBrain(
       );
       npc.routinePhase = nextPhase;
       npc.routineCycle += 1;
+      npc.atStation = false;
 
       if (nextPhase === 'REST_BENCH' && hasFreeBench) {
         npc.aiState = 'GO_TO_BENCH';
         npc.routineTimer = 6.0;
+        npc.dwellTimer = NPC_ROUTINE_TIMING.minIdleDwellSec;
+      } else if (nextPhase === 'TRAIN_BAG' && npc.trainBagCooldown <= 0) {
+        npc.activeStationId = BAG_TRAIN_STATION.id;
+        npc.aiState = 'TRAIN_BAG';
+        npc.trainBagStrikesLeft = npc.role === 'GUARD' ? 3 : 2;
+        npc.combatPhase = 'NONE';
+        npc.combatTimer = 0;
+        npc.routineTimer = 8.0;
+        npc.dwellTimer = NPC_ROUTINE_TIMING.minTrainBagDwellSec;
+      } else if (nextPhase === 'OBSERVE_AREA') {
+        const obs = OBSERVE_AREA_STATIONS[npc.routineCycle % OBSERVE_AREA_STATIONS.length];
+        npc.activeStationId = obs.id;
+        npc.aiState = 'OBSERVE_AREA';
+        npc.routineTimer = 4.6;
+        npc.dwellTimer = NPC_ROUTINE_TIMING.minObserveDwellSec;
       } else if (nextPhase === 'WORK') {
         if (npc.role === 'FARMER') {
           const bedIdx = npc.routineCycle % GYM_PROPS.farm.beds.length;
@@ -2682,17 +3752,20 @@ export function stepNpcBrain(
           npc.workBedIndex = bedIdx;
           npc.aiState = isRipe ? 'WORK_HARVEST' : 'WORK_TEND';
           npc.routineTimer = isRipe ? 3.8 : 4.4;
+          npc.dwellTimer = NPC_ROUTINE_TIMING.minWorkDwellSec;
         } else {
           const st = GUARD_PATROL_STATIONS[npc.routineCycle % GUARD_PATROL_STATIONS.length];
           npc.activeStationId = st.id;
           npc.aiState = 'INSPECT_POI';
           npc.routineTimer = 4.2;
+          npc.dwellTimer = NPC_ROUTINE_TIMING.minInspectDwellSec;
         }
       } else if (nextPhase === 'FRESH_AIR') {
         const spot = FRESH_AIR_SPOTS[npc.routineCycle % FRESH_AIR_SPOTS.length];
         npc.activeStationId = spot.id;
         npc.aiState = 'TAKE_BREATHER';
         npc.routineTimer = 4.5;
+        npc.dwellTimer = NPC_ROUTINE_TIMING.minBreatherDwellSec;
       } else if (nextPhase === 'SOCIALIZE' && allNpcs.length > 1) {
         const buddy = allNpcs.find((o) => o.id !== npc.id && o.aiState !== 'KNOCKED_OUT');
         if (buddy) {
@@ -2701,16 +3774,21 @@ export function stepNpcBrain(
         }
         npc.aiState = 'ROAM';
         npc.routineTimer = 5.0;
+        npc.dwellTimer = NPC_ROUTINE_TIMING.minIdleDwellSec;
       } else {
         const poi = INSPECT_POIS[npc.routineCycle % INSPECT_POIS.length];
         npc.activeStationId = poi.id;
         npc.aiState = npc.routineCycle % 2 === 0 ? 'INSPECT_POI' : 'ROAM';
         npc.routineTimer = 5.0;
+        npc.dwellTimer =
+          npc.aiState === 'INSPECT_POI'
+            ? NPC_ROUTINE_TIMING.minInspectDwellSec
+            : NPC_ROUTINE_TIMING.minIdleDwellSec;
       }
     }
   }
 
-  // Keep player/NPC horizontal separation gentle (no overlapping capsules; skip seated NPC)
+  // Keep player/NPC horizontal separation gentle (skip seated or locked-at-station NPCs so they never bounce off)
   if (
     !player.dead &&
     dist > 0.001 &&
@@ -2718,18 +3796,76 @@ export function stepNpcBrain(
     npc.aiState !== 'FLEE' &&
     npc.aiState !== 'SITTING' &&
     npc.aiState !== 'SIT_DOWN' &&
-    npc.aiState !== 'STAND_UP'
+    npc.aiState !== 'STAND_UP' &&
+    !(npc.atStation && isStationRoutineState(npc.aiState))
   ) {
     const push = (npc.radius + GYM_PROPS.characterRadius - dist) * 0.5;
     npc.x -= (dxToPlayer / dist) * push;
     npc.z -= (dzToPlayer / dist) * push;
   }
 
+  // Smooth clamped headLookAt awareness (turns only the head, never the whole torso)
+  let targetLookYaw = 0;
+  let targetLookPitch = 0;
+  const canLookAround =
+    npc.aiState !== 'FIGHT' &&
+    npc.aiState !== 'FLEE' &&
+    npc.aiState !== 'CORNERED' &&
+    npc.aiState !== 'NPC_CHAT' &&
+    npc.aiState !== 'TALK';
+  if (canLookAround) {
+    let lookX: number | null = null;
+    let lookY = npc.y + 1.5;
+    let lookZ: number | null = null;
+    if (npc.lookAtAlertTimer > 0) {
+      lookX = npc.lookAtAlertX;
+      lookZ = npc.lookAtAlertZ;
+    } else if (npc.aiState === 'TRAIN_BAG' && npc.atStation) {
+      lookX = GYM_PROPS.dummy.x;
+      lookY = 1.25;
+      lookZ = GYM_PROPS.dummy.z;
+    } else if (
+      !player.dead &&
+      (dist <= NPC_ROUTINE_TIMING.headLookRangeM ||
+        (player.hitDummyRecent && dist <= NPC_ROUTINE_TIMING.headLookRangeM + 2.2) ||
+        (player.jumping && dist <= NPC_ROUTINE_TIMING.headLookRangeM + 1.6))
+    ) {
+      lookX = player.x;
+      lookY = player.y + (player.crouching ? 1.05 : 1.52);
+      lookZ = player.z;
+    }
+    if (lookX !== null && lookZ !== null) {
+      const ldx = lookX - npc.x;
+      const ldz = lookZ - npc.z;
+      const ldist = Math.hypot(ldx, ldz);
+      if (ldist > 0.35) {
+        const worldYaw = Math.atan2(ldx, ldz);
+        const relYaw = shortestAngle(npc.yaw, worldYaw);
+        if (Math.abs(relYaw) <= 1.95) {
+          targetLookYaw = clamp(
+            relYaw,
+            -NPC_ROUTINE_TIMING.headLookMaxYawRad,
+            NPC_ROUTINE_TIMING.headLookMaxYawRad
+          );
+          const relPitch = -Math.atan2(lookY - (npc.y + 1.52), ldist);
+          targetLookPitch = clamp(
+            relPitch,
+            -NPC_ROUTINE_TIMING.headLookMaxPitchRad,
+            NPC_ROUTINE_TIMING.headLookMaxPitchRad
+          );
+        }
+      }
+    }
+  }
+  npc.headLookYaw = damp(npc.headLookYaw, targetLookYaw, 8.5, safeDt);
+  npc.headLookPitch = damp(npc.headLookPitch, targetLookPitch, 8.5, safeDt);
+
   return {
     lineEmitted,
     trigger: emittedTrigger,
     stateChanged: prevState !== npc.aiState,
     attackHitEvent,
+    bagHitEvent,
   };
 }
 
@@ -3037,6 +4173,32 @@ export function evaluateNpcPose(npc: NpcState, out: GymPose): void {
     out.rightHipZ = -0.08;
     out.rightKneeX = 0.18;
     out.rightFootX = -0.26;
+  } else if (npc.aiState === 'WATCH_REACT') {
+    // Startled / cautious witness posture: leaned slightly back, hands raised near chest, stable stance
+    const breathe = Math.sin(t * 2.8) * 0.025;
+    out.hipsY = -0.028;
+    out.spinePitch = -0.07 + breathe;
+    out.chestPitch = -0.05;
+    out.chestYaw = Math.sin(t * 1.6) * 0.08;
+    out.headPitch = -0.04;
+    out.headYaw = Math.sin(t * 2.1) * 0.12;
+
+    out.leftShoulderX = -0.78 + breathe * 1.5;
+    out.leftShoulderZ = 0.22;
+    out.leftElbowX = -1.22;
+    out.rightShoulderX = -0.72 - breathe * 1.5;
+    out.rightShoulderZ = -0.24;
+    out.rightElbowX = -1.16;
+
+    const stepSway = npc.speed > 0.1 ? Math.sin(npc.walkPhase) * 0.22 : 0;
+    out.leftHipX = -0.06 + stepSway;
+    out.leftHipZ = 0.06;
+    out.leftKneeX = 0.14 + Math.max(0, -stepSway * 0.35);
+    out.leftFootX = -0.08;
+    out.rightHipX = 0.06 - stepSway;
+    out.rightHipZ = -0.06;
+    out.rightKneeX = 0.14 + Math.max(0, stepSway * 0.35);
+    out.rightFootX = -0.18;
   } else if (
     npc.aiState === 'SIT_DOWN' ||
     npc.aiState === 'SITTING' ||
@@ -3081,13 +4243,8 @@ export function evaluateNpcPose(npc: NpcState, out: GymPose): void {
     out.rightShoulderX = -s * 0.38;
     out.rightShoulderZ = -0.15;
     out.rightElbowX = -0.42;
-  } else if (
-    npc.aiState === 'WORK_TEND' ||
-    npc.aiState === 'WORK_HARVEST' ||
-    npc.aiState === 'TAKE_BREATHER' ||
-    npc.aiState === 'INSPECT_POI'
-  ) {
-    if (npc.speed > 0.14) {
+  } else if (isStationRoutineState(npc.aiState)) {
+    if (!npc.atStation && npc.speed > 0.22) {
       // Walking toward station
       const p = npc.walkPhase;
       const s = Math.sin(p);
@@ -3108,61 +4265,156 @@ export function evaluateNpcPose(npc: NpcState, out: GymPose): void {
       out.rightShoulderZ = -0.15;
       out.rightElbowX = -0.42;
     } else if (npc.aiState === 'WORK_TEND') {
-      // Watering / tending raised farm bed with steady rhythmic lean
-      const w = Math.sin(t * 3.4);
-      out.hipsY = -0.08 + w * 0.012;
-      out.spinePitch = 0.34 + w * 0.04;
-      out.chestPitch = 0.16;
-      out.headPitch = 0.26;
+      // Planted tending stance: strictly fixed hipsY and legs on support base; gentle motion only in torso/arms
+      const w = Math.sin(t * 1.9);
+      out.hipsY = -0.08;
+      out.spinePitch = 0.28 + w * 0.028;
+      out.chestPitch = 0.12 + breath * 0.012;
+      out.headPitch = 0.22;
       out.leftHipX = -0.22;
       out.rightHipX = -0.22;
       out.leftKneeX = 0.38;
       out.rightKneeX = 0.38;
       out.leftFootX = -0.16;
       out.rightFootX = -0.16;
-      out.leftShoulderX = -0.78 + w * 0.16;
+      out.leftShoulderX = -0.76 + w * 0.12;
       out.leftShoulderZ = 0.22;
       out.leftElbowX = -0.72;
-      out.rightShoulderX = -0.92 - w * 0.2;
+      out.rightShoulderX = -0.88 - w * 0.14;
       out.rightShoulderZ = -0.18;
       out.rightElbowX = -0.84;
     } else if (npc.aiState === 'WORK_HARVEST') {
-      // Reaching down & lifting ripe crop into chest level
-      const h = Math.sin(t * 2.8);
-      out.hipsY = -0.12 + h * 0.045;
-      out.spinePitch = 0.42 - h * 0.18;
-      out.headPitch = 0.18 - h * 0.12;
-      out.leftHipX = -0.28;
-      out.rightHipX = -0.28;
-      out.leftKneeX = 0.48;
-      out.rightKneeX = 0.48;
-      out.leftFootX = -0.2;
-      out.rightFootX = -0.2;
-      out.leftShoulderX = -0.85 - h * 0.28;
+      // Planted harvest stance: strictly fixed hipsY and legs on support base; gentle motion only in torso/arms
+      const h = Math.sin(t * 1.8);
+      out.hipsY = -0.1;
+      out.spinePitch = 0.34 - h * 0.1;
+      out.chestPitch = 0.08 + breath * 0.012;
+      out.headPitch = 0.16 - h * 0.06;
+      out.leftHipX = -0.26;
+      out.rightHipX = -0.26;
+      out.leftKneeX = 0.44;
+      out.rightKneeX = 0.44;
+      out.leftFootX = -0.18;
+      out.rightFootX = -0.18;
+      out.leftShoulderX = -0.8 - h * 0.22;
       out.leftShoulderZ = 0.18;
-      out.leftElbowX = -0.95;
-      out.rightShoulderX = -0.85 - h * 0.28;
+      out.leftElbowX = -0.9;
+      out.rightShoulderX = -0.8 - h * 0.22;
       out.rightShoulderZ = -0.18;
-      out.rightElbowX = -0.95;
+      out.rightElbowX = -0.9;
     } else if (npc.aiState === 'TAKE_BREATHER') {
-      // Deep fresh-air breath looking gently side to side
-      const slow = Math.sin(t * 1.1);
-      out.hipsY = breath * 0.008;
-      out.spinePitch = -0.05 + breath * 0.02;
-      out.chestPitch = -0.04 + breath * 0.025;
-      out.headYaw = slow * 0.34;
-      out.headPitch = -0.08 + breath * 0.015;
+      // Calm fresh-air breath with steady pelvis/root yaw; gentle head look-around
+      const slow = Math.sin(t * 0.9);
+      out.hipsY = 0;
+      out.spinePitch = -0.03 + breath * 0.014;
+      out.chestPitch = -0.02 + breath * 0.02;
+      out.headYaw = slow * 0.32;
+      out.headPitch = -0.06 + breath * 0.012;
       out.leftShoulderX = 0.06;
       out.leftShoulderZ = 0.22;
-      out.leftElbowX = -0.52;
+      out.leftElbowX = -0.5;
       out.rightShoulderX = 0.06;
       out.rightShoulderZ = -0.22;
-      out.rightElbowX = -0.52;
+      out.rightElbowX = -0.5;
+    } else if (npc.aiState === 'TRAIN_BAG') {
+      // Combat training drill reusing the same punch/kick telegraph & strike poses as FIGHT
+      if (npc.combatPhase === 'TELEGRAPH') {
+        if (npc.attackType === 'KICK') {
+          out.hipsY = -0.05;
+          out.spinePitch = -0.12;
+          out.chestYaw = -0.3;
+          out.leftHipX = -0.16;
+          out.leftKneeX = 0.32;
+          out.leftFootX = -0.16;
+          out.rightHipX = -0.54;
+          out.rightKneeX = 1.3;
+          out.rightFootX = 0.22;
+          out.leftShoulderX = -1.0;
+          out.leftShoulderZ = 0.3;
+          out.leftElbowX = -1.25;
+          out.rightShoulderX = -0.78;
+          out.rightShoulderZ = -0.4;
+          out.rightElbowX = -1.25;
+        } else {
+          out.hipsY = -0.06;
+          out.hipsYaw = -0.22;
+          out.chestYaw = -0.5;
+          out.leftShoulderX = -1.16;
+          out.leftShoulderZ = 0.18;
+          out.leftElbowX = -0.75;
+          out.rightShoulderX = 0.42;
+          out.rightShoulderZ = -0.32;
+          out.rightElbowX = -1.5;
+        }
+      } else if (npc.combatPhase === 'NPC_ATTACK') {
+        if (npc.attackType === 'KICK') {
+          out.hipsY = -0.03;
+          out.spinePitch = -0.18;
+          out.chestYaw = 0.28;
+          out.leftHipX = -0.08;
+          out.leftKneeX = 0.18;
+          out.leftFootX = -0.1;
+          out.rightHipX = -1.48;
+          out.rightKneeX = 0.12;
+          out.rightFootX = 0.38;
+          out.leftShoulderX = -0.62;
+          out.leftShoulderZ = 0.38;
+          out.leftElbowX = -1.2;
+          out.rightShoulderX = 0.2;
+          out.rightShoulderZ = -0.4;
+          out.rightElbowX = -1.0;
+        } else {
+          out.hipsY = -0.055;
+          out.hipsYaw = 0.22;
+          out.spinePitch = 0.16;
+          out.chestYaw = 0.5;
+          out.rightShoulderX = -1.54;
+          out.rightShoulderZ = -0.06;
+          out.rightElbowX = -0.12;
+          out.leftShoulderX = -0.78;
+          out.leftShoulderZ = 0.26;
+          out.leftElbowX = -1.48;
+        }
+      } else {
+        // Boxing guard rhythm between bag strikes
+        const bob = Math.sin(t * 6.5) * 0.012;
+        out.hipsY = -0.05 + bob;
+        out.spinePitch = 0.12;
+        out.leftShoulderX = -1.08;
+        out.leftShoulderZ = 0.22;
+        out.leftElbowX = -1.44;
+        out.rightShoulderX = -0.98;
+        out.rightShoulderZ = -0.22;
+        out.rightElbowX = -1.42;
+        out.leftHipX = -0.18;
+        out.leftKneeX = 0.34;
+        out.leftFootX = -0.16;
+        out.rightHipX = 0.12;
+        out.rightKneeX = 0.3;
+        out.rightFootX = -0.24;
+      }
+    } else if (npc.aiState === 'OBSERVE_AREA') {
+      // Overlook stance with subtle stretch, breathing & calm weight-shift micro-gestures
+      const slow = Math.sin(t * 0.85);
+      const stretch = Math.max(0, Math.sin(t * 0.55));
+      out.hipsY = 0;
+      out.spineRoll = slow * 0.025;
+      out.spinePitch = -0.04 * stretch + breath * 0.014;
+      out.chestPitch = -0.05 * stretch + breath * 0.018;
+      out.headYaw = slow * 0.38;
+      out.headPitch = -0.06 + Math.sin(t * 0.5) * 0.04;
+      out.leftShoulderX = -0.1 - stretch * 0.48;
+      out.leftShoulderZ = 0.24 + stretch * 0.18;
+      out.leftElbowX = -0.58;
+      out.rightShoulderX = -0.08 - stretch * 0.42;
+      out.rightShoulderZ = -0.24 - stretch * 0.18;
+      out.rightElbowX = -0.54;
     } else {
-      // INSPECT_POI: curious leaning posture with right hand near chin
-      out.spinePitch = 0.08;
+      // INSPECT_POI: steady stance with curious leaning posture & gentle head scan
+      out.hipsY = 0;
+      out.spinePitch = 0.08 + breath * 0.01;
       out.headPitch = 0.08;
-      out.headYaw = Math.sin(t * 1.4) * 0.22;
+      out.headYaw = Math.sin(t * 1.1) * 0.2;
       out.leftShoulderX = -0.12;
       out.leftShoulderZ = 0.2;
       out.leftElbowX = -0.45;
@@ -3193,18 +4445,74 @@ export function evaluateNpcPose(npc: NpcState, out: GymPose): void {
     out.leftShoulderX = 0.06;
     out.leftShoulderZ = 0.16;
     out.leftElbowX = -0.28;
-  } else {
-    // Calm IDLE breathing + subtle weight sway
-    const sway = Math.sin(t * 1.15);
-    out.hipsX = sway * 0.012;
+  } else if (npc.role === 'MARINE_RECRUITER') {
+    if (npc.questHitCooldownTimer > 0) {
+      // Brief defensive guard cover pose (never attacks/flees)
+      out.hipsY = -0.04;
+      out.spinePitch = 0.08;
+      out.chestPitch = 0.06;
+      out.headPitch = 0.1;
+      out.leftShoulderX = -1.15;
+      out.leftShoulderZ = 0.34;
+      out.leftElbowX = -1.42;
+      out.rightShoulderX = -1.15;
+      out.rightShoulderZ = -0.34;
+      out.rightElbowX = -1.42;
+    } else {
+      // Crisp naval officer stance with gentle breathing and subtle right-hand welcoming gesture
+      const sway = Math.sin(t * 1.9);
+      out.hipsY = 0;
+      out.spinePitch = -0.025;
+      out.chestPitch = -0.02 + breath * 0.014;
+      out.headPitch = -0.03 + breath * 0.008;
+      out.leftShoulderX = 0.05;
+      out.leftShoulderZ = 0.16;
+      out.leftElbowX = -0.45;
+      out.rightShoulderX = -0.22 + sway * 0.06;
+      out.rightShoulderZ = -0.2;
+      out.rightElbowX = -0.82 + sway * 0.08;
+    }
+  } else if (npc.role === 'QUEST_GIVER') {
+    // Calm welcoming posture with gentle inviting right-hand gesture and steady stance
+    const wave = Math.sin(t * 2.2);
+    out.hipsY = 0;
     out.chestPitch = breath * 0.018;
-    out.headPitch = -breath * 0.012;
+    out.spineRoll = wave * 0.018;
+    out.headPitch = -0.02 + breath * 0.012;
+    out.leftShoulderX = -0.14;
+    out.leftShoulderZ = 0.2;
+    out.leftElbowX = -0.58;
+    out.rightShoulderX = -0.52 + wave * 0.12;
+    out.rightShoulderZ = -0.26;
+    out.rightElbowX = -1.05 + wave * 0.14;
+  } else {
+    // Calm IDLE breathing (steady pelvis, zero micro-sway fighting foot clamp)
+    out.hipsY = 0;
+    out.chestPitch = breath * 0.016;
+    out.headPitch = -breath * 0.01;
     out.leftShoulderX = 0.04;
     out.leftShoulderZ = 0.15;
     out.leftElbowX = -0.2;
     out.rightShoulderX = 0.04;
     out.rightShoulderZ = -0.15;
     out.rightElbowX = -0.2;
+  }
+
+  // Smooth clamped headLookAt overlay (head only; never rotates the torso)
+  if (
+    recoil <= 0 &&
+    (Math.abs(npc.headLookYaw) > 0.002 || Math.abs(npc.headLookPitch) > 0.002)
+  ) {
+    out.headYaw = clamp(
+      out.headYaw + npc.headLookYaw,
+      -NPC_ROUTINE_TIMING.headLookMaxYawRad,
+      NPC_ROUTINE_TIMING.headLookMaxYawRad
+    );
+    out.headPitch = clamp(
+      out.headPitch + npc.headLookPitch,
+      -NPC_ROUTINE_TIMING.headLookMaxPitchRad,
+      NPC_ROUTINE_TIMING.headLookMaxPitchRad
+    );
   }
 
   // Hit recoil overlay
@@ -3268,7 +4576,10 @@ export function loadNpcState(storageKey = NPC_STORAGE_KEY): NpcState {
       'WORK_HARVEST',
       'TAKE_BREATHER',
       'INSPECT_POI',
+      'TRAIN_BAG',
+      'OBSERVE_AREA',
       'WARN',
+      'WATCH_REACT',
       'FIGHT',
       'FLEE',
       'CORNERED',
@@ -3292,6 +4603,13 @@ export function loadNpcState(storageKey = NPC_STORAGE_KEY): NpcState {
       hp: aiState === 'KNOCKED_OUT' ? 0 : hp,
       aiState: hp <= 0 ? 'KNOCKED_OUT' : aiState === 'TALK' ? 'IDLE' : aiState,
       behaviorMode,
+      combatStance:
+        hp > 0 && (aiState === 'FIGHT' || aiState === 'FLEE') ? aiState : 'NONE',
+      combatLocked: hp > 0 && (aiState === 'FIGHT' || aiState === 'FLEE'),
+      combatReleaseTimer:
+        hp > 0 && (aiState === 'FIGHT' || aiState === 'FLEE')
+          ? NPC_CONFIG.combatStanceReleaseSec
+          : 0,
       combatPhase: 'NONE',
       combatTimer: 0,
       attackDidHit: false,
@@ -3412,9 +4730,11 @@ export function loadNpcsState(storageKey = NPCS_STORAGE_KEY): NpcState[] {
     const parsed = JSON.parse(raw) as Partial<PersistedNpcRecord>[];
     if (!Array.isArray(parsed) || parsed.length === 0) return defaults;
     const validModes: NpcBehaviorMode[] = ['AUTO', 'HUIDA', 'PELEA'];
-    const validRoles: NpcRole[] = ['GUARD', 'CITIZEN', 'FARMER'];
+    const validRoles: NpcRole[] = ['GUARD', 'CITIZEN', 'FARMER', 'QUEST_GIVER', 'MARINE_RECRUITER'];
     const validPhases: NpcRoutinePhase[] = [
       'WORK',
+      'TRAIN_BAG',
+      'OBSERVE_AREA',
       'ROAM',
       'REST_BENCH',
       'FRESH_AIR',
@@ -3436,6 +4756,18 @@ export function loadNpcsState(storageKey = NPCS_STORAGE_KEY): NpcState[] {
       const maxHp = Number.isFinite(p.maxHp) ? Math.max(10, Number(p.maxHp)) : fresh.maxHp;
       const hp = Number.isFinite(p.hp) ? clamp(Number(p.hp), 0, maxHp) : fresh.hp;
       const dead = hp <= 0 || p.aiState === 'KNOCKED_OUT';
+      const rawX = Number.isFinite(p.x)
+        ? clamp(Number(p.x), -GYM_PROPS.arenaHalfSize + 1.5, GYM_PROPS.arenaHalfSize - 1.5)
+        : fresh.x;
+      const rawZ = Number.isFinite(p.z)
+        ? clamp(Number(p.z), -GYM_PROPS.arenaHalfSize + 1.5, GYM_PROPS.arenaHalfSize - 1.5)
+        : fresh.z;
+      const inLegacyFarmAlley =
+        fresh.role === 'FARMER' &&
+        rawX > GYM_PROPS.farm.beds[0].minX - 0.5 &&
+        rawX < GYM_PROPS.farm.beds[1].maxX + 0.5 &&
+        rawZ > GYM_PROPS.farm.fences[0].minZ - 0.5 &&
+        rawZ < GYM_PROPS.farm.beds[0].maxZ + 0.3;
       return {
         ...fresh,
         role,
@@ -3459,6 +4791,15 @@ export function loadNpcsState(storageKey = NPCS_STORAGE_KEY): NpcState[] {
             ? p.aiState
             : fresh.aiState,
         behaviorMode: mode,
+        combatStance:
+          !dead && (p.aiState === 'FIGHT' || p.aiState === 'FLEE')
+            ? p.aiState
+            : 'NONE',
+        combatLocked: !dead && (p.aiState === 'FIGHT' || p.aiState === 'FLEE'),
+        combatReleaseTimer:
+          !dead && (p.aiState === 'FIGHT' || p.aiState === 'FLEE')
+            ? NPC_CONFIG.combatStanceReleaseSec
+            : 0,
         knockoutProgress: dead ? 1 : 0,
         emotions: {
           fear: Number.isFinite(p.emotions?.fear) ? clamp100(Number(p.emotions?.fear)) : 0,
@@ -3477,13 +4818,13 @@ export function loadNpcsState(storageKey = NPCS_STORAGE_KEY): NpcState[] {
             ? clamp100(Number(p.memory?.grudgeLevel))
             : 0,
         },
-        x: Number.isFinite(p.x)
-          ? clamp(Number(p.x), -GYM_PROPS.arenaHalfSize + 1.5, GYM_PROPS.arenaHalfSize - 1.5)
-          : fresh.x,
-        z: Number.isFinite(p.z)
-          ? clamp(Number(p.z), -GYM_PROPS.arenaHalfSize + 1.5, GYM_PROPS.arenaHalfSize - 1.5)
-          : fresh.z,
-        yaw: Number.isFinite(p.yaw) ? Number(p.yaw) : fresh.yaw,
+        x: inLegacyFarmAlley ? fresh.x : rawX,
+        z: inLegacyFarmAlley ? fresh.z : rawZ,
+        yaw: inLegacyFarmAlley
+          ? fresh.yaw
+          : Number.isFinite(p.yaw)
+            ? Number(p.yaw)
+            : fresh.yaw,
       };
     });
   } catch {

@@ -227,6 +227,10 @@ export interface GymCharacterState {
   // Health, progressive fall-height/damage tracking, continuous landing severity & lethal FALL_DEATH
   hp: number;
   maxHp: number;
+  stamina: number;
+  maxStamina: number;
+  staminaRegenDelay: number;
+  staminaExhausted: boolean;
   armorOrReduction?: number; // optional future mitigation fraction in [0, 1]
   dead: boolean;
   deathTimer: number; // counts down from FALL_CONFIG.deathDuration -> 0
@@ -662,7 +666,34 @@ export const GYM_PROPS = {
       get minZ() { return this.z - this.depth / 2; },
       get maxZ() { return this.z + this.depth / 2; },
     },
-    restSpot: { x: -6.2, z: 4.85, yaw: 0 },
+    // Single source of truth for rendered low farm fences & solid player/NPC AABB colliders
+    fences: [
+      {
+        id: 'farm_fence_north',
+        x: -6.2,
+        z: 1.35,
+        width: 3.66,
+        depth: 0.14,
+        height: 0.58,
+        get minX() { return this.x - this.width / 2; },
+        get maxX() { return this.x + this.width / 2; },
+        get minZ() { return this.z - this.depth / 2; },
+        get maxZ() { return this.z + this.depth / 2; },
+      },
+      {
+        id: 'farm_fence_west',
+        x: -7.95,
+        z: 2.9,
+        width: 0.14,
+        depth: 3.2,
+        height: 0.58,
+        get minX() { return this.x - this.width / 2; },
+        get maxX() { return this.x + this.width / 2; },
+        get minZ() { return this.z - this.depth / 2; },
+        get maxZ() { return this.z + this.depth / 2; },
+      },
+    ],
+    restSpot: { x: -6.2, z: 5.35, yaw: Math.PI },
   },
 } as const;
 
@@ -907,6 +938,38 @@ export const GYM_PHYSICS = {
   crouchHeight: 1.15,
   slideHeight: 0.72,
 } as const;
+
+export const STAMINA_CONFIG = {
+  maxStamina: 100,
+  sprintDrainPerSec: 11,
+  jumpCost: 5,
+  slideCost: 14,
+  punchCost: 6,
+  kickCost: 9,
+  regenDelaySec: 0.7,
+  regenIdlePerSec: 20,
+  regenCrouchPerSec: 20,
+  regenWalkPerSec: 12,
+  exhaustRecoverRatio: 0.2,
+} as const;
+
+export function canAffordAttackStamina(
+  sim: GymCharacterState,
+  mode: AttackMode
+): boolean {
+  const cost = mode === 'KICK' ? STAMINA_CONFIG.kickCost : STAMINA_CONFIG.punchCost;
+  return !sim.staminaExhausted && sim.stamina >= cost;
+}
+
+function spendStamina(sim: GymCharacterState, amount: number): void {
+  if (amount <= 0) return;
+  sim.stamina = Math.max(0, sim.stamina - amount);
+  sim.staminaRegenDelay = STAMINA_CONFIG.regenDelaySec;
+  if (sim.stamina <= 0) {
+    sim.stamina = 0;
+    sim.staminaExhausted = true;
+  }
+}
 
 export const TURN_CONFIG = {
   minSpeed: 1.4,
@@ -2236,6 +2299,10 @@ export function createInitialGymCharacter(): GymCharacterState {
     isTurning: false,
     hp: FALL_CONFIG.maxHp,
     maxHp: FALL_CONFIG.maxHp,
+    stamina: STAMINA_CONFIG.maxStamina,
+    maxStamina: STAMINA_CONFIG.maxStamina,
+    staminaRegenDelay: 0,
+    staminaExhausted: false,
     armorOrReduction: 0,
     dead: false,
     deathTimer: 0,
@@ -2710,6 +2777,7 @@ function startPunchStep(
   sim.kickComboWindow = 0;
   sim.attackPhase = 'windup';
   sim.state = 'PUNCH';
+  spendStamina(sim, STAMINA_CONFIG.punchCost);
 }
 
 function startKickStep(
@@ -2737,6 +2805,7 @@ function startKickStep(
   sim.kickComboWindow = 0;
   sim.attackPhase = 'windup';
   sim.state = 'KICK';
+  spendStamina(sim, STAMINA_CONFIG.kickCost);
 }
 
 export function requestGymAttack(
@@ -2752,7 +2821,8 @@ export function requestGymAttack(
     sim.ladderCresting ||
     !sim.grounded ||
     sim.ledgeActive ||
-    sim.ledgeClimbing
+    sim.ledgeClimbing ||
+    !canAffordAttackStamina(sim, mode)
   ) {
     return false;
   }
@@ -3042,8 +3112,10 @@ export function stepGymCharacter(
       sim.grounded = true;
       sim.jumpPhase = 'none';
       const inMag = Math.min(1, Math.hypot(input.moveX, input.moveY));
+      const canSprintLedge = !sim.staminaExhausted && sim.stamina > 0;
+      const sprintAfterLedge = input.sprint && canSprintLedge;
       if (inMag > 0.15) {
-        const targetSpd = input.sprint ? GYM_PHYSICS.sprintSpeed : GYM_PHYSICS.jogSpeed;
+        const targetSpd = sprintAfterLedge ? GYM_PHYSICS.sprintSpeed : GYM_PHYSICS.jogSpeed;
         const fwdX = -Math.sin(input.cameraYaw);
         const fwdZ = -Math.cos(input.cameraYaw);
         const rightX = Math.cos(input.cameraYaw);
@@ -3052,7 +3124,7 @@ export function stepGymCharacter(
         sim.vz = (fwdZ * input.moveY + rightZ * input.moveX) * targetSpd * 0.55;
         sim.horizontalSpeed = Math.hypot(sim.vx, sim.vz);
         sim.speedNorm = Math.min(1, sim.horizontalSpeed / GYM_PHYSICS.sprintSpeed);
-        sim.state = input.sprint ? 'SPRINT' : 'JOG';
+        sim.state = sprintAfterLedge ? 'SPRINT' : 'JOG';
       } else {
         sim.state = 'IDLE';
       }
@@ -3122,14 +3194,20 @@ export function stepGymCharacter(
       }
     }
 
-    // Responsive combo cancel right after impact hold when next hit is queued
+    // Responsive combo cancel right after impact hold when next hit is queued (never jam if low stamina)
     if (sim.punchQueued && p >= 0.72) {
-      if (isKick) {
-        const nextStep = (sim.kickComboStep + 1) % KICK_COMBO_SEQUENCE.length;
-        startKickStep(sim, nextStep, sim.kickQueuedMove ?? undefined);
+      const nextMode: AttackMode = isKick ? 'KICK' : 'PUNCH';
+      if (canAffordAttackStamina(sim, nextMode)) {
+        if (isKick) {
+          const nextStep = (sim.kickComboStep + 1) % KICK_COMBO_SEQUENCE.length;
+          startKickStep(sim, nextStep, sim.kickQueuedMove ?? undefined);
+        } else {
+          const nextStep = (sim.punchComboStep + 1) % PUNCH_COMBO_SEQUENCE.length;
+          startPunchStep(sim, nextStep, 'PUNCH');
+        }
       } else {
-        const nextStep = (sim.punchComboStep + 1) % PUNCH_COMBO_SEQUENCE.length;
-        startPunchStep(sim, nextStep, 'PUNCH');
+        sim.punchQueued = false;
+        sim.kickQueuedMove = null;
       }
     } else if (sim.punchTimer <= 0) {
       sim.attackPhase = 'NONE';
@@ -3183,8 +3261,9 @@ export function stepGymCharacter(
   // === CROUCH / CROUCH_WALK (4-WAY) / CROUCH_EXIT / SLIDE / SLIDE_EXIT TRANSITIONS ===
   const canStand = hasOverheadClearance(sim, ceilings);
   const preSpeed = Math.hypot(sim.vx, sim.vz);
+  const effectiveSprint = input.sprint && !sim.staminaExhausted && sim.stamina > 0;
   const isSprintingNow =
-    input.sprint ||
+    effectiveSprint ||
     sim.state === 'SPRINT' ||
     sim.state === 'SPRINT_TURN' ||
     preSpeed >= GYM_PHYSICS.slideMinSpeed;
@@ -3207,11 +3286,14 @@ export function stepGymCharacter(
     if (
       input.crouchJustPressed &&
       isSprintingNow &&
+      !sim.staminaExhausted &&
+      sim.stamina > 0 &&
       !isHardLandSlideLock &&
       sim.slideCooldown <= 0 &&
       preSpeed > 2.0
     ) {
       // Enter SLIDE with locked forward vector & initial speed impulse
+      spendStamina(sim, STAMINA_CONFIG.slideCost);
       const dirLen = preSpeed > 1e-4 ? preSpeed : 0;
       sim.slideDirX = dirLen > 0 ? sim.vx / dirLen : Math.sin(sim.yaw);
       sim.slideDirZ = dirLen > 0 ? sim.vz / dirLen : Math.cos(sim.yaw);
@@ -3344,7 +3426,7 @@ export function stepGymCharacter(
 
   const maxSpeed = sim.crouching
     ? activeCrouchMaxSpeed
-    : input.sprint
+    : effectiveSprint
       ? GYM_PHYSICS.sprintSpeed
       : GYM_PHYSICS.jogSpeed;
   const punchSpeedFactor = sim.punchTimer > 0 ? 0.18 : 1.0;
@@ -3537,11 +3619,14 @@ export function stepGymCharacter(
   if (
     sim.grounded &&
     !isStaggerLocked &&
+    !sim.staminaExhausted &&
+    sim.stamina > 0 &&
     sim.jumpCooldown <= 0 &&
     sim.jumpBufferTimer > 0 &&
     sim.punchTimer <= 0 &&
     canStand
   ) {
+    spendStamina(sim, STAMINA_CONFIG.jumpCost);
     if (sim.slideTimer > 0 || sim.slideExitTimer > 0) {
       sim.slideTimer = 0;
       sim.slideExitTimer = 0;
@@ -3679,6 +3764,64 @@ export function stepGymCharacter(
     const nz = dDist > 1e-4 ? ddz / dDist : 1;
     sim.x = dm.x + nx * minDummyDist;
     sim.z = dm.z + nz * minDummyDist;
+  }
+
+  // Farm zone solid AABB collision (beds + crops, harvest crate, low perimeter fences)
+  const farmR = GYM_PROPS.characterRadius;
+  const farmBoxes = [
+    ...GYM_PROPS.farm.beds.map((b) => ({
+      minX: b.minX,
+      maxX: b.maxX,
+      minZ: b.minZ,
+      maxZ: b.maxZ,
+      blockTopY: b.height + 0.48,
+    })),
+    {
+      minX: GYM_PROPS.farm.crate.minX,
+      maxX: GYM_PROPS.farm.crate.maxX,
+      minZ: GYM_PROPS.farm.crate.minZ,
+      maxZ: GYM_PROPS.farm.crate.maxZ,
+      blockTopY: GYM_PROPS.farm.crate.height + 0.2,
+    },
+    ...GYM_PROPS.farm.fences.map((f) => ({
+      minX: f.minX,
+      maxX: f.maxX,
+      minZ: f.minZ,
+      maxZ: f.maxZ,
+      blockTopY: f.height + 0.2,
+    })),
+  ];
+  for (let fi = 0; fi < farmBoxes.length; fi++) {
+    const fb = farmBoxes[fi];
+    if (sim.y >= fb.blockTopY) continue;
+    const cx = Math.max(fb.minX, Math.min(sim.x, fb.maxX));
+    const cz = Math.max(fb.minZ, Math.min(sim.z, fb.maxZ));
+    const dx = sim.x - cx;
+    const dz = sim.z - cz;
+    const distSq = dx * dx + dz * dz;
+    if (distSq >= farmR * farmR) continue;
+    if (distSq > 1e-6) {
+      const dist = Math.sqrt(distSq);
+      const nx = dx / dist;
+      const nz = dz / dist;
+      sim.x += nx * (farmR - dist);
+      sim.z += nz * (farmR - dist);
+      const vn = sim.vx * nx + sim.vz * nz;
+      if (vn < 0) {
+        sim.vx -= vn * nx;
+        sim.vz -= vn * nz;
+      }
+    } else {
+      const penLeft = Math.abs(sim.x - fb.minX);
+      const penRight = Math.abs(fb.maxX - sim.x);
+      const penMinZ = Math.abs(sim.z - fb.minZ);
+      const penMaxZ = Math.abs(fb.maxZ - sim.z);
+      const minPen = Math.min(penLeft, penRight, penMinZ, penMaxZ);
+      if (minPen === penMaxZ) { sim.z = fb.maxZ + farmR; sim.vz = Math.max(0, sim.vz); }
+      else if (minPen === penMinZ) { sim.z = fb.minZ - farmR; sim.vz = Math.min(0, sim.vz); }
+      else if (minPen === penRight) { sim.x = fb.maxX + farmR; sim.vx = Math.max(0, sim.vx); }
+      else { sim.x = fb.minX - farmR; sim.vx = Math.min(0, sim.vx); }
+    }
   }
 
   // Elevated platform authoritative collision (legacy ladder platform + 3 fall-test height platforms)
@@ -4276,7 +4419,7 @@ export function stepGymCharacter(
       sim.crouchDirLabel = 'CROUCH_IDLE';
     }
   } else if (sim.horizontalSpeed > 0.22) {
-    const isSprintSpeed = input.sprint || sim.horizontalSpeed > GYM_PHYSICS.jogSpeed + 1.0;
+    const isSprintSpeed = effectiveSprint || sim.horizontalSpeed > GYM_PHYSICS.jogSpeed + 1.0;
     if (sim.isTurning && sim.horizontalSpeed >= TURN_CONFIG.minSpeed) {
       sim.state = isSprintSpeed ? 'SPRINT_TURN' : 'JOG_TURN';
     } else {
@@ -4284,6 +4427,37 @@ export function stepGymCharacter(
     }
   } else {
     sim.state = 'IDLE';
+  }
+
+  // === STAMINA: drain during SPRINT, regen after regenDelay in IDLE/CROUCH/WALK ===
+  const drainingSprint =
+    sim.grounded &&
+    !sim.crouching &&
+    sim.slideTimer <= 0 &&
+    !sim.ladderActive &&
+    !sim.ledgeActive &&
+    !sim.ledgeClimbing &&
+    effectiveSprint &&
+    effMag > 0.08 &&
+    sim.horizontalSpeed > 1.2 &&
+    sim.punchTimer <= 0;
+  if (drainingSprint) {
+    spendStamina(sim, STAMINA_CONFIG.sprintDrainPerSec * dt);
+  } else if (sim.staminaRegenDelay > 0) {
+    sim.staminaRegenDelay = Math.max(0, sim.staminaRegenDelay - dt);
+  } else if (sim.grounded && sim.slideTimer <= 0 && sim.stamina < sim.maxStamina) {
+    const regenRate = sim.crouching
+      ? STAMINA_CONFIG.regenCrouchPerSec
+      : sim.horizontalSpeed <= 0.22
+        ? STAMINA_CONFIG.regenIdlePerSec
+        : STAMINA_CONFIG.regenWalkPerSec;
+    sim.stamina = Math.min(sim.maxStamina, sim.stamina + regenRate * dt);
+    if (
+      sim.staminaExhausted &&
+      sim.stamina >= sim.maxStamina * STAMINA_CONFIG.exhaustRecoverRatio
+    ) {
+      sim.staminaExhausted = false;
+    }
   }
 
   // Keep foot plant state cleanly synced (no rigid slow-walk anchor drag in JOG/SPRINT)

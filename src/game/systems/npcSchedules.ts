@@ -1,9 +1,11 @@
 import { GYM_PROPS } from './gymKinematics';
 
-export type NpcRole = 'GUARD' | 'CITIZEN' | 'FARMER';
+export type NpcRole = 'GUARD' | 'CITIZEN' | 'FARMER' | 'QUEST_GIVER' | 'MARINE_RECRUITER';
 
 export type NpcRoutinePhase =
   | 'WORK'
+  | 'TRAIN_BAG'
+  | 'OBSERVE_AREA'
   | 'ROAM'
   | 'REST_BENCH'
   | 'FRESH_AIR'
@@ -44,30 +46,80 @@ export const ROLE_LABELS: Record<NpcRole, string> = {
   GUARD: 'GUARD',
   CITIZEN: 'CITIZEN',
   FARMER: 'FARMER',
+  QUEST_GIVER: 'QUEST_GIVER',
+  MARINE_RECRUITER: 'MARINE_RECRUITER',
 };
 
+/** Fixed open-plaza anchor for the protected QUEST_GIVER NPC (short micro-roam radius <= 1.5m). */
+export const QUEST_GIVER_ANCHOR = {
+  x: -0.25,
+  z: -2.95,
+  yaw: 0,
+  maxRadiusM: 1.05,
+} as const;
+
+/** Fixed clear plaza anchor for the protected MARINE_RECRUITER NPC (micro-roam <= 1.5m). */
+export const MARINE_RECRUITER_ANCHOR = {
+  x: 3.9,
+  z: -0.35,
+  yaw: -0.65,
+  maxRadiusM: 0.75,
+} as const;
+
+/** Centralized hysteresis, minimum dwell, anti-spin, head-look, and cooldown thresholds for NPC routines. */
+export const NPC_ROUTINE_TIMING = {
+  minWorkDwellSec: 3.2,
+  minBreatherDwellSec: 3.0,
+  minInspectDwellSec: 2.8,
+  minObserveDwellSec: 3.2,
+  minTrainBagDwellSec: 3.4,
+  minSitDwellSec: 4.5,
+  minChatDwellSec: 2.5,
+  minIdleDwellSec: 1.2,
+  stationCooldownSec: 2.2,
+  workStandOffsetM: 0.9,
+  workArriveRadiusM: 0.6,
+  stationArriveDistM: 0.62,
+  roamArriveRadiusM: 0.65,
+  benchArriveRadiusM: 0.58,
+  stationLeaveDistM: 0.88,
+  steerSideLockSec: 1.25,
+  spinWindowSec: 0.8,
+  spinMinYawAccumRad: 2.2,
+  spinMaxMoveM: 0.15,
+  spinPauseSec: 0.32,
+  headLookRangeM: 6.2,
+  headLookMaxYawRad: 0.95,
+  headLookMaxPitchRad: 0.42,
+  yawDeadzoneRad: 0.02,
+  soleClampDeadzoneM: 0.003,
+  seatPelvisOffsetM: 0.02,
+  standingPelvisY: 0.94,
+} as const;
+
+// Exterior farm workAnchors kept 0.85-0.90m outside bed/fence colliders, facing straight toward crops
 export const FARM_WORK_STATIONS: readonly RoutineStation[] = [
   {
     id: 'farm_tend_0',
-    x: -6.2,
-    z: 3.15,
-    yaw: -Math.PI / 2,
+    x: GYM_PROPS.farm.beds[0].x,
+    z: GYM_PROPS.farm.beds[0].maxZ + 0.85,
+    yaw: Math.PI, // facing -Z into Cantero Oeste
     label: 'Cantero Oeste',
     bedIndex: 0,
   },
   {
     id: 'farm_tend_1',
-    x: -6.2,
-    z: 3.15,
-    yaw: Math.PI / 2,
+    x: GYM_PROPS.farm.beds[1].maxX + NPC_ROUTINE_TIMING.workStandOffsetM,
+    z: GYM_PROPS.farm.beds[1].z,
+    yaw: -Math.PI / 2, // facing -X into Cantero Este
     label: 'Cantero Este',
     bedIndex: 1,
   },
   {
     id: 'farm_crate_drop',
-    x: -6.2,
-    z: 2.38,
-    yaw: Math.PI,
+    x: GYM_PROPS.farm.beds[1].x,
+    z: GYM_PROPS.farm.beds[1].maxZ + 0.85,
+    yaw: Math.PI, // facing -Z toward Cantero Este / Caja
     label: 'Caja Cosecha',
   },
 ];
@@ -79,16 +131,38 @@ export const GUARD_PATROL_STATIONS: readonly RoutineStation[] = [
 ];
 
 export const FRESH_AIR_SPOTS: readonly RoutineStation[] = [
-  { id: 'air_farm', x: GYM_PROPS.farm.restSpot.x, z: GYM_PROPS.farm.restSpot.z, yaw: 0.2, label: 'Mirador Granja' },
+  { id: 'air_farm', x: GYM_PROPS.farm.restSpot.x, z: GYM_PROPS.farm.restSpot.z, yaw: Math.PI, label: 'Mirador Granja' },
   { id: 'air_south', x: 0.2, z: 5.2, yaw: Math.PI, label: 'Zona Despejada' },
   { id: 'air_east', x: 4.8, z: 4.3, yaw: -0.6, label: 'Borde Este' },
+];
+
+// Real reach stance beside the punching bag (~1.13m from bag center, outside dummy+npc radii)
+export const BAG_TRAIN_STATION: RoutineStation = {
+  id: 'train_bag_0',
+  x: GYM_PROPS.dummy.x + 0.92,
+  z: GYM_PROPS.dummy.z + 0.65,
+  yaw: Math.atan2(-0.92, -0.65),
+  label: 'Saco Boxeo',
+};
+
+// Clear overlook points near stairs & low/mid platform for stretch/breath/weight-shift idles
+export const OBSERVE_AREA_STATIONS: readonly RoutineStation[] = [
+  { id: 'observe_stairs', x: 5.05, z: -0.25, yaw: 0.35, label: 'Mirador Escaleras' },
+  { id: 'observe_platform', x: 1.15, z: 1.05, yaw: 2.55, label: 'Mirador Bloque' },
+  { id: 'observe_center', x: -0.45, z: 4.85, yaw: Math.PI, label: 'Mirador Central' },
 ];
 
 export const INSPECT_POIS: readonly RoutineStation[] = [
   { id: 'poi_dummy', x: -1.9, z: -1.95, yaw: -2.35, label: 'Saco' },
   { id: 'poi_block', x: 1.0, z: 0.95, yaw: Math.PI, label: 'Bloque Medio' },
   { id: 'poi_platform', x: 2.9, z: -1.05, yaw: Math.PI, label: 'Plataforma' },
-  { id: 'poi_farm', x: -4.15, z: 3.1, yaw: -Math.PI / 2, label: 'Huerto' },
+  {
+    id: 'poi_farm',
+    x: GYM_PROPS.farm.beds[1].maxX + 1.0,
+    z: GYM_PROPS.farm.beds[1].z,
+    yaw: -Math.PI / 2,
+    label: 'Huerto',
+  },
 ];
 
 export const FARMER_CHAT_LINES: readonly [string, string, string] = [
@@ -152,10 +226,14 @@ export function stepNpcNeeds(
     needs.social = clamp100(needs.social + 15.0 * safeDt);
     needs.boredom = clamp100(needs.boredom - 5.5 * safeDt);
     needs.energy = clamp100(needs.energy - 0.4 * safeDt);
-  } else if (aiState === 'INSPECT_POI') {
-    needs.boredom = clamp100(needs.boredom - 5.0 * safeDt);
-    needs.energy = clamp100(needs.energy - 0.9 * safeDt);
-    needs.social = clamp100(needs.social - 1.1 * safeDt);
+  } else if (aiState === 'INSPECT_POI' || aiState === 'OBSERVE_AREA') {
+    needs.boredom = clamp100(needs.boredom - 5.2 * safeDt);
+    needs.energy = clamp100(needs.energy - 0.7 * safeDt);
+    needs.social = clamp100(needs.social - 1.0 * safeDt);
+  } else if (aiState === 'TRAIN_BAG') {
+    needs.energy = clamp100(needs.energy - 4.4 * safeDt);
+    needs.boredom = clamp100(needs.boredom - 8.5 * safeDt);
+    needs.social = clamp100(needs.social - 0.9 * safeDt);
   } else if (aiState === 'FLEE' || aiState === 'FIGHT') {
     needs.energy = clamp100(needs.energy - 4.2 * safeDt);
     needs.boredom = clamp100(needs.boredom - 8.0 * safeDt);
@@ -189,16 +267,19 @@ export function chooseNextRoutinePhase(
     return hasFreeBench ? 'REST_BENCH' : 'ROAM';
   }
   if (role === 'GUARD') {
-    const pick = Math.abs(Math.floor(cycleSeed)) % 5;
-    if (pick <= 1) return 'WORK';
-    if (pick === 2) return 'ROAM';
-    if (pick === 3) return 'FRESH_AIR';
+    const pick = Math.abs(Math.floor(cycleSeed)) % 6;
+    if (pick <= 1) return 'TRAIN_BAG';
+    if (pick === 2) return 'OBSERVE_AREA';
+    if (pick === 3) return 'WORK';
+    if (pick === 4) return 'FRESH_AIR';
     return hasFreeBench ? 'REST_BENCH' : 'ROAM';
   }
   // CITIZEN
-  const pick = Math.abs(Math.floor(cycleSeed)) % 5;
+  const pick = Math.abs(Math.floor(cycleSeed)) % 6;
   if (pick <= 1 && hasFreeBench) return 'REST_BENCH';
-  if (pick === 2) return 'FRESH_AIR';
+  if (pick === 2) return 'OBSERVE_AREA';
+  if (pick === 3) return 'TRAIN_BAG';
+  if (pick === 4) return 'FRESH_AIR';
   return 'ROAM';
 }
 
