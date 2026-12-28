@@ -42,6 +42,7 @@ interface GymHudProps {
   onPauseToggle: () => void;
   onResume: () => void;
   onReset: () => void;
+  hidePauseButton?: boolean;
 }
 
 const JOY_MAX = 42;
@@ -71,6 +72,7 @@ export const GymHud: React.FC<GymHudProps> = ({
   onPauseToggle,
   onResume,
   onReset,
+  hidePauseButton = false,
 }) => {
   const baseRef = useRef<HTMLDivElement | null>(null);
   const joyPid = useRef<number | null>(null);
@@ -198,21 +200,23 @@ export const GymHud: React.FC<GymHudProps> = ({
               <span>Reiniciar</span>
             </button>
           )}
-          <button
-            type="button"
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={onPauseToggle}
-            aria-label={hud.isPaused ? 'Reanudar juego' : 'Pausar juego'}
-            data-testid="btn-pause"
-            className="pointer-events-auto flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/15 text-slate-100 shadow-sm transition active:scale-95"
-            style={{ backgroundColor: 'rgba(15, 23, 42, 0.76)' }}
-          >
-            {hud.isPaused ? (
-              <Play className="h-4 w-4 fill-current" />
-            ) : (
-              <Pause className="h-4 w-4 fill-current" />
-            )}
-          </button>
+          {!hidePauseButton && (
+            <button
+              type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={onPauseToggle}
+              aria-label={hud.isPaused ? 'Reanudar juego' : 'Pausar juego'}
+              data-testid="btn-pause"
+              className="pointer-events-auto flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/15 text-slate-100 shadow-sm transition active:scale-95"
+              style={{ backgroundColor: 'rgba(15, 23, 42, 0.76)' }}
+            >
+              {hud.isPaused ? (
+                <Play className="h-4 w-4 fill-current" />
+              ) : (
+                <Pause className="h-4 w-4 fill-current" />
+              )}
+            </button>
+          )}
         </div>
       </div>
 

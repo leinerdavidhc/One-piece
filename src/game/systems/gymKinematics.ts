@@ -161,6 +161,12 @@ export interface GymInput {
   cameraYaw: number;
 }
 
+export interface ExternalTerrainAdapter {
+  getHeight: (x: number, z: number) => number;
+  isWalkable: (x: number, z: number) => boolean;
+  minHeight?: number;
+}
+
 export interface TestDummyState {
   x: number;
   z: number;
@@ -2890,7 +2896,8 @@ export function stepGymCharacter(
   sim: GymCharacterState,
   input: GymInput,
   dt: number,
-  ceilings: readonly OverheadBox[] = GYM_OVERHEAD_BOXES
+  ceilings: readonly OverheadBox[] = GYM_OVERHEAD_BOXES,
+  externalTerrain?: ExternalTerrainAdapter
 ): void {
   sim.jumpEvent = false;
   sim.landEvent = 0;
@@ -3480,6 +3487,8 @@ export function stepGymCharacter(
     }
   }
 
+  const prevStepX = sim.x;
+  const prevStepZ = sim.z;
   sim.x += sim.vx * dt;
   sim.z += sim.vz * dt;
   // Short grounded forward mass-transfer impulse during KICK strike snap (stronger on SPIN kicks)
@@ -3746,7 +3755,31 @@ export function stepGymCharacter(
     sim.y += sim.vy * dt;
   }
 
-  // === ARENA BOUNDS + DUMMY CYLINDER + PLATFORM SOLID BOX ===
+  // === ARENA BOUNDS + DUMMY CYLINDER + PLATFORM SOLID BOX (or external continuous terrain) ===
+  let supportY = 0;
+  if (externalTerrain) {
+    const minH = externalTerrain.minHeight ?? -0.35;
+    const isValidPos = (x: number, z: number) =>
+      externalTerrain.isWalkable(x, z) && externalTerrain.getHeight(x, z) >= minH;
+    const curX = sim.x;
+    const curZ = sim.z;
+    if (!isValidPos(curX, curZ)) {
+      if (isValidPos(curX, prevStepZ)) {
+        sim.z = prevStepZ;
+        sim.vz = 0;
+      } else if (isValidPos(prevStepX, curZ)) {
+        sim.x = prevStepX;
+        sim.vx = 0;
+      } else {
+        sim.x = prevStepX;
+        sim.z = prevStepZ;
+        sim.vx = 0;
+        sim.vz = 0;
+      }
+      sim.horizontalSpeed = Math.hypot(sim.vx, sim.vz);
+    }
+    supportY = externalTerrain.getHeight(sim.x, sim.z);
+  } else {
   const half = GYM_PROPS.arenaHalfSize - GYM_PROPS.characterRadius;
   if (sim.x < -half) { sim.x = -half; if (sim.vx < 0) sim.vx = 0; }
   if (sim.x > half) { sim.x = half; if (sim.vx > 0) sim.vx = 0; }
@@ -3828,7 +3861,6 @@ export function stepGymCharacter(
   const r = GYM_PROPS.characterRadius;
   const footR = 0.22;
   const edgeR = sim.grounded ? 0.06 : footR;
-  let supportY = 0;
   const solidPlatforms = [GYM_PROPS.platform, ...GYM_PROPS.fallPlatforms];
   for (let pi = 0; pi < solidPlatforms.length; pi++) {
     const plat = solidPlatforms[pi];
@@ -4032,6 +4064,7 @@ export function stepGymCharacter(
     sim.state = 'LEDGE_HANG';
     return;
   }
+  }
 
   sim.groundY = supportY;
 
@@ -4188,8 +4221,13 @@ export function stepGymCharacter(
       sim.activeObstacleId = null;
       sim.landEvent = strength;
     }
-  } else if (sim.grounded && supportY < sim.y && sim.y - supportY <= 0.36 && sim.vy <= 0) {
-    // Smooth step-down contact along walking stairs (avoids micro-airborne flicker on every step!)
+  } else if (
+    sim.grounded &&
+    supportY < sim.y &&
+    sim.y - supportY <= (externalTerrain ? 0.85 : 0.36) &&
+    sim.vy <= 0
+  ) {
+    // Smooth step-down contact along walking stairs / continuous slopes (avoids micro-airborne flicker!)
     sim.y = supportY;
     sim.vy = 0;
     sim.grounded = true;
@@ -4231,12 +4269,17 @@ export function stepGymCharacter(
     sim.stairVisualY = sim.y;
   }
 
+  if (externalTerrain && sim.grounded) {
+    sim.stairVisualY = sim.y;
+  }
+
   if (sim.landTimer > 0) {
     sim.landTimer = Math.max(0, sim.landTimer - dt);
   }
 
   // === Base teleporter pads for height-test platforms (0.8s cooldown, clean support reset) ===
   if (
+    !externalTerrain &&
     sim.grounded &&
     !sim.dead &&
     sim.teleportCooldown <= 0 &&
@@ -4370,7 +4413,7 @@ export function stepGymCharacter(
     dt
   );
 
-  sim.nearLadder = isNearLadder(sim);
+  sim.nearLadder = externalTerrain ? false : isNearLadder(sim);
 
   // Clean primary debug state label + exact directional crouch sub-state
   if (sim.dead) {

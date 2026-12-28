@@ -9,6 +9,9 @@ interface WorldGlobeViewProps {
   isPaused: boolean;
   onPauseToggle: () => void;
   onEnterSea?: (seaId: SeaId) => void;
+  onEnterDawnTerrain?: () => void;
+  initialFocusDawn?: boolean;
+  initialAltitude?: number;
 }
 
 const GLOBE_RADIUS = 1.66;
@@ -18,6 +21,7 @@ const SEG_H = 128;
 const CAM_START_Z = 5.45;
 const CAM_MIN_Z = GLOBE_RADIUS + 0.08;
 const CAM_MAX_Z = 6.9;
+const GAMEPLAY_ENTER_ALTITUDE = 0.25;
 
 const LABEL_RADIUS = GLOBE_RADIUS * 1.04;
 
@@ -948,16 +952,25 @@ const MOON_FRAG = /* glsl */ `
 export const WorldGlobeView: React.FC<WorldGlobeViewProps> = ({
   isPaused,
   onPauseToggle,
+  onEnterDawnTerrain,
+  initialFocusDawn = false,
+  initialAltitude,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const labelRefs = useRef<Array<HTMLDivElement | null>>([null, null, null, null]);
   const dawnMacroLabelRef = useRef<HTMLDivElement | null>(null);
   const dawnZoneLabelRefs = useRef<Array<HTMLDivElement | null>>([null, null, null]);
   const pausedRef = useRef(isPaused);
+  const onEnterDawnTerrainRef = useRef(onEnterDawnTerrain);
+  const enterLockedRef = useRef(false);
 
   useEffect(() => {
     pausedRef.current = isPaused;
   }, [isPaused]);
+
+  useEffect(() => {
+    onEnterDawnTerrainRef.current = onEnterDawnTerrain;
+  }, [onEnterDawnTerrain]);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -984,8 +997,12 @@ export const WorldGlobeView: React.FC<WorldGlobeViewProps> = ({
     scene.background = new THREE.Color(0x050914);
 
     const camera = new THREE.PerspectiveCamera(40, width / height, 0.08, 140);
-    camera.position.set(0, 0, CAM_START_Z);
-    let cameraZ = CAM_START_Z;
+    let cameraZ =
+      initialAltitude != null
+        ? THREE.MathUtils.clamp(GLOBE_RADIUS + initialAltitude, CAM_MIN_Z, CAM_MAX_Z)
+        : CAM_START_Z;
+    camera.position.set(0, 0, cameraZ);
+    enterLockedRef.current = false;
     let lastNear = 0.08;
 
     const disposables: Array<{ dispose: () => void }> = [];
@@ -1078,6 +1095,9 @@ export const WorldGlobeView: React.FC<WorldGlobeViewProps> = ({
     // Interactive 360° quaternion globe group
     const globeGroup = new THREE.Group();
     globeGroup.name = 'red_line_planet';
+    if (initialFocusDawn) {
+      globeGroup.quaternion.copy(_qFocus);
+    }
     scene.add(globeGroup);
 
     const assets = buildPlanetAssets(isSoftwareGl);
@@ -1462,21 +1482,25 @@ export const WorldGlobeView: React.FC<WorldGlobeViewProps> = ({
       // Animate Dawn Island (foam pulse, river shimmer, windmills & moored rowboat)
       dawnHandle.update(simTime, dt, pausedRef.current);
 
-      // Gentle aerial tilt at very low altitude (< 0.32) over Dawn Island; orbital (0,0,0) when zooming out
-      const dawnFrontWeight = smoothstep(0.35, 0.72, _dawnWorldNormal.z);
-      const tiltT = dawnFrontWeight * (1 - smoothstep(0.08, 0.32, altitude));
-      _dawnWorldPos.copy(_dawnNormal).multiplyScalar(GLOBE_RADIUS * 1.004).applyQuaternion(globeGroup.quaternion);
-      camera.position.set(
-        lerp(0, _dawnWorldPos.x, tiltT),
-        lerp(0, _dawnWorldPos.y - 0.11, tiltT),
-        cameraZ
-      );
-      _lookTarget.set(
-        lerp(0, _dawnWorldPos.x, tiltT),
-        lerp(0, _dawnWorldPos.y + 0.01, tiltT),
-        lerp(0, _dawnWorldPos.z, tiltT)
-      );
-      camera.lookAt(_lookTarget);
+      // Keep camera strictly perpendicular to the globe surface (zero oblique tilt or roll)
+      camera.position.set(0, 0, cameraZ);
+      camera.up.set(0, 1, 0);
+      camera.lookAt(0, 0, 0);
+
+      // Trigger one-shot transition into Dawn Island terrain at max zoom; unlock once zoomed back out
+      if (altitude > 0.42 && enterLockedRef.current) {
+        enterLockedRef.current = false;
+      }
+      if (
+        !pausedRef.current &&
+        dawnVisibleFront &&
+        altitude <= GAMEPLAY_ENTER_ALTITUDE &&
+        !enterLockedRef.current &&
+        onEnterDawnTerrainRef.current
+      ) {
+        enterLockedRef.current = true;
+        onEnterDawnTerrainRef.current();
+      }
 
       renderer.render(scene, camera);
 
