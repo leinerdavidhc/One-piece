@@ -184,23 +184,23 @@ export const DAWN_ZONE_ANCHORS = {
 } as const satisfies Record<string, Vec2>;
 
 export const DAWN_COLORS = {
-  rockLight: 0x9a6d44,
-  rockMid: 0x774f30,
-  rockDark: 0x543620,
-  rockCrevice: 0x3d3138,
-  grassWarm: 0x76ca48,
+  rockLight: 0xb5c1cf,
+  rockMid: 0x768292,
+  rockDark: 0x3a4558,
+  rockCrevice: 0x2b3444,
+  grassWarm: 0x7dd448,
   grassBase: 0x4ca83a,
-  grassShade: 0x337f38,
-  fooshaLight: 0x80d650,
-  fooshaDark: 0x54b23c,
-  goaStone: 0xe3dac8,
-  goaStoneEdge: 0xc2b69f,
-  grayTerminal: 0x857d73,
-  grayTerminalDark: 0x676058,
-  sandDry: 0xedd6a6,
-  sandWet: 0xae8f5f,
-  pathCenter: 0xe2c38a,
-  pathEdge: 0xc49f66,
+  grassShade: 0x2f7d3a,
+  fooshaLight: 0x86db4f,
+  fooshaDark: 0x4fb33a,
+  goaStone: 0xd9dde2,
+  goaStoneEdge: 0xaab4c0,
+  grayTerminal: 0x7e8288,
+  grayTerminalDark: 0x5c626b,
+  sandDry: 0xe6d6ad,
+  sandWet: 0x9e9278,
+  pathCenter: 0xc7af7a,
+  pathEdge: 0xae9868,
   riverTurquoise: 0x3de2dd,
   oceanMid: 0x1576d6,
   oceanDeep: 0x0a3c86,
@@ -329,6 +329,305 @@ function ridgeNoise(x: number, z: number): number {
   const n2 = 1 - Math.abs(Math.cos(x * 0.18 - z * 0.145 - 1.1));
   return n1 * 0.65 + n2 * 0.35;
 }
+
+/** Multi-octave ridged multifractal noise for craggy Mt. Corvo & cliff crests (zero rounded domes). */
+function ridgedMultifractal(x: number, z: number): number {
+  let sum = 0;
+  let amp = 0.54;
+  let freq = 1.0;
+  let weight = 1.0;
+  for (let i = 0; i < 4; i++) {
+    const sx = x * freq * 0.017 + i * 3.17;
+    const sz = z * freq * 0.017 - i * 2.41;
+    const n =
+      Math.sin(sx + Math.cos(sz * 1.13)) * 0.6 +
+      Math.cos(sz - Math.sin(sx * 0.91)) * 0.4;
+    let r = 1.0 - Math.abs(n);
+    r = r * r * weight;
+    weight = clamp(r * 1.85, 0.2, 1.0);
+    sum += r * amp;
+    freq *= 2.08;
+    amp *= 0.48;
+  }
+  return clamp(sum, 0, 1.35);
+}
+
+/**
+ * Hard stepped terrace curve (~74% flat walkable shelf, ~26% sharp vertical cut).
+ * Triggers crisp normal.y < 0.65 rock cliffs on transitions while keeping wide flat grass tops.
+ */
+function sharpTerraceFactor(signedDist: number, edgeWidth: number): number {
+  const t = clamp(-signedDist / Math.max(0.5, edgeWidth), 0, 1);
+  // Compress transition sharply into the outer ~26% lip
+  const s = smoothstep(0.06, 0.54, t);
+  return s * s * (3 - 2 * s);
+}
+
+export interface DawnTerraceLobe {
+  readonly dx: number;
+  readonly dz: number;
+  readonly rx: number;
+  readonly rz: number;
+  readonly angle: number;
+}
+
+export interface DawnTerraceTier {
+  readonly rise: number;
+  readonly edgeW: number;
+  readonly lobes: readonly DawnTerraceLobe[];
+}
+
+export interface DawnTerraceDef {
+  readonly name: string;
+  readonly x: number;
+  readonly z: number;
+  /** Approx outer radius covering all lobes (used for fast culling & cliff anchoring). */
+  readonly rx: number;
+  readonly rz: number;
+  readonly angle: number;
+  readonly rise: number;
+  readonly edgeW: number;
+  readonly seed: number;
+  readonly tiers: readonly DawnTerraceTier[];
+}
+
+/**
+ * 7 wide multi-lobed stepped foothill complexes whose back/upper tiers merge
+ * continuously into the main mountains (Mt. Corvo, NW horseshoe cliffs, outer
+ * Goa escarpment, and NE highlands). Wide walkable flat tops (22–45+ u),
+ * ~75% flat shelf / ~25% crisp rock cliff drop. Zero isolated pillars or cubes.
+ */
+export const DAWN_TERRACE_PLATEAUS: readonly DawnTerraceDef[] = [
+  // 1) Mt. Corvo East Foothill Chain (3 stepped shelves extending east into open valley)
+  {
+    name: 'corvo_east',
+    x: 470,
+    z: 255,
+    rx: 120,
+    rz: 96,
+    angle: 0.22,
+    rise: 30.0,
+    edgeW: 11.5,
+    seed: 1.1,
+    tiers: [
+      {
+        rise: 9.5,
+        edgeW: 11.0,
+        lobes: [
+          { dx: 42, dz: 14, rx: 62, rz: 46, angle: 0.18 },
+          { dx: -18, dz: 34, rx: 56, rz: 42, angle: -0.25 },
+          { dx: 64, dz: -26, rx: 46, rz: 36, angle: 0.42 },
+        ],
+      },
+      {
+        rise: 19.5,
+        edgeW: 10.5,
+        lobes: [
+          { dx: 6, dz: -2, rx: 58, rz: 44, angle: 0.12 },
+          { dx: -38, dz: 22, rx: 52, rz: 40, angle: -0.32 },
+        ],
+      },
+      {
+        rise: 30.0,
+        edgeW: 10.5,
+        lobes: [
+          { dx: -48, dz: -6, rx: 52, rz: 44, angle: -0.15 },
+        ],
+      },
+    ],
+  },
+  // 2) Mt. Corvo North-East Terrace Spur (2 steps fusing south into Mt. Corvo)
+  {
+    name: 'corvo_ne',
+    x: 425,
+    z: 145,
+    rx: 95,
+    rz: 78,
+    angle: -0.34,
+    rise: 19.0,
+    edgeW: 11.0,
+    seed: 2.3,
+    tiers: [
+      {
+        rise: 9.0,
+        edgeW: 11.0,
+        lobes: [
+          { dx: 26, dz: -12, rx: 52, rz: 38, angle: -0.28 },
+          { dx: -24, dz: 8, rx: 48, rz: 36, angle: 0.24 },
+        ],
+      },
+      {
+        rise: 19.0,
+        edgeW: 10.5,
+        lobes: [
+          { dx: -12, dz: 28, rx: 48, rz: 38, angle: -0.18 },
+        ],
+      },
+    ],
+  },
+  // 3) Mt. Corvo West Shoulder (2 broad steps reaching toward valley east of Gray Terminal)
+  {
+    name: 'corvo_west',
+    x: 240,
+    z: 185,
+    rx: 92,
+    rz: 76,
+    angle: 0.42,
+    rise: 20.0,
+    edgeW: 11.0,
+    seed: 3.7,
+    tiers: [
+      {
+        rise: 9.5,
+        edgeW: 11.0,
+        lobes: [
+          { dx: -22, dz: 14, rx: 50, rz: 38, angle: 0.35 },
+          { dx: 18, dz: -18, rx: 46, rz: 36, angle: -0.22 },
+        ],
+      },
+      {
+        rise: 20.0,
+        edgeW: 10.5,
+        lobes: [
+          { dx: 36, dz: 22, rx: 48, rz: 38, angle: 0.16 },
+        ],
+      },
+    ],
+  },
+  // 4) Central-North River Overlook Spur (3 shelves descending SE from the big NW/N cliffs)
+  {
+    name: 'north_spur',
+    x: 195,
+    z: -105,
+    rx: 122,
+    rz: 92,
+    angle: -0.22,
+    rise: 32.0,
+    edgeW: 12.0,
+    seed: 4.9,
+    tiers: [
+      {
+        rise: 10.5,
+        edgeW: 11.5,
+        lobes: [
+          { dx: 42, dz: 24, rx: 58, rz: 42, angle: -0.28 },
+          { dx: -16, dz: 34, rx: 52, rz: 38, angle: 0.22 },
+        ],
+      },
+      {
+        rise: 21.5,
+        edgeW: 11.0,
+        lobes: [
+          { dx: 8, dz: -8, rx: 62, rz: 44, angle: -0.18 },
+          { dx: -38, dz: 12, rx: 48, rz: 38, angle: 0.32 },
+        ],
+      },
+      {
+        rise: 32.0,
+        edgeW: 11.0,
+        lobes: [
+          { dx: -44, dz: -26, rx: 58, rz: 44, angle: -0.12 },
+        ],
+      },
+    ],
+  },
+  // 5) Goa Outer North-East Escarpment (3 broad connected ledges wrapping north of Goa)
+  {
+    name: 'goa_ne_escarp',
+    x: -165,
+    z: 62,
+    rx: 118,
+    rz: 88,
+    angle: 0.30,
+    rise: 31.0,
+    edgeW: 11.5,
+    seed: 6.2,
+    tiers: [
+      {
+        rise: 10.0,
+        edgeW: 11.5,
+        lobes: [
+          { dx: 44, dz: 16, rx: 56, rz: 42, angle: 0.25 },
+          { dx: -12, dz: -24, rx: 54, rz: 40, angle: -0.22 },
+        ],
+      },
+      {
+        rise: 20.5,
+        edgeW: 11.0,
+        lobes: [
+          { dx: 4, dz: -4, rx: 56, rz: 42, angle: 0.14 },
+          { dx: -42, dz: -32, rx: 50, rz: 38, angle: -0.35 },
+        ],
+      },
+      {
+        rise: 31.0,
+        edgeW: 11.0,
+        lobes: [
+          { dx: -52, dz: -42, rx: 54, rz: 42, angle: 0.08 },
+        ],
+      },
+    ],
+  },
+  // 6) North-East Highland Twin Ledge (2 wide shelves north of river bend)
+  {
+    name: 'ne_highland',
+    x: 435,
+    z: -185,
+    rx: 110,
+    rz: 84,
+    angle: 0.16,
+    rise: 21.0,
+    edgeW: 11.5,
+    seed: 7.8,
+    tiers: [
+      {
+        rise: 10.0,
+        edgeW: 11.5,
+        lobes: [
+          { dx: -36, dz: 12, rx: 56, rz: 42, angle: -0.24 },
+          { dx: 26, dz: -10, rx: 58, rz: 44, angle: 0.22 },
+        ],
+      },
+      {
+        rise: 21.0,
+        edgeW: 11.0,
+        lobes: [
+          { dx: -4, dz: -32, rx: 62, rz: 44, angle: 0.12 },
+          { dx: 44, dz: -28, rx: 46, rz: 36, angle: -0.18 },
+        ],
+      },
+    ],
+  },
+  // 7) East / Foosha Back Ridge Terraces (2 gentle-to-crisp broad ledges well behind Foosha & road)
+  {
+    name: 'foosha_back_ridge',
+    x: 790,
+    z: 25,
+    rx: 108,
+    rz: 82,
+    angle: -0.24,
+    rise: 18.5,
+    edgeW: 11.5,
+    seed: 9.5,
+    tiers: [
+      {
+        rise: 9.0,
+        edgeW: 11.5,
+        lobes: [
+          { dx: -32, dz: 28, rx: 56, rz: 42, angle: 0.28 },
+          { dx: 34, dz: 18, rx: 54, rz: 40, angle: -0.22 },
+        ],
+      },
+      {
+        rise: 18.5,
+        edgeW: 11.0,
+        lobes: [
+          { dx: 2, dz: -22, rx: 64, rz: 44, angle: -0.14 },
+        ],
+      },
+    ],
+  },
+];
 
 /** Exact signed distance to a closed 2D polygon (negative inside, positive outside). */
 function polygonSdf(px: number, pz: number, poly: readonly Vec2[]): number {
@@ -611,16 +910,22 @@ export function getDawnTerrainHeight(x: number, z: number): number {
     h = mix(h, clamp(blended, 0.4, 27.8), fooshaMask * 0.95);
   }
 
-  // 4) Mt. Corvo / Monte Colubo (south-center rugged ridge peninsula: ~62..82 u)
+  // 4) Mt. Corvo / Monte Colubo (rugged ridged multifractal peak + perimeter cliff cut: ~62..81 u)
   const cx = BASE_ZONE_ANCHORS.mtCorvoPeak.x;
   const cz = BASE_ZONE_ANCHORS.mtCorvoPeak.z;
   const corvoDist = Math.hypot((bx - cx) * 1.12, (bz - (cz + 6)) * 0.68);
   if (corvoDist < 24) {
-    const cone = Math.pow(clamp(1 - corvoDist / 22.0, 0, 1), 1.36);
-    const ridges = (ridgeNoise(bx * 0.85, bz * 0.85) - 0.35) * 10.5 * smoothstep(2.5, 11, corvoDist);
-    const corvoTarget = 11.0 + cone * 72.0 + ridges * (1 - smoothstep(0, 3.6, corvoDist));
-    const corvoBlend = 1 - smoothstep(12, 23.5, corvoDist);
-    h = mix(h, Math.max(h, corvoTarget), corvoBlend);
+    const cone = Math.pow(clamp(1 - corvoDist / 22.0, 0, 1), 1.28);
+    // Hard stepped outer skirt (paredón) separating Mt. Corvo from surrounding meadow
+    const corvoShelf = cone < 0.26 ? sharpTerraceFactor(corvoDist - 18.0, 3.2) * 0.24 : cone;
+    const rawRidged = ridgedMultifractal(x + 31.0, z - 19.0);
+    const crestMask = smoothstep(0.18, 0.72, cone) * (1 - smoothstep(0.0, 1.8, corvoDist));
+    const ridges =
+      (ridgeNoise(bx * 0.9, bz * 0.9) - 0.34) * 9.5 * smoothstep(2.0, 10.5, corvoDist) +
+      (rawRidged - 0.42) * 15.5 * crestMask;
+    const corvoTarget = 11.0 + corvoShelf * 69.0 + ridges;
+    const corvoBlend = 1 - smoothstep(13.5, 23.5, corvoDist);
+    h = mix(h, Math.max(h, Math.min(81.2, corvoTarget)), corvoBlend);
 
     // Wide smooth clearing on mid-south slope for future Dadan's house (~27–29 u)
     const dx = bx - BASE_ZONE_ANCHORS.dadanClearing.x;
@@ -640,13 +945,74 @@ export function getDawnTerrainHeight(x: number, z: number): number {
   const goaBlend = 1 - smoothstep(19.0, 23.2, goaDist);
   if (goaBlend > 0.001) {
     const outerHeight = mix(2.4, 12.0, smoothstep(0.0, 4.8, inland));
-    const midStep = smoothstep(13.2, 11.2, Math.hypot(bx - gx, bz - (gz - 5.2)));
-    const royalStep = smoothstep(6.8, 5.0, goaPeakDist);
+    const midStep = smoothstep(13.2, 11.4, Math.hypot(bx - gx, bz - (gz - 5.2)));
+    const royalStep = smoothstep(6.7, 5.1, goaPeakDist);
 
     let goaHeight = outerHeight;
     goaHeight = mix(goaHeight, 28.0, midStep);
     goaHeight = mix(goaHeight, 49.0, royalStep);
     h = mix(h, goaHeight, goaBlend);
+  }
+
+  // 5b) 7 wide multi-lobed connected foothill terrace complexes (2–3 crisp levels merging into mountains!)
+  // Protected by smoothstep against coast, river, main road (9–22 u), spawn, Goa upper flat, Gray Terminal & Dadan.
+  const spawnX = 62.5 * DAWN_SCALE_X;
+  const spawnZ = 29.0 * DAWN_SCALE_Z;
+  const spawnSafe = smoothstep(32.0, 62.0, Math.hypot(x - spawnX, z - spawnZ));
+  if (spawnSafe > 0.001 && inland > 3.8 && goaBlend < 0.08) {
+    // Low-frequency organic domain warp (~60–90 u) for natural promontories and bays (never boxes/circles)
+    const warpX =
+      Math.sin(z * 0.0115 + x * 0.0068) * 14.5 +
+      Math.cos(x * 0.019 - z * 0.013) * 6.5;
+    const warpZ =
+      Math.cos(x * 0.0112 - z * 0.0074) * 14.5 +
+      Math.sin(z * 0.0185 + x * 0.012) * 6.5;
+    const wx = x + warpX;
+    const wz = z + warpZ;
+    let terraceBoost = 0;
+
+    for (let i = 0; i < DAWN_TERRACE_PLATEAUS.length; i++) {
+      const tp = DAWN_TERRACE_PLATEAUS[i];
+      if (Math.abs(wx - tp.x) > tp.rx + 80 || Math.abs(wz - tp.z) > tp.rz + 80) continue;
+
+      for (let ti = 0; ti < tp.tiers.length; ti++) {
+        const tier = tp.tiers[ti];
+        let bestSdf = Infinity;
+        for (let li = 0; li < tier.lobes.length; li++) {
+          const lobe = tier.lobes[li];
+          const dx = wx - (tp.x + lobe.dx);
+          const dz = wz - (tp.z + lobe.dz);
+          const cA = Math.cos(lobe.angle);
+          const sA = Math.sin(lobe.angle);
+          const lx = dx * cA + dz * sA;
+          const lz = -dx * sA + dz * cA;
+          const normDist = Math.hypot(lx / lobe.rx, lz / lobe.rz);
+          const sdfL = (normDist - 1.0) * Math.min(lobe.rx, lobe.rz);
+          // Smooth-union lobes inside the same tier so promontories fuse organically
+          bestSdf = li === 0 ? sdfL : smin(bestSdf, sdfL, 12.0);
+        }
+        const f = sharpTerraceFactor(bestSdf, tier.edgeW);
+        if (f > 0.001) {
+          terraceBoost = Math.max(terraceBoost, f * tier.rise);
+        }
+      }
+    }
+
+    if (terraceBoost > 0.001) {
+      const roadSafe = smoothstep(9.5, 24.0, getDawnPathWorldDistance(x, z));
+      const coastSafe = smoothstep(4.2, 8.2, inland);
+      const graySafe = 1 - smoothstep(0.05, 0.36, getBaseGrayTerminalMask(bx, bz));
+      const dadanSafe = smoothstep(
+        3.8,
+        9.0,
+        Math.hypot(bx - BASE_ZONE_ANCHORS.dadanClearing.x, bz - BASE_ZONE_ANCHORS.dadanClearing.z),
+      );
+      const goaSafe = 1 - smoothstep(0.02, 0.16, goaBlend);
+      const fooshaClamp = mix(1.0, 0.62, getBaseFooshaMask(bx, bz));
+      const tMask = spawnSafe * roadSafe * coastSafe * riverCorridorCut * graySafe * dadanSafe * goaSafe * fooshaClamp;
+      // Blend continuously so upper/rear foothill shelves merge cleanly into parent mountain height
+      h = Math.max(h, mix(h, h + terraceBoost, tMask));
+    }
   }
 
   // 6) Gray Terminal depressed flat valley immediately east of Goa (~8..14 u)
@@ -814,15 +1180,15 @@ export function getDawnTerrainNormal<T extends Vec3Like = Vec3Like>(
 }
 
 /**
- * Extra-smooth continuous world-space terrain normal (eps = 2.1 u) shared seamlessly
- * across chunk borders so cliff faces never show faceted triangle edges or seams.
+ * Crisp continuous world-space terrain normal (eps = 1.05 u) shared seamlessly
+ * across chunk borders so sunlight carves sharp edges along every stepped cliff rim.
  */
 export function getDawnTerrainSmoothNormal<T extends Vec3Like = Vec3Like>(
   x: number,
   z: number,
   target?: T,
 ): T {
-  const eps = 2.1;
+  const eps = 1.05;
   const hx = getDawnTerrainHeight(x + eps, z) - getDawnTerrainHeight(x - eps, z);
   const hz = getDawnTerrainHeight(x, z + eps) - getDawnTerrainHeight(x, z - eps);
   const nx = -hx;
@@ -855,9 +1221,9 @@ export function getMountainSurfaceInfo(x: number, z: number): MountainSurfaceInf
   const mask = getDawnTerrainMask(x, z);
 
   let surfaceType: 'grass' | 'earth' | 'rock';
-  if (ny < 0.75) {
+  if (ny < 0.80) {
     surfaceType = 'rock';
-  } else if (ny < 0.86 || mask.path > 0.45 || mask.gray > 0.5) {
+  } else if (mask.path > 0.45 || mask.gray > 0.5) {
     surfaceType = 'earth';
   } else {
     surfaceType = 'grass';
@@ -917,3 +1283,504 @@ export function getDawnTerrainMask(x: number, z: number): DawnTerrainMask {
     isWetSand,
   };
 }
+
+// ============================================================================
+// DETERMINISTIC NATURAL TREE & GROVE DISTRIBUTION (SEEDED, ZERO Math.random())
+// Pure TypeScript / zero Three.js imports so placement stays unit-testable.
+// ============================================================================
+
+export const DAWN_TREE_SEED = 19970722;
+
+export const DAWN_TREE_PALETTE = {
+  deepForest: 0x2f7f42,
+  meadow: 0x5fb344,
+  warmOlive: 0x84b33d,
+  goldenAccent: 0xd6ae3e,
+} as const;
+
+export interface DawnTreePlacement {
+  x: number;
+  y: number;
+  z: number;
+  scaleXZ: number;
+  scaleY: number;
+  rotY: number;
+  radius: number;
+  kind: 0 | 1; // 0 = broadleaf, 1 = mountain/coastal pine
+  tintHex: number;
+  isHero?: boolean;
+}
+
+/** Deterministic PRNG (mulberry32). Never uses Math.random(). */
+export function createSeededRng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function seededHash2d(ix: number, iz: number, seed: number): number {
+  let h =
+    (Math.imul(ix, 374761393) +
+      Math.imul(iz, 668265263) +
+      Math.imul(seed, 1442695041)) |
+    0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  h = h ^ (h >>> 16);
+  return (h >>> 0) / 4294967296;
+}
+
+function seededValueNoise2d(x: number, z: number, seed: number): number {
+  const ix = Math.floor(x);
+  const iz = Math.floor(z);
+  const fx = x - ix;
+  const fz = z - iz;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uz = fz * fz * (3 - 2 * fz);
+  const a = seededHash2d(ix, iz, seed);
+  const b = seededHash2d(ix + 1, iz, seed);
+  const c = seededHash2d(ix, iz + 1, seed);
+  const d = seededHash2d(ix + 1, iz + 1, seed);
+  return a + (b - a) * ux + (c - a) * uz + (a - b - c + d) * ux * uz;
+}
+
+/**
+ * Low-frequency deterministic grove field (~128 u macro + ~68 u secondary)
+ * used to cluster trees into distinct bosquecillos separated by wide open meadows.
+ */
+export function getDawnGroveDensity(
+  x: number,
+  z: number,
+  seed: number = DAWN_TREE_SEED,
+): number {
+  const macro = seededValueNoise2d(x / 132, z / 132, seed + 11);
+  const detail = seededValueNoise2d(x / 64 + 13.7, z / 64 - 9.2, seed + 37);
+  const fine = seededValueNoise2d(x / 48 - 7.3, z / 48 + 11.4, seed + 131);
+  return macro * 0.50 + detail * 0.32 + fine * 0.18;
+}
+
+function getForestClearingMask(x: number, z: number, seed: number): number {
+  // Medium-scale (~54 u) glade carving noise so dense forest zones open into 18–38 u clearings
+  return seededValueNoise2d(x / 54 + 21.1, z / 54 - 16.4, seed + 251);
+}
+
+function getRiverClearanceAt(x: number, z: number, seed: number): number {
+  // Irregular 10–20 u cleared corridor along the water edge
+  return 10.0 + seededValueNoise2d(x / 72, z / 72, seed + 77) * 10.0;
+}
+
+/** 5 scenic golden-accent clusters across valley bends & eastern/Foosha meadows (~6–8% total). */
+const GOLDEN_ACCENT_CENTERS: readonly { readonly x: number; readonly z: number; readonly r: number }[] = [
+  { x: 470, z: -155, r: 95 },
+  { x: 245, z: -115, r: 85 },
+  { x: 520, z: 45, r: 72 },
+  { x: 745, z: 165, r: 76 },
+  { x: 860, z: 225, r: 68 },
+];
+
+/** 2 monumental hero broadleaf landmark trees (~2.85–3.05×) on open valley knolls. */
+export const HERO_LANDMARK_SPOTS: readonly {
+  readonly x: number;
+  readonly z: number;
+  readonly scale: number;
+  readonly rotY: number;
+  readonly tintHex: number;
+}[] = [
+  { x: 650, z: 220, scale: 2.86, rotY: 0.72, tintHex: DAWN_TREE_PALETTE.meadow },
+  { x: 525, z: -155, scale: 3.05, rotY: 2.15, tintHex: DAWN_TREE_PALETTE.goldenAccent },
+];
+
+/**
+ * Generates the single authoritative deterministic tree catalog shared across
+ * LOD 0, LOD 1, LOD 2 (hemi-octahedral impostors), and trunk collision cylinders.
+ */
+export function generateDawnTreePlacements(
+  spawnX: number,
+  spawnZ: number,
+  seed: number = DAWN_TREE_SEED,
+): DawnTreePlacement[] {
+  const rng = createSeededRng(seed);
+  const trees: DawnTreePlacement[] = [];
+
+  // Spatial bucket index for O(1) minimum trunk spacing checks
+  const BUCKET = 16;
+  const buckets = new Map<string, DawnTreePlacement[]>();
+  const canFit = (x: number, z: number, minDist: number): boolean => {
+    const bx = Math.floor(x / BUCKET);
+    const bz = Math.floor(z / BUCKET);
+    const cellSpan = Math.ceil(minDist / BUCKET);
+    const minSq = minDist * minDist;
+    for (let dz = -cellSpan; dz <= cellSpan; dz++) {
+      for (let dx = -cellSpan; dx <= cellSpan; dx++) {
+        const list = buckets.get(`${bx + dx},${bz + dz}`);
+        if (!list) continue;
+        for (let i = 0; i < list.length; i++) {
+          const t = list[i];
+          const ddx = t.x - x;
+          const ddz = t.z - z;
+          if (ddx * ddx + ddz * ddz < minSq) return false;
+        }
+      }
+    }
+    return true;
+  };
+  const pushTree = (p: DawnTreePlacement) => {
+    trees.push(p);
+    const key = `${Math.floor(p.x / BUCKET)},${Math.floor(p.z / BUCKET)}`;
+    let list = buckets.get(key);
+    if (!list) {
+      list = [];
+      buckets.set(key, list);
+    }
+    list.push(p);
+  };
+
+  const nTmp: Vec3Like = { x: 0, y: 1, z: 0 };
+  const evalSite = (x: number, z: number) => {
+    if (!isInsideDawnIsland(x, z)) return null;
+    // Keep exact spawn clearing free (~16 u), while allowing framing trees beyond
+    if (Math.hypot(x - spawnX, z - spawnZ) < 16.0) return null;
+    const roadDist = getDawnPathWorldDistance(x, z);
+    // Roadbed (~3 u half-width) + ~6.5 u clear lateral margin = 100% open path
+    if (roadDist < 9.5) return null;
+
+    const mask = getDawnTerrainMask(x, z);
+    // Goa flat upper plateau & Dadan clearing strictly cleared
+    if (mask.goa > 0.14 || mask.dadan > 0.28) return null;
+
+    const riverClr = mask.riverDist - mask.riverHalfWidth;
+    if (riverClr < getRiverClearanceAt(x, z, seed)) return null;
+
+    const y = getExactRenderSurfaceHeight(x, z);
+    // Exclude low sandy beach & extreme rock summits
+    if (y < 4.2 || y > 99) return null;
+
+    getExactRenderSurfaceNormal(x, z, nTmp);
+    // Strictly 0% trees on steep slopes / rock walls
+    if (nTmp.y < 0.78) return null;
+
+    return { y, ny: nTmp.y, mask, roadDist, riverClr };
+  };
+
+  // 1) Hero landmark trees in open meadow / river-valley vistas
+  for (let i = 0; i < HERO_LANDMARK_SPOTS.length; i++) {
+    const hs = HERO_LANDMARK_SPOTS[i];
+    const site = evalSite(hs.x, hs.z);
+    if (site && site.ny >= 0.90) {
+      const scaleXZ = hs.scale * 1.04;
+      pushTree({
+        x: hs.x,
+        y: site.y,
+        z: hs.z,
+        scaleXZ,
+        scaleY: hs.scale,
+        rotY: hs.rotY,
+        radius: 0.44 * scaleXZ,
+        kind: 0,
+        tintHex: hs.tintHex,
+        isHero: true,
+      });
+    }
+  }
+
+  const pickGroveTint = (
+    x: number,
+    z: number,
+    groveVal: number,
+    isForestZone: boolean,
+    isFoosha: boolean,
+  ): number => {
+    for (let i = 0; i < GOLDEN_ACCENT_CENTERS.length; i++) {
+      const gc = GOLDEN_ACCENT_CENTERS[i];
+      if (Math.hypot(x - gc.x, z - gc.z) < gc.r) {
+        return DAWN_TREE_PALETTE.goldenAccent;
+      }
+    }
+    const n = seededValueNoise2d(x / 110, z / 110, seed + 509);
+    if (isForestZone && n < 0.56) return DAWN_TREE_PALETTE.deepForest;
+    if (isFoosha) return n < 0.58 ? DAWN_TREE_PALETTE.meadow : DAWN_TREE_PALETTE.warmOlive;
+    if (groveVal > 0.60 && n < 0.46) return DAWN_TREE_PALETTE.deepForest;
+    if (n > 0.72) return DAWN_TREE_PALETTE.warmOlive;
+    return DAWN_TREE_PALETTE.meadow;
+  };
+
+  const pickTreeKind = (
+    y: number,
+    ny: number,
+    coastSdf: number,
+    isForestZone: boolean,
+    parentKind: 0 | 1 | null,
+  ): 0 | 1 => {
+    if (y > 38 || ny < 0.85) return rng() < 0.62 ? 1 : 0;
+    if (y > 24 || coastSdf > -40) return rng() < 0.30 ? 1 : 0;
+    if (parentKind === 1) return rng() < 0.58 ? 1 : 0;
+    // Occasional transitional pine on rolling meadows & forest edges so conifers aren't trapped in one corner
+    if (isForestZone && rng() < 0.12) return 1;
+    return rng() < 0.08 ? 1 : 0;
+  };
+
+  const corvoX = DAWN_ZONE_ANCHORS.mtCorvoPeak.x;
+  const corvoZ = DAWN_ZONE_ANCHORS.mtCorvoPeak.z;
+
+  // 2) Balanced zone-masked grove centers with natural 18–38 u clearings inside forests
+  const step = 30;
+  for (let z = DAWN_HEIGHTFIELD_MIN_Z + 110; z <= DAWN_HEIGHTFIELD_MAX_Z - 110; z += step) {
+    for (let x = DAWN_HEIGHTFIELD_MIN_X + 110; x <= DAWN_HEIGHTFIELD_MAX_X - 110; x += step) {
+      const jx = x + (rng() - 0.5) * step * 0.84;
+      const jz = z + (rng() - 0.5) * step * 0.84;
+      const site = evalSite(jx, jz);
+      if (!site) continue;
+
+      // Gray Terminal: core mostly bare; sparse gnarled rim pines only
+      if (site.mask.gray > 0.20) {
+        if (site.mask.gray > 0.48 || rng() > 0.10) continue;
+        if (!canFit(jx, jz, 8.5)) continue;
+        const base = 1.30 + rng() * 0.52;
+        const scaleXZ = base * (0.94 + rng() * 0.10);
+        const scaleY = base * (1.06 + rng() * 0.18);
+        pushTree({
+          x: jx,
+          y: site.y,
+          z: jz,
+          scaleXZ,
+          scaleY,
+          rotY: rng() * Math.PI * 2,
+          radius: 0.40 * scaleXZ,
+          kind: 1,
+          tintHex: DAWN_TREE_PALETTE.warmOlive,
+        });
+        continue;
+      }
+
+      const dCorvo = Math.hypot(jx - corvoX, jz - corvoZ);
+      const isCorvoSlope = dCorvo > 55 && dCorvo < 340 && site.y >= 12 && site.y <= 66;
+      const isHighLedge = site.y > 54;
+      const isFoosha = site.mask.foosha > 0.18;
+      const isNearCoast = site.mask.coastSdf > -58;
+      const isNearMainRoad = site.roadDist < 42;
+      const isNearRiver = site.riverClr < 36;
+      const isCliffFoot =
+        site.y >= 14 &&
+        site.y <= 52 &&
+        site.mask.coastSdf < -55 &&
+        !isFoosha &&
+        !isNearMainRoad;
+
+      const groveVal = getDawnGroveDensity(jx, jz, seed);
+      const clearingVal = getForestClearingMask(jx, jz, seed);
+      const isTrueForestZone = isCorvoSlope || isCliffFoot;
+
+      let groveChance = 0;
+      let motherMin = 1;
+      let motherMax = 1;
+      let satMin = 1;
+      let satMax = 3;
+
+      if (isHighLedge) {
+        // Windswept pine & transitional clusters on upper plateaus/crests with airy gaps
+        groveChance = clearingVal < 0.27 ? 0.04 : groveVal > 0.42 ? 0.46 : 0.14;
+        motherMin = 1;
+        motherMax = 1;
+        satMin = 0;
+        satMax = 2;
+      } else if (isNearMainRoad) {
+        // Alternating shade trees & pairs hugging road margins (roadbed + 6.5 u kept 100% open!)
+        groveChance = groveVal > 0.45 ? 0.52 : groveVal > 0.24 ? 0.30 : 0.14;
+        motherMin = 1;
+        motherMax = 1;
+        satMin = 1;
+        satMax = 2;
+      } else if (isFoosha || isNearCoast) {
+        // Open Mondstadt-style coastal meadows with micro-groves (2–4) & lone shade trees (~18–30% visual cover)
+        groveChance = groveVal > 0.48 ? 0.48 : groveVal > 0.28 ? 0.28 : 0.12;
+        motherMin = 1;
+        motherMax = 1;
+        satMin = 1;
+        satMax = 2;
+      } else if (isNearRiver) {
+        // Clean readable river corridor with picturesque 2–4 tree bend clusters
+        groveChance = groveVal > 0.40 ? 0.58 : groveVal > 0.26 ? 0.30 : 0.08;
+        motherMin = 1;
+        motherMax = 1;
+        satMin = 1;
+        satMax = 3;
+      } else if (isTrueForestZone) {
+        // True forests broken up by natural 18–38 u green clearings (frees ~30% for empty plains!)
+        if (clearingVal < 0.29) {
+          groveChance = 0.0;
+        } else {
+          groveChance = groveVal > 0.43 ? 0.72 : groveVal > 0.36 ? 0.30 : 0.0;
+        }
+        motherMin = 1;
+        motherMax = 2;
+        satMin = 1;
+        satMax = 4;
+      } else {
+        // Rolling valley plains: balanced groves alternating with open grass corridors
+        groveChance = groveVal > 0.42 ? 0.68 : groveVal > 0.26 ? 0.40 : 0.18;
+        motherMin = 1;
+        motherMax = 1;
+        satMin = 1;
+        satMax = 3;
+      }
+
+      if (rng() > groveChance) continue;
+      if (HERO_LANDMARK_SPOTS.some((hs) => Math.hypot(jx - hs.x, jz - hs.z) < 28)) continue;
+
+      const groveTint = pickGroveTint(jx, jz, groveVal, isTrueForestZone, isFoosha);
+      const numMothers =
+        motherMax > motherMin && rng() < 0.48 ? motherMax : motherMin;
+
+      for (let m = 0; m < numMothers; m++) {
+        const mAng = rng() * Math.PI * 2;
+        const mDist = m === 0 ? 0 : 7.0 + rng() * 6.5;
+        const mx = jx + Math.cos(mAng) * mDist;
+        const mz = jz + Math.sin(mAng) * mDist;
+        const ms = evalSite(mx, mz);
+        if (!ms || ms.mask.gray > 0.20) continue;
+        if (HERO_LANDMARK_SPOTS.some((hs) => Math.hypot(mx - hs.x, mz - hs.z) < 24)) continue;
+        if (!canFit(mx, mz, 5.6)) continue;
+
+        const kind = pickTreeKind(ms.y, ms.ny, ms.mask.coastSdf, isTrueForestZone, null);
+        const base = isNearMainRoad || isFoosha ? 1.28 + rng() * 0.60 : 1.62 + rng() * 0.60;
+        const tallPineBoost = kind === 1 && ms.y > 26 ? 1.18 : 1.0;
+        const scaleY = base * tallPineBoost * (0.96 + rng() * 0.16);
+        const scaleXZ = base * (0.92 + rng() * 0.12);
+        const tintHex =
+          groveTint === DAWN_TREE_PALETTE.goldenAccent
+            ? rng() < 0.85
+              ? DAWN_TREE_PALETTE.goldenAccent
+              : DAWN_TREE_PALETTE.warmOlive
+            : rng() < 0.80
+              ? groveTint
+              : groveTint === DAWN_TREE_PALETTE.deepForest
+                ? DAWN_TREE_PALETTE.meadow
+                : DAWN_TREE_PALETTE.warmOlive;
+
+        pushTree({
+          x: mx,
+          y: ms.y,
+          z: mz,
+          scaleXZ,
+          scaleY,
+          rotY: rng() * Math.PI * 2,
+          radius: 0.44 * scaleXZ,
+          kind,
+          tintHex,
+        });
+
+        // Satellite younger trees gathered loosely around each mother tree
+        const numSats = satMin + Math.floor(rng() * (satMax - satMin + 1));
+        for (let s = 0; s < numSats; s++) {
+          const sAng = (s / Math.max(1, numSats)) * Math.PI * 2 + (rng() - 0.5) * 0.85;
+          const sDist = 7.8 + rng() * 13.0;
+          const sx = mx + Math.cos(sAng) * sDist;
+          const sz = mz + Math.sin(sAng) * sDist;
+          const ss = evalSite(sx, sz);
+          if (!ss || ss.mask.gray > 0.20) continue;
+          if (isTrueForestZone && getForestClearingMask(sx, sz, seed) < 0.25) continue;
+          if (HERO_LANDMARK_SPOTS.some((hs) => Math.hypot(sx - hs.x, sz - hs.z) < 24)) continue;
+          if (!canFit(sx, sz, 5.6)) continue;
+
+          const sKind = pickTreeKind(ss.y, ss.ny, ss.mask.coastSdf, isTrueForestZone, kind);
+          const sBase = isNearMainRoad || isFoosha ? 0.78 + rng() * 0.52 : 0.90 + rng() * 0.52;
+          const sTallBoost = sKind === 1 && ss.y > 26 ? 1.15 : 1.0;
+          const sScaleY = sBase * sTallBoost * (0.94 + rng() * 0.16);
+          const sScaleXZ = sBase * (0.92 + rng() * 0.12);
+          const sTintHex =
+            tintHex === DAWN_TREE_PALETTE.goldenAccent
+              ? rng() < 0.78
+                ? DAWN_TREE_PALETTE.goldenAccent
+                : DAWN_TREE_PALETTE.warmOlive
+              : rng() < 0.76
+                ? groveTint
+                : DAWN_TREE_PALETTE.meadow;
+
+          pushTree({
+            x: sx,
+            y: ss.y,
+            z: sz,
+            scaleXZ: sScaleXZ,
+            scaleY: sScaleY,
+            rotY: rng() * Math.PI * 2,
+            radius: 0.42 * sScaleXZ,
+            kind: sKind,
+            tintHex: sTintHex,
+          });
+        }
+      }
+    }
+  }
+
+  // 3) Secondary deterministic micro-grove & lone-tree layer ONLY inside genuinely bare plains/coast
+  //    (eliminates empty green "deserts" every ~35–58 u while keeping carved forest clearings & roads clean!)
+  const meadowStep = 38;
+  for (let z = DAWN_HEIGHTFIELD_MIN_Z + 120; z <= DAWN_HEIGHTFIELD_MAX_Z - 120; z += meadowStep) {
+    for (let x = DAWN_HEIGHTFIELD_MIN_X + 120; x <= DAWN_HEIGHTFIELD_MAX_X - 120; x += meadowStep) {
+      const fx = x + (rng() - 0.5) * meadowStep * 0.76;
+      const fz = z + (rng() - 0.5) * meadowStep * 0.76;
+      const site = evalSite(fx, fz);
+      if (!site || site.mask.gray > 0.18) continue;
+
+      // Skip carved glades inside Mt. Corvo/cliff-foot forests so intentional clearings breathe
+      const dCorvo = Math.hypot(fx - corvoX, fz - corvoZ);
+      const inForestZone =
+        (dCorvo > 55 && dCorvo < 340 && site.y >= 12 && site.y <= 66) ||
+        (site.y >= 14 && site.y <= 52 && site.mask.coastSdf < -55 && site.mask.foosha <= 0.18 && site.roadDist >= 42);
+      if (inForestZone) continue;
+
+      const isRoadside = site.roadDist < 36;
+      // Only populate empty patches with zero trees within ~22–25 u
+      if (!canFit(fx, fz, isRoadside ? 22.0 : 25.0)) continue;
+      if (rng() > 0.85) continue;
+
+      const microTint = pickGroveTint(fx, fz, 0.52, false, site.mask.foosha > 0.18);
+      const adultKind = pickTreeKind(site.y, site.ny, site.mask.coastSdf, false, null);
+      // Mix medium-large adults (1.15–1.55×) with younger companions (0.70–0.95×)
+      const aBase = 1.15 + rng() * 0.40;
+      const aScaleY = aBase * (adultKind === 1 && site.y > 22 ? 1.14 : 1.0) * (0.95 + rng() * 0.12);
+      const aScaleXZ = aBase * (0.93 + rng() * 0.11);
+      pushTree({
+        x: fx,
+        y: site.y,
+        z: fz,
+        scaleXZ: aScaleXZ,
+        scaleY: aScaleY,
+        rotY: rng() * Math.PI * 2,
+        radius: 0.43 * aScaleXZ,
+        kind: adultKind,
+        tintHex: microTint,
+      });
+
+      // Add 1–3 young/medium companions on open meadows (0–1 near road margins)
+      const compCount = isRoadside ? (rng() < 0.55 ? 1 : 0) : 1 + Math.floor(rng() * 3);
+      for (let c = 0; c < compCount; c++) {
+        const ca = (c / Math.max(1, compCount)) * Math.PI * 2 + (rng() - 0.5) * 0.9;
+        const cd = 7.2 + rng() * 10.5;
+        const cx = fx + Math.cos(ca) * cd;
+        const cz = fz + Math.sin(ca) * cd;
+        const cs = evalSite(cx, cz);
+        if (!cs || cs.mask.gray > 0.18 || !canFit(cx, cz, 6.0)) continue;
+        const cKind = pickTreeKind(cs.y, cs.ny, cs.mask.coastSdf, false, adultKind);
+        const cBase = 0.70 + rng() * 0.28;
+        pushTree({
+          x: cx,
+          y: cs.y,
+          z: cz,
+          scaleXZ: cBase * (0.94 + rng() * 0.10),
+          scaleY: cBase * (cKind === 1 && cs.y > 22 ? 1.12 : 1.0) * (0.95 + rng() * 0.12),
+          rotY: rng() * Math.PI * 2,
+          radius: 0.41 * cBase,
+          kind: cKind,
+          tintHex: rng() < 0.75 ? microTint : DAWN_TREE_PALETTE.meadow,
+        });
+      }
+    }
+  }
+
+  return trees;
+}
+

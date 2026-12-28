@@ -98,18 +98,29 @@ export function sampleHemiOctBarycentric(
  * Encodes a clean unlit albedo+alpha shader material or world-normal RGB override
  * strictly for offscreen impostor baking (zero tone mapping distortion).
  */
-function createBakeAlbedoMaterial(baseColorHex: number, shadeBottom: number): THREE.ShaderMaterial {
+function createBakeAlbedoMaterial(part: BakeImpostorPart): THREE.ShaderMaterial {
+  const hasMap = Boolean(part.map);
   return new THREE.ShaderMaterial({
     uniforms: {
-      uColor: { value: new THREE.Color(baseColorHex) },
-      uShadeBottom: { value: shadeBottom },
+      uColor: { value: new THREE.Color(part.albedoHex) },
+      uShadeBottom: { value: part.shadeBottom ?? 0.62 },
+      uHasMap: { value: hasMap ? 1.0 : 0.0 },
+      uMap: { value: part.map ?? null },
+      uAlphaTest: { value: part.alphaTest ?? 0.44 },
+      uUseCrownAo: { value: part.useCrownAo ? 1.0 : 0.0 },
     },
-    side: THREE.FrontSide,
+    side: part.doubleSide ? THREE.DoubleSide : THREE.FrontSide,
     vertexShader: /* glsl */ `
+      uniform float uUseCrownAo;
+      attribute vec3 aCrownData;
       varying vec3 vNormalW;
       varying float vLocalY;
+      varying vec2 vUv;
+      varying float vCrownAo;
       void main() {
         vLocalY = position.y;
+        vUv = uv;
+        vCrownAo = uUseCrownAo > 0.5 ? aCrownData.x : 1.0;
         vNormalW = normalize(mat3(modelMatrix) * normal);
         gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
       }
@@ -117,30 +128,62 @@ function createBakeAlbedoMaterial(baseColorHex: number, shadeBottom: number): TH
     fragmentShader: /* glsl */ `
       uniform vec3 uColor;
       uniform float uShadeBottom;
+      uniform float uHasMap;
+      uniform sampler2D uMap;
+      uniform float uAlphaTest;
+      uniform float uUseCrownAo;
       varying vec3 vNormalW;
       varying float vLocalY;
+      varying vec2 vUv;
+      varying float vCrownAo;
       void main() {
-        // Subtle baked vertical ambient occlusion only (sun direction stays 100% dynamic!)
-        float ao = mix(uShadeBottom, 1.0, smoothstep(0.0, 5.5, vLocalY));
-        gl_FragColor = vec4(uColor * ao, 1.0);
+        vec3 baseCol = uColor;
+        if (uHasMap > 0.5) {
+          vec4 tex = texture2D(uMap, vUv);
+          if (tex.a < uAlphaTest) discard;
+          // Decode sRGB canvas texture to linear so lighting/grading matches LOD0/LOD1
+          baseCol *= pow(max(tex.rgb, vec3(0.0)), vec3(2.2));
+        }
+        // Subtle baked ambient occlusion (sun direction stays 100% dynamic!)
+        float ao = uUseCrownAo > 0.5
+          ? mix(uShadeBottom, 1.0, clamp(vCrownAo, 0.0, 1.0))
+          : mix(uShadeBottom, 1.0, smoothstep(0.0, 5.5, vLocalY));
+        gl_FragColor = vec4(baseCol * ao, 1.0);
       }
     `,
   });
 }
 
-function createBakeNormalMaterial(): THREE.ShaderMaterial {
+function createBakeNormalMaterial(part: BakeImpostorPart): THREE.ShaderMaterial {
+  const hasMap = Boolean(part.map);
   return new THREE.ShaderMaterial({
-    side: THREE.FrontSide,
+    uniforms: {
+      uHasMap: { value: hasMap ? 1.0 : 0.0 },
+      uMap: { value: part.map ?? null },
+      uAlphaTest: { value: part.alphaTest ?? 0.44 },
+    },
+    side: part.doubleSide ? THREE.DoubleSide : THREE.FrontSide,
     vertexShader: /* glsl */ `
       varying vec3 vNormalW;
+      varying vec2 vUv;
       void main() {
+        vUv = uv;
         vNormalW = normalize(mat3(modelMatrix) * normal);
         gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
       }
     `,
     fragmentShader: /* glsl */ `
+      uniform float uHasMap;
+      uniform sampler2D uMap;
+      uniform float uAlphaTest;
       varying vec3 vNormalW;
+      varying vec2 vUv;
       void main() {
+        if (uHasMap > 0.5) {
+          vec4 tex = texture2D(uMap, vUv);
+          if (tex.a < uAlphaTest) discard;
+        }
+        // Preserve transferred outward crown normals for DoubleSide foliage cards (no gl_FrontFacing flip)
         vec3 n = normalize(vNormalW) * 0.5 + 0.5;
         gl_FragColor = vec4(n, 1.0);
       }
@@ -152,6 +195,10 @@ export interface BakeImpostorPart {
   geometry: THREE.BufferGeometry;
   albedoHex: number;
   shadeBottom?: number;
+  map?: THREE.Texture;
+  alphaTest?: number;
+  doubleSide?: boolean;
+  useCrownAo?: boolean;
 }
 
 export interface BakeImpostorOptions {
@@ -179,7 +226,7 @@ export function bakeHemiOctahedralImpostor(
   const bakeScene = new THREE.Scene();
   const albedoMeshes: THREE.Mesh[] = [];
   const albedoMats: THREE.ShaderMaterial[] = [];
-  const normalMat = createBakeNormalMaterial();
+  const normalMats: THREE.ShaderMaterial[] = [];
 
   const bbox = new THREE.Box3();
   const tmpBox = new THREE.Box3();
@@ -189,11 +236,20 @@ export function bakeHemiOctahedralImpostor(
       tmpBox.copy(part.geometry.boundingBox);
       bbox.union(tmpBox);
     }
-    const mat = createBakeAlbedoMaterial(part.albedoHex, part.shadeBottom ?? 0.62);
+    // Ensure aCrownData attribute exists so ShaderMaterial compiles cleanly even on trunk parts
+    if (!part.geometry.getAttribute('aCrownData')) {
+      const count = part.geometry.getAttribute('position').count;
+      const ones = new Float32Array(count * 3);
+      for (let k = 0; k < count * 3; k++) ones[k] = 1.0;
+      part.geometry.setAttribute('aCrownData', new THREE.BufferAttribute(ones, 3));
+    }
+    const mat = createBakeAlbedoMaterial(part);
+    const nMat = createBakeNormalMaterial(part);
     const mesh = new THREE.Mesh(part.geometry, mat);
     bakeScene.add(mesh);
     albedoMeshes.push(mesh);
     albedoMats.push(mat);
+    normalMats.push(nMat);
   }
 
   const size = new THREE.Vector3();
@@ -249,13 +305,18 @@ export function bakeHemiOctahedralImpostor(
   const cellFull = Math.floor(atlasRes / gridSize);
   const innerSize = Math.max(8, cellFull - paddingPx * 2);
 
-  const renderGridToTarget = (rt: THREE.WebGLRenderTarget, useNormalMat: boolean) => {
+  const renderGridToTarget = (
+    rt: THREE.WebGLRenderTarget,
+    useNormalMat: boolean,
+    clearHex: number,
+  ) => {
     for (let i = 0; i < albedoMeshes.length; i++) {
-      albedoMeshes[i].material = useNormalMat ? normalMat : albedoMats[i];
+      albedoMeshes[i].material = useNormalMat ? normalMats[i] : albedoMats[i];
     }
 
     renderer.setRenderTarget(rt);
     renderer.setScissorTest(false);
+    renderer.setClearColor(clearHex, 0.0);
     renderer.setViewport(0, 0, atlasRes, atlasRes);
     renderer.clearColor();
     renderer.clearDepth();
@@ -289,8 +350,9 @@ export function bakeHemiOctahedralImpostor(
     }
   };
 
-  renderGridToTarget(albedoTarget, false);
-  renderGridToTarget(normalTarget, true);
+  // Clear alpha=0 pixels with foliage-matched RGB (no dark bilinear cutout halos!)
+  renderGridToTarget(albedoTarget, false, 0x2e5b33);
+  renderGridToTarget(normalTarget, true, 0x80c080);
 
   // Restore exact renderer state
   renderer.setScissorTest(prevScissorTest);
@@ -302,7 +364,7 @@ export function bakeHemiOctahedralImpostor(
   renderer.setRenderTarget(prevTarget);
 
   for (const m of albedoMats) m.dispose();
-  normalMat.dispose();
+  for (const nm of normalMats) nm.dispose();
 
   return {
     albedoTarget,
@@ -374,6 +436,7 @@ export function createHemiOctImpostorMaterial(opts: HemiOctMaterialOptions): THR
       varying float vCamDist;
       varying float vYawSin;
       varying float vYawCos;
+      varying vec3 vInstColor;
       flat varying vec2 vCell0;
       flat varying vec2 vCell1;
       flat varying vec2 vCell2;
@@ -394,6 +457,11 @@ export function createHemiOctImpostorMaterial(opts: HemiOctMaterialOptions): THR
       }
 
       void main() {
+        #ifdef USE_INSTANCING_COLOR
+          vInstColor = instanceColor;
+        #else
+          vInstColor = vec3(1.0);
+        #endif
         // Instance origin anchored cleanly at ground getExactRenderSurfaceHeight(x, z)
         vec3 baseW = (instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
         float instScale = length(instanceMatrix[0].xyz);
@@ -467,6 +535,7 @@ export function createHemiOctImpostorMaterial(opts: HemiOctMaterialOptions): THR
       varying float vCamDist;
       varying float vYawSin;
       varying float vYawCos;
+      varying vec3 vInstColor;
       flat varying vec2 vCell0;
       flat varying vec2 vCell1;
       flat varying vec2 vCell2;
@@ -524,6 +593,16 @@ export function createHemiOctImpostorMaterial(opts: HemiOctMaterialOptions): THR
         vec3 n2 = texture2D(uNormalAtlas, uv2).rgb * 2.0 - 1.0;
         vec3 nLocal = normalize(n0 * w0 + n1 * w1 + n2 * w2);
 
+        #ifdef USE_INSTANCING_COLOR
+          // Tint foliage pixels while preserving cool neutral bark tones (zero brown->green bleed)
+          float greenMask = smoothstep(0.0, 0.05, albedo.g - max(albedo.r, albedo.b) * 0.96);
+          float aLum = max(dot(albedo, vec3(0.299, 0.587, 0.114)), 0.001);
+          float iLum = max(dot(vInstColor, vec3(0.299, 0.587, 0.114)), 0.001);
+          float depthBias = mix(0.84, 1.12, clamp(iLum / 0.45, 0.0, 1.0));
+          vec3 tinted = vInstColor * (aLum / iLum) * depthBias;
+          albedo = mix(albedo, tinted, greenMask * 0.80);
+        #endif
+
         // Rotate reconstructed local normal back into world space using instance yaw
         vec3 nWorld = normalize(vec3(
           nLocal.x * vYawCos + nLocal.z * vYawSin,
@@ -535,19 +614,25 @@ export function createHemiOctImpostorMaterial(opts: HemiOctMaterialOptions): THR
         vec3 viewDir = normalize(vWorldPos - cameraPosition);
         float ndl = dot(nWorld, sun) * 0.5 + 0.5;
 
-        // Soft Genshin dual-band cel shading tuned to match hero LOD0/LOD1 canopy palette seamlessly
-        float band1 = smoothstep(0.32, 0.46, ndl);
-        float band2 = smoothstep(0.60, 0.74, ndl);
-        vec3 shadowCol = mix(albedo * mix(uOuterShadow * 1.10, uShadowTint * 1.35, 0.6), albedo * 0.56, 0.55);
-        vec3 midCol = albedo * vec3(0.95, 1.02, 0.88);
-        vec3 litCol = albedo * vec3(1.42, 1.48, 0.92);
+        // Soft Genshin dual-band cel shading synced with LOD0/LOD1 & all 6 day/night phases
+        float dayPop = smoothstep(-0.04, 0.28, uCycleSunY);
+        float band1 = smoothstep(0.32, 0.48, ndl);
+        float band2 = smoothstep(0.60, 0.76, ndl);
+        vec3 shadowTint = mix(uOuterShadow * 1.12, uCycleShadowTint * 1.44, 0.62);
+        vec3 litTint = mix(uCycleKeyCol * 1.08, vec3(1.16, 1.18, 0.90), dayPop * 0.45);
+        litTint = mix(litTint, vec3(0.62, 0.86, 1.16), uCycleMoonFactor * 0.70);
+        vec3 shadowCol = mix(albedo * shadowTint, albedo * 0.50, 0.45);
+        vec3 midCol = albedo * mix(vec3(0.95, 1.0, 0.92), litTint, 0.35);
+        vec3 litCol = albedo * litTint * 1.14;
         vec3 col = mix(shadowCol, midCol, band1);
-        col = mix(col, litCol, band2 * 0.78);
+        col = mix(col, litCol, band2 * 0.76);
+        col *= mix(0.60, 1.05, clamp(uCycleLightScale, 0.0, 1.0));
 
-        float rim = pow(1.0 - max(dot(nWorld, -viewDir), 0.0), 2.6);
-        float backSun = smoothstep(0.05, 0.85, dot(viewDir, sun));
-        col += vec3(0.45, 0.72, 0.18) * backSun * 0.22;
-        col += vec3(0.98, 0.94, 0.70) * rim * 0.14;
+        float rim = pow(1.0 - max(dot(nWorld, -viewDir), 0.0), 2.5);
+        float backSun = pow(max(dot(viewDir, sun), 0.0), 3.0);
+        vec3 sssCol = mix(vec3(0.56, 0.82, 0.20), uCycleKeyCol * 0.65, uCycleMoonFactor);
+        col += sssCol * backSun * 0.24 * mix(0.38, 1.0, dayPop);
+        col += mix(uCycleKeyCol, vec3(1.0, 0.95, 0.74), 0.35) * rim * mix(0.14, 0.20, uCycleMoonFactor);
 
         col = applyAerialPerspective(col, vTreeCenterW, viewDir, sun);
         col = applyAnimeColorGrade(col);
