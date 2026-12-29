@@ -105,6 +105,7 @@ function createBakeAlbedoMaterial(part: BakeImpostorPart): THREE.ShaderMaterial 
       uColor: { value: new THREE.Color(part.albedoHex) },
       uShadeBottom: { value: part.shadeBottom ?? 0.62 },
       uHasMap: { value: hasMap ? 1.0 : 0.0 },
+      uIsSrgb: { value: part.isSrgb ? 1.0 : 0.0 },
       uMap: { value: part.map ?? null },
       uAlphaTest: { value: part.alphaTest ?? 0.44 },
       uUseCrownAo: { value: part.useCrownAo ? 1.0 : 0.0 },
@@ -129,6 +130,7 @@ function createBakeAlbedoMaterial(part: BakeImpostorPart): THREE.ShaderMaterial 
       uniform vec3 uColor;
       uniform float uShadeBottom;
       uniform float uHasMap;
+      uniform float uIsSrgb;
       uniform sampler2D uMap;
       uniform float uAlphaTest;
       uniform float uUseCrownAo;
@@ -141,8 +143,9 @@ function createBakeAlbedoMaterial(part: BakeImpostorPart): THREE.ShaderMaterial 
         if (uHasMap > 0.5) {
           vec4 tex = texture2D(uMap, vUv);
           if (tex.a < uAlphaTest) discard;
-          // Decode sRGB canvas texture to linear so lighting/grading matches LOD0/LOD1
-          baseCol *= pow(max(tex.rgb, vec3(0.0)), vec3(2.2));
+          // Decode sRGB canvas texture to linear only when GPU texture colorSpace is NoColorSpace
+          vec3 mapCol = uIsSrgb > 0.5 ? tex.rgb : pow(max(tex.rgb, vec3(0.0)), vec3(2.2));
+          baseCol *= mapCol;
         }
         // Subtle baked ambient occlusion (sun direction stays 100% dynamic!)
         float ao = uUseCrownAo > 0.5
@@ -196,6 +199,7 @@ export interface BakeImpostorPart {
   albedoHex: number;
   shadeBottom?: number;
   map?: THREE.Texture;
+  isSrgb?: boolean;
   alphaTest?: number;
   doubleSide?: boolean;
   useCrownAo?: boolean;
@@ -205,6 +209,7 @@ export interface BakeImpostorOptions {
   gridSize?: number; // default 6 (36 views)
   atlasRes?: number; // 1024 mobile / 1536 desktop
   paddingPx?: number; // explicit gutter between cells to stop mipmap bleed
+  clearHex?: number; // foliage-matched background RGB to prevent dark cutout halos
 }
 
 /**
@@ -351,7 +356,7 @@ export function bakeHemiOctahedralImpostor(
   };
 
   // Clear alpha=0 pixels with foliage-matched RGB (no dark bilinear cutout halos!)
-  renderGridToTarget(albedoTarget, false, 0x2e5b33);
+  renderGridToTarget(albedoTarget, false, opts.clearHex ?? 0x3b6e44);
   renderGridToTarget(normalTarget, true, 0x80c080);
 
   // Restore exact renderer state
@@ -390,6 +395,9 @@ export interface HemiOctMaterialOptions {
   maxDist: number;   // e.g. 1350 u
   shadowTintHex: number;
   outerShadowHex: number;
+  alphaTest?: number;
+  mipBoost?: number;
+  isConifer?: boolean;
 }
 
 /**
@@ -397,10 +405,12 @@ export interface HemiOctMaterialOptions {
  * - Rotates quad toward camera (full 3D spherical billboard pivoted at ground center!)
  * - Computes 3-cell barycentric blending across hemi-octahedral views
  * - Dynamic cel-shading using reconstructed world-space normals
- * - Alpha cutout (alphaTest 0.45, FrontSide) + Bayer 4x4 ordered dither crossfade
+ * - Alpha cutout (configurable alphaTest, FrontSide) + Bayer 4x4 ordered dither crossfade
  */
 export function createHemiOctImpostorMaterial(opts: HemiOctMaterialOptions): THREE.ShaderMaterial {
   const { atlas, sunDir, sharedAnimeGlsl, fadeStart, fadeBand = 12, maxDist } = opts;
+  const alphaTestVal = opts.alphaTest ?? 0.45;
+  const mipBoostVal = opts.mipBoost ?? 0.12;
   const cellFull = Math.floor(atlas.atlasRes / atlas.gridSize);
   const uvCellSpan = cellFull / atlas.atlasRes;
   const uvPad = atlas.paddingPx / atlas.atlasRes;
@@ -422,9 +432,12 @@ export function createHemiOctImpostorMaterial(opts: HemiOctMaterialOptions): THR
       uMaxDist: { value: maxDist },
       uShadowTint: { value: new THREE.Color(opts.shadowTintHex) },
       uOuterShadow: { value: new THREE.Color(opts.outerShadowHex) },
+      uAlphaTest: { value: alphaTestVal },
+      uMipBoost: { value: mipBoostVal },
+      uIsConifer: { value: opts.isConifer ? 1.0 : 0.0 },
     },
     side: THREE.FrontSide,
-    alphaTest: 0.45,
+    alphaTest: alphaTestVal,
     vertexShader: /* glsl */ `
       uniform float uGridSize;
       uniform float uCaptureRadius;
@@ -528,6 +541,9 @@ export function createHemiOctImpostorMaterial(opts: HemiOctMaterialOptions): THR
       uniform float uMaxDist;
       uniform vec3 uShadowTint;
       uniform vec3 uOuterShadow;
+      uniform float uAlphaTest;
+      uniform float uMipBoost;
+      uniform float uIsConifer;
 
       varying vec2 vQuadUv;
       varying vec3 vWorldPos;
@@ -580,7 +596,8 @@ export function createHemiOctImpostorMaterial(opts: HemiOctMaterialOptions): THR
         vec4 a2 = texture2D(uAlbedoAtlas, uv2);
 
         float alpha = a0.a * vBary.x + a1.a * vBary.y + a2.a * vBary.z;
-        if (alpha < 0.45) discard;
+        float covBoost = mix(1.0, 1.0 + uMipBoost, smoothstep(140.0, 520.0, vCamDist));
+        if (clamp(alpha * covBoost, 0.0, 1.0) < uAlphaTest) discard;
 
         float w0 = a0.a * vBary.x;
         float w1 = a1.a * vBary.y;
@@ -593,14 +610,17 @@ export function createHemiOctImpostorMaterial(opts: HemiOctMaterialOptions): THR
         vec3 n2 = texture2D(uNormalAtlas, uv2).rgb * 2.0 - 1.0;
         vec3 nLocal = normalize(n0 * w0 + n1 * w1 + n2 * w2);
 
+        float warmMask = 0.0;
+        float greenMask = 0.0;
         #ifdef USE_INSTANCING_COLOR
-          // Tint foliage pixels while preserving cool neutral bark tones (zero brown->green bleed)
-          float greenMask = smoothstep(0.0, 0.05, albedo.g - max(albedo.r, albedo.b) * 0.96);
+          // Tint foliage pixels while preserving neutral white birch & warm brown bark (zero green/yellow trunk bleed)
+          greenMask = smoothstep(0.02, 0.09, albedo.g - max(albedo.r, albedo.b) * 0.98);
+          warmMask = smoothstep(0.04, 0.24, vInstColor.r - vInstColor.g * 0.72) * greenMask;
           float aLum = max(dot(albedo, vec3(0.299, 0.587, 0.114)), 0.001);
           float iLum = max(dot(vInstColor, vec3(0.299, 0.587, 0.114)), 0.001);
-          float depthBias = mix(0.84, 1.12, clamp(iLum / 0.45, 0.0, 1.0));
+          float depthBias = mix(0.84, 1.04, clamp(iLum / 0.48, 0.0, 1.0));
           vec3 tinted = vInstColor * (aLum / iLum) * depthBias;
-          albedo = mix(albedo, tinted, greenMask * 0.80);
+          albedo = mix(albedo, tinted, greenMask * 0.94);
         #endif
 
         // Rotate reconstructed local normal back into world space using instance yaw
@@ -614,25 +634,34 @@ export function createHemiOctImpostorMaterial(opts: HemiOctMaterialOptions): THR
         vec3 viewDir = normalize(vWorldPos - cameraPosition);
         float ndl = dot(nWorld, sun) * 0.5 + 0.5;
 
-        // Soft Genshin dual-band cel shading synced with LOD0/LOD1 & all 6 day/night phases
+        // Soft Genshin dual-band cel shading synced with LOD0/LOD1 & all 6 day/night phases (no pastel wash!)
         float dayPop = smoothstep(-0.04, 0.28, uCycleSunY);
-        float band1 = smoothstep(0.32, 0.48, ndl);
-        float band2 = smoothstep(0.60, 0.76, ndl);
-        vec3 shadowTint = mix(uOuterShadow * 1.12, uCycleShadowTint * 1.44, 0.62);
-        vec3 litTint = mix(uCycleKeyCol * 1.08, vec3(1.16, 1.18, 0.90), dayPop * 0.45);
-        litTint = mix(litTint, vec3(0.62, 0.86, 1.16), uCycleMoonFactor * 0.70);
-        vec3 shadowCol = mix(albedo * shadowTint, albedo * 0.50, 0.45);
-        vec3 midCol = albedo * mix(vec3(0.95, 1.0, 0.92), litTint, 0.35);
-        vec3 litCol = albedo * litTint * 1.14;
+        float band1 = smoothstep(0.30, 0.48, ndl);
+        float band2 = smoothstep(0.58, 0.78, ndl);
+        vec3 coolShade = mix(uOuterShadow * 1.04, uCycleShadowTint * 1.24, 0.58);
+        vec3 warmShade = mix(uCycleShadowTint * 0.88, vec3(0.66, 0.38, 0.24), dayPop * 0.76);
+        vec3 shadowTint = mix(coolShade, warmShade, warmMask);
+        vec3 litTint = mix(uCycleKeyCol * 0.98, vec3(1.03, 1.02, 0.86), dayPop * 0.32);
+        vec3 moonTint = mix(vec3(0.62, 0.82, 1.12), vec3(0.42, 0.56, 0.72), uIsConifer);
+        litTint = mix(litTint, moonTint, uCycleMoonFactor * mix(0.65, 0.52, uIsConifer));
+        vec3 shadowFloor = albedo * mix(0.28, 0.42, dayPop);
+        shadowFloor = mix(shadowFloor, albedo * mix(0.22, 0.34, dayPop), uIsConifer);
+        vec3 shadowCol = max(mix(albedo * shadowTint, albedo * 0.48, 0.42), shadowFloor);
+        vec3 midCol = albedo * mix(vec3(0.92, 0.96, 0.92), litTint, 0.34);
+        vec3 litCol = albedo * litTint * mix(1.04, 0.96, uIsConifer);
         vec3 col = mix(shadowCol, midCol, band1);
-        col = mix(col, litCol, band2 * 0.76);
-        col *= mix(0.60, 1.05, clamp(uCycleLightScale, 0.0, 1.0));
+        col = mix(col, litCol, band2 * 0.70);
+        col *= mix(0.60, 1.00, clamp(uCycleLightScale, 0.0, 1.0));
 
-        float rim = pow(1.0 - max(dot(nWorld, -viewDir), 0.0), 2.5);
-        float backSun = pow(max(dot(viewDir, sun), 0.0), 3.0);
-        vec3 sssCol = mix(vec3(0.56, 0.82, 0.20), uCycleKeyCol * 0.65, uCycleMoonFactor);
-        col += sssCol * backSun * 0.24 * mix(0.38, 1.0, dayPop);
-        col += mix(uCycleKeyCol, vec3(1.0, 0.95, 0.74), 0.35) * rim * mix(0.14, 0.20, uCycleMoonFactor);
+        float rim = pow(1.0 - max(dot(nWorld, -viewDir), 0.0), 2.8);
+        float backSun = pow(max(dot(viewDir, sun), 0.0), 3.6);
+        vec3 sssBase = mix(vec3(0.46, 0.74, 0.20), vec3(0.88, 0.56, 0.24), warmMask);
+        vec3 sssCol = mix(sssBase, uCycleKeyCol * 0.60, uCycleMoonFactor);
+        float coniferSssScale = mix(1.0, mix(0.18, 0.55, dayPop), uIsConifer);
+        float coniferRimScale = mix(1.0, mix(0.20, 0.52, dayPop), uIsConifer);
+        col += sssCol * backSun * 0.14 * mix(0.32, 1.0, dayPop) * greenMask * coniferSssScale;
+        col += mix(uCycleKeyCol, vec3(0.98, 0.92, 0.76), 0.28) * rim * mix(0.07, 0.12, uCycleMoonFactor) * coniferRimScale;
+        col = col / (1.0 + max(col - 0.82, vec3(0.0)) * 0.55);
 
         col = applyAerialPerspective(col, vTreeCenterW, viewDir, sun);
         col = applyAnimeColorGrade(col);

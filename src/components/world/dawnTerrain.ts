@@ -1298,6 +1298,267 @@ export const DAWN_TREE_PALETTE = {
   goldenAccent: 0xd6ae3e,
 } as const;
 
+export type IslandBiomeId = 'dawn' | 'drum_winter' | 'tropical' | 'autumn';
+
+export type TreeSpeciesId =
+  | 'oak'
+  | 'tallOval'
+  | 'birch'
+  | 'palm'
+  | 'weepingOrUmbrella'
+  | 'deadTree'
+  | 'stump'
+  | 'pine'
+  | 'snowPine'
+  | 'sakura'
+  | 'bareFrostedTree'
+  | 'bamboo';
+
+export type TreeZoneTag =
+  | 'meadow'
+  | 'valley'
+  | 'corvo'
+  | 'road'
+  | 'coastHigh'
+  | 'highLedge'
+  | 'ridge'
+  | 'river'
+  | 'goaEdge'
+  | 'beach'
+  | 'clearing'
+  | 'grayTerminal'
+  | 'forestEdge';
+
+export interface IslandTreeSpeciesConfig {
+  readonly weight: number;
+  readonly foliageHexes: readonly number[];
+  readonly barkHex: number;
+  readonly allowedZones: readonly TreeZoneTag[];
+}
+
+export interface IslandTreeBiomePreset {
+  readonly id: IslandBiomeId;
+  readonly label: string;
+  readonly weights: Readonly<Record<TreeSpeciesId, number>>;
+  readonly species: Readonly<Partial<Record<TreeSpeciesId, IslandTreeSpeciesConfig>>>;
+}
+
+/** Active biome for the current island scene (Isla Dawn = East Blue temperate/coastal). */
+export const ACTIVE_ISLAND_BIOME: IslandBiomeId = 'dawn';
+
+/**
+ * Reusable biome-driven tree registry for Isla Dawn & future One Piece islands.
+ * Any species with weight === 0 is completely skipped during InstancedMesh & impostor creation.
+ */
+export const ISLAND_TREE_BIOMES: Readonly<Record<IslandBiomeId, IslandTreeBiomePreset>> = {
+  dawn: {
+    id: 'dawn',
+    label: 'Isla Dawn (East Blue templada/costera)',
+    weights: {
+      oak: 0.38,
+      tallOval: 0.23,
+      birch: 0.14,
+      palm: 0.10,
+      weepingOrUmbrella: 0.07,
+      deadTree: 0.05,
+      stump: 0.03,
+      pine: 0,
+      snowPine: 0,
+      sakura: 0,
+      bareFrostedTree: 0,
+      bamboo: 0,
+    },
+    species: {
+      oak: {
+        weight: 0.38,
+        foliageHexes: [0x267d47, 0x3fa441, 0x74bf3a, 0xdf9b30, 0xc9553b],
+        barkHex: 0x9e7856,
+        allowedZones: ['meadow', 'valley', 'corvo', 'road', 'coastHigh'],
+      },
+      tallOval: {
+        weight: 0.23,
+        foliageHexes: [0x3b8a49, 0x5aa33c, 0x7fa638],
+        barkHex: 0x8f6b4b,
+        allowedZones: ['meadow', 'valley', 'corvo', 'highLedge', 'ridge'],
+      },
+      birch: {
+        weight: 0.14,
+        foliageHexes: [0xb8db36, 0xcee642, 0xefc432],
+        barkHex: 0xeceae2,
+        allowedZones: ['river', 'goaEdge', 'meadow', 'highLedge'],
+      },
+      palm: {
+        weight: 0.10,
+        foliageHexes: [0x3d9e42, 0x5cb342],
+        barkHex: 0x9e8d76,
+        allowedZones: ['beach'],
+      },
+      weepingOrUmbrella: {
+        weight: 0.07,
+        foliageHexes: [0x35964e, 0x68b645],
+        barkHex: 0x947052,
+        allowedZones: ['river', 'clearing', 'meadow'],
+      },
+      deadTree: {
+        weight: 0.05,
+        foliageHexes: [],
+        barkHex: 0x6e6359,
+        allowedZones: ['grayTerminal'],
+      },
+      stump: {
+        weight: 0.03,
+        foliageHexes: [0xa48460],
+        barkHex: 0x7a634d,
+        allowedZones: ['grayTerminal', 'forestEdge'],
+      },
+      bamboo: {
+        weight: 0, // Placed strictly as 1 scenic grove flanking Mt. Corvo shaded corridor
+        foliageHexes: [0x3f8c4f, 0x5ca858],
+        barkHex: 0x69904b,
+        allowedZones: ['corvo', 'road'],
+      },
+    },
+  },
+  drum_winter: {
+    id: 'drum_winter',
+    label: 'Isla Drum (invierno/alpina)',
+    weights: {
+      oak: 0,
+      tallOval: 0,
+      birch: 0,
+      palm: 0,
+      weepingOrUmbrella: 0,
+      deadTree: 0,
+      stump: 0.04,
+      pine: 0,
+      snowPine: 0.54,
+      sakura: 0.16,
+      bareFrostedTree: 0.26,
+      bamboo: 0,
+    },
+    species: {
+      snowPine: {
+        weight: 0.54,
+        foliageHexes: [0x265950, 0x3b6e62, 0xd9e8ee],
+        barkHex: 0x7b5c49,
+        allowedZones: ['meadow', 'corvo', 'highLedge', 'ridge'],
+      },
+      bareFrostedTree: {
+        weight: 0.26,
+        foliageHexes: [],
+        barkHex: 0x94a3b8,
+        allowedZones: ['valley', 'corvo', 'highLedge', 'ridge'],
+      },
+      sakura: {
+        weight: 0.16,
+        foliageHexes: [0xf4b6c8, 0xfad8e2],
+        barkHex: 0x7f655c,
+        allowedZones: ['clearing', 'highLedge', 'ridge'],
+      },
+      stump: {
+        weight: 0.04,
+        foliageHexes: [0xa48460],
+        barkHex: 0x7a634d,
+        allowedZones: ['forestEdge'],
+      },
+    },
+  },
+  tropical: {
+    id: 'tropical',
+    label: 'Archipiélago tropical',
+    weights: {
+      oak: 0.16,
+      tallOval: 0.08,
+      birch: 0,
+      palm: 0.52,
+      weepingOrUmbrella: 0.24,
+      deadTree: 0,
+      stump: 0,
+      pine: 0,
+      snowPine: 0,
+      sakura: 0,
+      bareFrostedTree: 0,
+      bamboo: 0,
+    },
+    species: {
+      palm: {
+        weight: 0.52,
+        foliageHexes: [0x349b3c, 0x56b640, 0x77c43c],
+        barkHex: 0xa29076,
+        allowedZones: ['beach', 'coastHigh', 'meadow'],
+      },
+      weepingOrUmbrella: {
+        weight: 0.24,
+        foliageHexes: [0x2d8d47, 0x59b044],
+        barkHex: 0x8e6b4f,
+        allowedZones: ['valley', 'river', 'clearing'],
+      },
+      oak: {
+        weight: 0.16,
+        foliageHexes: [0x2f8a48, 0x54b442],
+        barkHex: 0x947052,
+        allowedZones: ['meadow', 'corvo'],
+      },
+      tallOval: {
+        weight: 0.08,
+        foliageHexes: [0x3b9249, 0x62aa3c],
+        barkHex: 0x8b684b,
+        allowedZones: ['highLedge', 'ridge'],
+      },
+    },
+  },
+  autumn: {
+    id: 'autumn',
+    label: 'Bosque otoñal templado',
+    weights: {
+      oak: 0.42,
+      tallOval: 0.22,
+      birch: 0.28,
+      palm: 0,
+      weepingOrUmbrella: 0.05,
+      deadTree: 0,
+      stump: 0.03,
+      pine: 0,
+      snowPine: 0,
+      sakura: 0,
+      bareFrostedTree: 0,
+      bamboo: 0,
+    },
+    species: {
+      oak: {
+        weight: 0.42,
+        foliageHexes: [0xc9553b, 0xdf822c, 0x3b8a49],
+        barkHex: 0x8c684a,
+        allowedZones: ['meadow', 'valley', 'corvo', 'road'],
+      },
+      birch: {
+        weight: 0.28,
+        foliageHexes: [0xe5ba30, 0xf2d154, 0xd99028],
+        barkHex: 0xd4ccc0,
+        allowedZones: ['river', 'goaEdge', 'meadow'],
+      },
+      tallOval: {
+        weight: 0.22,
+        foliageHexes: [0xb8662c, 0xd69632, 0x5d8c3a],
+        barkHex: 0x846247,
+        allowedZones: ['highLedge', 'ridge', 'corvo'],
+      },
+      weepingOrUmbrella: {
+        weight: 0.05,
+        foliageHexes: [0xd99e2d, 0x8f9e38],
+        barkHex: 0x8d694d,
+        allowedZones: ['river', 'clearing'],
+      },
+      stump: {
+        weight: 0.03,
+        foliageHexes: [0xa48460],
+        barkHex: 0x7a634d,
+        allowedZones: ['forestEdge'],
+      },
+    },
+  },
+};
+
 export interface DawnTreePlacement {
   x: number;
   y: number;
@@ -1306,7 +1567,8 @@ export interface DawnTreePlacement {
   scaleY: number;
   rotY: number;
   radius: number;
-  kind: 0 | 1; // 0 = broadleaf, 1 = mountain/coastal pine
+  kind: 0 | 1; // 0 = temperate broadleaf, 1 = conifer/dry legacy slot
+  speciesHint?: TreeSpeciesId;
   tintHex: number;
   isHero?: boolean;
 }
@@ -1362,6 +1624,71 @@ export function getDawnGroveDensity(
   return macro * 0.50 + detail * 0.32 + fine * 0.18;
 }
 
+export type DawnRoadArchetype = 'meadow' | 'forest' | 'slope';
+
+export interface DawnRoadArchetypeWeights {
+  meadow: number;
+  forest: number;
+  slope: number;
+}
+
+const _roadArchNormScratch: Vec3Like = { x: 0, y: 1, z: 0 };
+
+/**
+ * Deterministic smooth weights for the 3 organic dirt-road archetypes along Isla Dawn:
+ * - A (`meadow`, ~40%): open sunlit meadows, clear sightlines, grass biting edges & flowers
+ * - B (`forest`, ~35%): shaded forest corridor (lanterns, rock clusters, low blue-green shrubs)
+ * - C (`slope`, ~25%): hillside/riverbank stretch with embedded slate slabs & retaining rocks
+ */
+export function getDawnRoadArchetypeWeights(
+  x: number,
+  z: number,
+  seed: number = DAWN_TREE_SEED,
+): DawnRoadArchetypeWeights {
+  const y = getExactRenderSurfaceHeight(x, z);
+  getExactRenderSurfaceNormal(x, z, _roadArchNormScratch);
+  const ny = _roadArchNormScratch.y;
+  const mask = getDawnTerrainMask(x, z);
+  const grove = getDawnGroveDensity(x, z, seed);
+  const riverClr = mask.riverDist - mask.riverHalfWidth;
+  const roadNoise = seededValueNoise2d(x / 92 + 31.7, z / 92 - 19.3, seed + 613);
+  const microNoise = seededValueNoise2d(x / 44 - 8.2, z / 44 + 14.9, seed + 641);
+  const bandNoise = roadNoise * 0.72 + microNoise * 0.28;
+
+  // Slope/hillside affinity (Archetype C — ~25%, naturally tracks actual climbs & retaining terrain)
+  const steepScore = smoothstep(0.996, 0.94, ny);
+  const elevScore = smoothstep(20, 42, y);
+  const riverScore = 1 - smoothstep(10, 42, riverClr);
+  const slopeRaw = clamp(Math.max(steepScore, elevScore, riverScore) + (bandNoise - 0.5) * 0.14, 0, 1);
+
+  // Shaded forest corridor affinity (Archetype B — ~35%, tracks dense groves & inland Corvo road)
+  const dCorvo = Math.hypot(x - DAWN_ZONE_ANCHORS.mtCorvoPeak.x, z - DAWN_ZONE_ANCHORS.mtCorvoPeak.z);
+  const corvoBias = (1 - smoothstep(180, 420, dCorvo)) * 0.04;
+  const forestScore = clamp(grove + corvoBias + (bandNoise - 0.5) * 0.06, 0, 1);
+
+  // Smooth continuous weights calibrated to actual Isla Dawn road percentiles (~40% A, ~35% B, ~25% C)
+  const sW = smoothstep(0.72, 0.96, slopeRaw) * 2.2;
+  const fW = (1 - smoothstep(0.78, 0.98, slopeRaw)) * smoothstep(0.41, 0.54, forestScore) * 1.45;
+  const mW = (1 - smoothstep(0.78, 0.98, slopeRaw)) * (1 - smoothstep(0.43, 0.56, forestScore)) * 1.25 + 0.08;
+  const sum = sW + fW + mW || 1;
+  return {
+    meadow: mW / sum,
+    forest: fW / sum,
+    slope: sW / sum,
+  };
+}
+
+export function getDawnRoadArchetype(
+  x: number,
+  z: number,
+  seed: number = DAWN_TREE_SEED,
+): DawnRoadArchetype {
+  const w = getDawnRoadArchetypeWeights(x, z, seed);
+  if (w.slope >= w.forest && w.slope >= w.meadow) return 'slope';
+  if (w.forest >= w.meadow) return 'forest';
+  return 'meadow';
+}
+
 function getForestClearingMask(x: number, z: number, seed: number): number {
   // Medium-scale (~54 u) glade carving noise so dense forest zones open into 18–38 u clearings
   return seededValueNoise2d(x / 54 + 21.1, z / 54 - 16.4, seed + 251);
@@ -1390,8 +1717,16 @@ export const HERO_LANDMARK_SPOTS: readonly {
   readonly tintHex: number;
 }[] = [
   { x: 650, z: 220, scale: 2.86, rotY: 0.72, tintHex: DAWN_TREE_PALETTE.meadow },
-  { x: 525, z: -155, scale: 3.05, rotY: 2.15, tintHex: DAWN_TREE_PALETTE.goldenAccent },
+  { x: 525, z: -155, scale: 3.05, rotY: 2.15, tintHex: 0xf4ae3c },
 ];
+
+/** Single small scenic bamboo grove flanking Mt. Corvo shaded forest corridor (far from coast, Goa & Gray Terminal). */
+export const DAWN_BAMBOO_GROVE_CENTER = {
+  x: 467,
+  z: 99,
+  radius: 15.5,
+  targetCount: 62,
+} as const;
 
 /**
  * Generates the single authoritative deterministic tree catalog shared across
@@ -1507,6 +1842,12 @@ export function generateDawnTreePlacements(
     return DAWN_TREE_PALETTE.meadow;
   };
 
+  const activeBiome = ISLAND_TREE_BIOMES[ACTIVE_ISLAND_BIOME];
+  const allowAlpinePine = activeBiome.weights.pine > 0;
+  const allowDeadTree = activeBiome.weights.deadTree > 0;
+  const allowStump = activeBiome.weights.stump > 0;
+  const allowPalm = activeBiome.weights.palm > 0;
+
   const pickTreeKind = (
     y: number,
     ny: number,
@@ -1514,10 +1855,10 @@ export function generateDawnTreePlacements(
     isForestZone: boolean,
     parentKind: 0 | 1 | null,
   ): 0 | 1 => {
+    if (!allowAlpinePine) return 0;
     if (y > 38 || ny < 0.85) return rng() < 0.62 ? 1 : 0;
     if (y > 24 || coastSdf > -40) return rng() < 0.30 ? 1 : 0;
     if (parentKind === 1) return rng() < 0.58 ? 1 : 0;
-    // Occasional transitional pine on rolling meadows & forest edges so conifers aren't trapped in one corner
     if (isForestZone && rng() < 0.12) return 1;
     return rng() < 0.08 ? 1 : 0;
   };
@@ -1534,24 +1875,44 @@ export function generateDawnTreePlacements(
       const site = evalSite(jx, jz);
       if (!site) continue;
 
-      // Gray Terminal: core mostly bare; sparse gnarled rim pines only
-      if (site.mask.gray > 0.20) {
-        if (site.mask.gray > 0.48 || rng() > 0.10) continue;
-        if (!canFit(jx, jz, 8.5)) continue;
-        const base = 1.30 + rng() * 0.52;
-        const scaleXZ = base * (0.94 + rng() * 0.10);
-        const scaleY = base * (1.06 + rng() * 0.18);
-        pushTree({
-          x: jx,
-          y: site.y,
-          z: jz,
-          scaleXZ,
-          scaleY,
-          rotY: rng() * Math.PI * 2,
-          radius: 0.40 * scaleXZ,
-          kind: 1,
-          tintHex: DAWN_TREE_PALETTE.warmOlive,
-        });
+      // Gray Terminal: barren waste — gnarled leafless dead trees & rooted stumps ONLY (zero lush pines!)
+      if (site.mask.gray > 0.16) {
+        if (!allowDeadTree && !allowStump) continue;
+        const density = site.mask.gray > 0.50 ? 0.52 : 0.62;
+        if (rng() > density) continue;
+        if (!canFit(jx, jz, 10.5)) continue;
+        const isStump = allowStump && (!allowDeadTree || rng() < 0.34);
+        if (isStump) {
+          const sBase = 1.05 + rng() * 0.55;
+          pushTree({
+            x: jx,
+            y: site.y,
+            z: jz,
+            scaleXZ: sBase * (0.94 + rng() * 0.22),
+            scaleY: sBase * (0.85 + rng() * 0.30),
+            rotY: rng() * Math.PI * 2,
+            radius: 0.56 * sBase,
+            kind: 0,
+            speciesHint: 'stump',
+            tintHex: 0x7a634d,
+          });
+        } else {
+          const base = 1.08 + rng() * 0.54;
+          const scaleXZ = base * (0.92 + rng() * 0.18);
+          const scaleY = base * (0.96 + rng() * 0.24);
+          pushTree({
+            x: jx,
+            y: site.y,
+            z: jz,
+            scaleXZ,
+            scaleY,
+            rotY: rng() * Math.PI * 2,
+            radius: 0.42 * scaleXZ,
+            kind: 0,
+            speciesHint: 'deadTree',
+            tintHex: 0x6e6359,
+          });
+        }
         continue;
       }
 
@@ -1776,6 +2137,108 @@ export function generateDawnTreePlacements(
           radius: 0.41 * cBase,
           kind: cKind,
           tintHex: rng() < 0.75 ? microTint : DAWN_TREE_PALETTE.meadow,
+        });
+      }
+    }
+  }
+
+  // 4) Dedicated coastal palm pass — STRICTLY low sandy beach & shoreline strip ONLY (0 on mountains/Goa!)
+  if (allowPalm) {
+    const palmStep = 21;
+    for (let z = DAWN_HEIGHTFIELD_MIN_Z + 90; z <= DAWN_HEIGHTFIELD_MAX_Z - 90; z += palmStep) {
+      for (let x = DAWN_HEIGHTFIELD_MIN_X + 90; x <= DAWN_HEIGHTFIELD_MAX_X - 90; x += palmStep) {
+        const px = x + (rng() - 0.5) * palmStep * 0.82;
+        const pz = z + (rng() - 0.5) * palmStep * 0.82;
+        if (!isInsideDawnIsland(px, pz)) continue;
+        if (Math.hypot(px - spawnX, pz - spawnZ) < 18.0) continue;
+        if (getDawnPathWorldDistance(px, pz) < 9.5) continue;
+
+        const mask = getDawnTerrainMask(px, pz);
+        if (mask.goa > 0.10 || mask.gray > 0.10 || mask.dadan > 0.20) continue;
+        // Strict low sandy coastal belt only (never inland mountains or high cliffs!)
+        if (mask.coastSdf < -52 || mask.coastSdf > -5.5) continue;
+        const riverClr = mask.riverDist - mask.riverHalfWidth;
+        if (riverClr < 12.0) continue;
+
+        const py = getExactRenderSurfaceHeight(px, pz);
+        if (py < 1.15 || py > 7.6) continue;
+        getExactRenderSurfaceNormal(px, pz, nTmp);
+        if (nTmp.y < 0.84) continue;
+        if (!canFit(px, pz, 7.6)) continue;
+        if (rng() > 0.56) continue;
+
+        const base = 1.02 + rng() * 0.44;
+        const scaleXZ = base * (0.92 + rng() * 0.14);
+        const scaleY = base * (0.96 + rng() * 0.26);
+        pushTree({
+          x: px,
+          y: py,
+          z: pz,
+          scaleXZ,
+          scaleY,
+          rotY: rng() * Math.PI * 2,
+          radius: 0.34 * scaleXZ,
+          kind: 0,
+          speciesHint: 'palm',
+          tintHex: rng() < 0.55 ? 0x3d9e42 : 0x5cb342,
+        });
+
+        // Natural loose companion leaning palm (~45% chance)
+        if (rng() < 0.45) {
+          const ca = rng() * Math.PI * 2;
+          const cd = 5.4 + rng() * 4.8;
+          const cx = px + Math.cos(ca) * cd;
+          const cz = pz + Math.sin(ca) * cd;
+          if (!isInsideDawnIsland(cx, cz)) continue;
+          if (Math.hypot(cx - spawnX, cz - spawnZ) < 18.0) continue;
+          if (getDawnPathWorldDistance(cx, cz) < 9.5) continue;
+          const cm = getDawnTerrainMask(cx, cz);
+          if (cm.goa > 0.10 || cm.gray > 0.10 || cm.coastSdf < -52 || cm.coastSdf > -5.5) continue;
+          if (cm.riverDist - cm.riverHalfWidth < 12.0) continue;
+          const cy = getExactRenderSurfaceHeight(cx, cz);
+          if (cy < 1.15 || cy > 7.6) continue;
+          getExactRenderSurfaceNormal(cx, cz, nTmp);
+          if (nTmp.y < 0.84 || !canFit(cx, cz, 5.2)) continue;
+          const cBase = 0.78 + rng() * 0.30;
+          pushTree({
+            x: cx,
+            y: cy,
+            z: cz,
+            scaleXZ: cBase * (0.92 + rng() * 0.12),
+            scaleY: cBase * (0.94 + rng() * 0.24),
+            rotY: rng() * Math.PI * 2,
+            radius: 0.32 * cBase,
+            kind: 0,
+            speciesHint: 'palm',
+            tintHex: rng() < 0.5 ? 0x3d9e42 : 0x5cb342,
+          });
+        }
+      }
+    }
+  }
+
+  // 5) Rare forest-edge rooted stumps (strictly away from roads/beaches/Goa)
+  if (allowStump) {
+    const stumpStep = 92;
+    for (let z = DAWN_HEIGHTFIELD_MIN_Z + 140; z <= DAWN_HEIGHTFIELD_MAX_Z - 140; z += stumpStep) {
+      for (let x = DAWN_HEIGHTFIELD_MIN_X + 140; x <= DAWN_HEIGHTFIELD_MAX_X - 140; x += stumpStep) {
+        const sx = x + (rng() - 0.5) * 62;
+        const sz = z + (rng() - 0.5) * 62;
+        const site = evalSite(sx, sz);
+        if (!site || site.mask.gray > 0.16 || site.y < 8.5 || site.mask.coastSdf > -46) continue;
+        if (rng() > 0.28 || !canFit(sx, sz, 7.5)) continue;
+        const sBase = 0.96 + rng() * 0.42;
+        pushTree({
+          x: sx,
+          y: site.y,
+          z: sz,
+          scaleXZ: sBase * (0.94 + rng() * 0.18),
+          scaleY: sBase * (0.86 + rng() * 0.24),
+          rotY: rng() * Math.PI * 2,
+          radius: 0.54 * sBase,
+          kind: 0,
+          speciesHint: 'stump',
+          tintHex: 0x7a634d,
         });
       }
     }

@@ -7,6 +7,7 @@ import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { Pass } from 'three/examples/jsm/postprocessing/Pass.js';
 import {
+  DAWN_BAMBOO_GROVE_CENTER,
   DAWN_CELL_SIZE_X,
   DAWN_CELL_SIZE_Z,
   DAWN_CHUNK_COLS,
@@ -33,11 +34,16 @@ import {
   DAWN_TREE_SEED,
   DAWN_ZONE_ANCHORS,
   HERO_LANDMARK_SPOTS,
+  ACTIVE_ISLAND_BIOME,
+  ISLAND_TREE_BIOMES,
+  type TreeSpeciesId,
   createSeededRng,
   generateDawnTreePlacements,
   getDawnGroveDensity,
   getDawnGridVertexHeight,
   getDawnPathWorldDistance,
+  getDawnRoadArchetype,
+  getDawnRoadArchetypeWeights,
   getDawnTerrainHeight,
   getDawnTerrainMask,
   getDawnTerrainSmoothNormal,
@@ -347,19 +353,19 @@ const ROCK_LOD0_DIST = 180.0;
 const ROCK_LOD1_DIST = 1150.0;
 const SHRUB_LOD_DIST = 210.0;
 
-// Ring-buffered lush Windrise meadow layers around player (PC high density, ~0.45x on small touch mobile)
+// Ring-buffered lush Windrise meadow layers around player (PC max carpet, ~58-60% on touch mobile)
 const GRASS_CELL_SIZE = 8.0;
 const MID_GRASS_CELL_SIZE = 16.0;
 const LOW_GRASS_RADIUS_DEFAULT = 80.0;
 const LOW_GRASS_RADIUS_LOW_FPS = 48.0;
 const TALL_GRASS_RADIUS_DEFAULT = 224.0;
 const TALL_GRASS_RADIUS_LOW_FPS = 136.0;
-const LOW_GRASS_PER_CELL_PC = 152; // ~48k-52k active tufts inside 0..80 u!
-const LOW_GRASS_PER_CELL_MOBILE = 68; // ~0.45x on touch mobile
-const TALL_GRASS_PER_CELL_PC = 32; // ~19k mid/far clumps covering 0..224 u
-const TALL_GRASS_PER_CELL_MOBILE = 14; // ~0.44x on touch mobile
-const FLOWERS_PER_CELL_PC = 18;
-const FLOWERS_PER_CELL_MOBILE = 9;
+const LOW_GRASS_PER_CELL_PC = 216; // dense living carpet inside 0..80 u on PC
+const LOW_GRASS_PER_CELL_MOBILE = 128; // ~59% of PC density on touch mobile
+const TALL_GRASS_PER_CELL_PC = 40; // rich mid/far meadow sweep 0..224 u on PC
+const TALL_GRASS_PER_CELL_MOBILE = 24; // ~60% of PC density on touch mobile
+const FLOWERS_PER_CELL_PC = 28; // tiny delicate dot-blossom drifts along sunny banks
+const FLOWERS_PER_CELL_MOBILE = 16; // ~57% of PC density on touch mobile
 const MAX_LOW_GRASS_CELLS = 441; // 21x21 toroidal wrap covering +/-80 u
 const MAX_TALL_GRASS_CELLS = 841; // 29x29 toroidal wrap covering +/-224 u
 
@@ -1292,9 +1298,9 @@ function buildGrassGroundTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTex
 }
 
 /**
- * 512x512 seamless toroidal painted anime dirt road texture:
- * warm sandy center patches (#D5BF89), darker trampled soil (#A48C62),
- * fine gravel, dry hairline cracks, and pale pebbles (#B9B2A2).
+ * 512x512 seamless toroidal painted anime dirt road texture (SRGBColorSpace):
+ * warm sandy-ochre center (#CBB382), darker damp cart-track bands (#8E7958 -> #9E8A6A),
+ * and irregular embedded slate/warm pebbles (#8F96A1 / #ACA79B).
  */
 function buildDirtRoadTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTexture {
   const size = 512;
@@ -1302,25 +1308,26 @@ function buildDirtRoadTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTextur
   canvas.width = size;
   canvas.height = size;
   const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = '#c4ae7c';
+  ctx.fillStyle = '#cbb382';
   ctx.fillRect(0, 0, size, size);
 
   const rng = createSeededRng(DAWN_TREE_SEED + 7102);
 
-  // Soft packed dust & trampled soil blotches
-  for (let i = 0; i < 160; i++) {
+  // Darker damp wheel/foot bands & compacted soil patches (#8E7958 -> #9E8A6A)
+  for (let i = 0; i < 200; i++) {
     const x = rng() * size;
     const y = rng() * size;
-    const rx = 18 + rng() * 54;
-    const ry = 14 + rng() * 38;
+    const rx = 18 + rng() * 62;
+    const ry = 12 + rng() * 34;
     const ang = rng() * Math.PI;
-    ctx.globalAlpha = 0.18 + rng() * 0.22;
-    ctx.fillStyle = rng() < 0.52 ? '#d5bf89' : rng() < 0.85 ? '#a48c62' : '#dfd0a5';
+    const roll = rng();
+    ctx.globalAlpha = 0.16 + rng() * 0.24;
+    ctx.fillStyle = roll < 0.34 ? '#8e7958' : roll < 0.68 ? '#9e8a6a' : roll < 0.90 ? '#cbb382' : '#d8c598';
     for (let oy = -1; oy <= 1; oy++) {
       for (let ox = -1; ox <= 1; ox++) {
         const px = x + ox * size;
         const py = y + oy * size;
-        if (px < -70 || px > size + 70 || py < -70 || py > size + 70) continue;
+        if (px < -80 || px > size + 80 || py < -80 || py > size + 80) continue;
         ctx.beginPath();
         ctx.ellipse(px, py, rx, ry, ang, 0, Math.PI * 2);
         ctx.fill();
@@ -1328,28 +1335,28 @@ function buildDirtRoadTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTextur
     }
   }
 
-  // Subtle dry hairline soil cracks & cart-track brush lines
-  ctx.strokeStyle = '#7e6a47';
+  // Subtle wavy damp streaks & hairline earth cracks
+  ctx.strokeStyle = '#6f5c41';
   ctx.lineCap = 'round';
-  for (let i = 0; i < 65; i++) {
-    let cx = rng() * size;
-    let cy = rng() * size;
-    let ang = rng() * Math.PI * 2;
-    ctx.globalAlpha = 0.16 + rng() * 0.16;
-    ctx.lineWidth = 0.9 + rng() * 1.1;
-    const steps = 3 + Math.floor(rng() * 4);
+  for (let i = 0; i < 82; i++) {
+    const cx = rng() * size;
+    const cy = rng() * size;
+    const ang = rng() * Math.PI * 2;
+    ctx.globalAlpha = 0.14 + rng() * 0.18;
+    ctx.lineWidth = 0.8 + rng() * 1.4;
+    const steps = 3 + Math.floor(rng() * 5);
     for (let oy = -1; oy <= 1; oy++) {
       for (let ox = -1; ox <= 1; ox++) {
         let px = cx + ox * size;
         let py = cy + oy * size;
-        if (px < -60 || px > size + 60 || py < -60 || py > size + 60) continue;
+        if (px < -70 || px > size + 70 || py < -70 || py > size + 70) continue;
         ctx.beginPath();
         ctx.moveTo(px, py);
         let a2 = ang;
         for (let s = 0; s < steps; s++) {
-          a2 += (rng() - 0.5) * 0.7;
-          px += Math.cos(a2) * (7 + rng() * 9);
-          py += Math.sin(a2) * (7 + rng() * 9);
+          a2 += (rng() - 0.5) * 0.72;
+          px += Math.cos(a2) * (6 + rng() * 10);
+          py += Math.sin(a2) * (6 + rng() * 10);
           ctx.lineTo(px, py);
         }
         ctx.stroke();
@@ -1357,21 +1364,33 @@ function buildDirtRoadTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTextur
     }
   }
 
-  // Fine gravel & pale scattered pebbles (#B9B2A2)
-  for (let i = 0; i < 980; i++) {
+  // Irregular embedded gravel & pebbles (#8F96A1 cool slate / #ACA79B warm limestone)
+  for (let i = 0; i < 1250; i++) {
     const x = rng() * size;
     const y = rng() * size;
-    const r = 1.0 + Math.pow(rng(), 2.2) * 4.8;
+    const r = 1.0 + Math.pow(rng(), 2.0) * 5.6;
+    const rx = r * (0.85 + rng() * 0.55);
+    const ry = r * (0.65 + rng() * 0.45);
+    const ang = rng() * Math.PI;
     const roll = rng();
-    ctx.globalAlpha = roll < 0.35 ? 0.58 : 0.42;
-    ctx.fillStyle = roll < 0.35 ? '#b9b2a2' : roll < 0.7 ? '#9c8660' : '#dfd2b2';
+    const isPebble = roll < 0.46;
+    const col = roll < 0.24 ? '#8f96a1' : roll < 0.46 ? '#aca79b' : roll < 0.72 ? '#8e7958' : '#747b86';
     for (let oy = -1; oy <= 1; oy++) {
       for (let ox = -1; ox <= 1; ox++) {
         const px = x + ox * size;
         const py = y + oy * size;
-        if (px < -8 || px > size + 8 || py < -8 || py > size + 8) continue;
+        if (px < -10 || px > size + 10 || py < -10 || py > size + 10) continue;
+        if (isPebble && r > 2.2) {
+          ctx.globalAlpha = 0.28;
+          ctx.fillStyle = '#5e503a';
+          ctx.beginPath();
+          ctx.ellipse(px + 0.8, py + 1.0, rx * 1.12, ry * 1.12, ang, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.globalAlpha = isPebble ? 0.68 : 0.44;
+        ctx.fillStyle = col;
         ctx.beginPath();
-        ctx.ellipse(px, py, r * 1.15, r * 0.85, rng() * Math.PI, 0, Math.PI * 2);
+        ctx.ellipse(px, py, rx, ry, ang, 0, Math.PI * 2);
         ctx.fill();
       }
     }
@@ -1379,7 +1398,7 @@ function buildDirtRoadTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTextur
   ctx.globalAlpha = 1.0;
 
   const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.NoColorSpace;
+  tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
   tex.generateMipmaps = true;
@@ -1698,40 +1717,54 @@ function createTerrainMaterial(
           col = mix(col, goaCol, goaMask * smoothstep(2.0, 4.5, wy));
         }
 
-        // 4) Eroded painted dirt road bitten organically by grass clumps (ZERO brown on slopes n.y < 0.80!)
+        // 4) Eroded organic dirt road bitten by multi-scale grass/moss tongues (ZERO brown on slopes n.y < 0.80!)
         float roadDist = getExactRoadDist(wp);
-        float texBite = (gTexA.g - 0.36) * 2.6 + (gTexB.g - 0.36) * 1.4;
-        float clumpWarp = (sin(wp.x * 0.55 + cos(wp.y * 0.48) * 1.8) * 0.55 + texBite * 0.65) * mix(0.55, 1.0, roadNoiseFade);
-        float edgeErode = (fbm2(wp * 0.34 + vec2(3.1, 8.7)) - 0.5) * 1.85;
+        float texBite = (gTexA.g - 0.36) * 2.8 + (gTexB.g - 0.36) * 1.5;
+        float fineBite = (vnoise(wp * 0.92 + vec2(4.3, -7.1)) - 0.5) * 1.15;
+        float clumpWarp = (sin(wp.x * 0.55 + cos(wp.y * 0.48) * 1.8) * 0.68 + texBite * 0.78 + fineBite) * mix(0.55, 1.0, roadNoiseFade);
+        float edgeErode = (fbm2(wp * 0.32 + vec2(3.1, 8.7)) - 0.5) * 2.25;
         float effRoadDist = roadDist + edgeErode + clumpWarp;
-        float roadOuter = 1.0 - smoothstep(uRoadHalfWidth - 0.95, uRoadHalfWidth + 0.85, effRoadDist);
-        float roadInner = 1.0 - smoothstep(uRoadHalfWidth * 0.18, uRoadHalfWidth * 0.72, effRoadDist);
-        // Sparse worn patches hugging road bends (flat only)
+        float roadOuter = 1.0 - smoothstep(uRoadHalfWidth - 0.85, uRoadHalfWidth + 0.72, effRoadDist);
+        float roadInner = 1.0 - smoothstep(uRoadHalfWidth * 0.14, uRoadHalfWidth * 0.72, effRoadDist);
+        // Subtle worn shoulder patches hugging curves (flat only)
         float shoulderPatch =
-          (1.0 - smoothstep(uRoadHalfWidth, uRoadHalfWidth + 4.2, roadDist)) *
-          smoothstep(0.58, 0.84, fbm2(wp * 0.24 + vec2(9.1, -6.3)) + texBite * 0.12) * 0.52;
+          (1.0 - smoothstep(uRoadHalfWidth - 0.2, uRoadHalfWidth + 3.8, roadDist)) *
+          smoothstep(0.58, 0.84, fbm2(wp * 0.24 + vec2(9.1, -6.3)) + texBite * 0.14) * 0.46;
 
         float roadSlopeMask = smoothstep(0.80, 0.89, n.y);
         float roadMask = clamp(max(max(roadOuter, shoulderPatch), dadanMask) * smoothstep(1.2, 2.5, wy) * roadSlopeMask, 0.0, 1.0);
 
-        // Narrow dry-earth / olive-moss shoulder transition (~1.0-1.8 u) along eroded grass edge
-        float dryRim =
-          (1.0 - smoothstep(uRoadHalfWidth - 0.1, uRoadHalfWidth + 1.65, effRoadDist)) *
+        // Narrow dark damp soil & olive-moss rim (~0.6-1.4 u) framing eroded grass edge
+        float dampRim =
+          (1.0 - smoothstep(uRoadHalfWidth - 0.25, uRoadHalfWidth + 1.35, effRoadDist)) *
           (1.0 - roadMask) *
           smoothstep(1.2, 2.5, wy) *
           roadSlopeMask;
-        col = mix(col, mix(vec3(0.30, 0.34, 0.11), uPathEdge * 0.85, 0.34), dryRim * 0.52);
+        vec3 dampRimCol = vec3(0.22, 0.20, 0.10); // dark damp moss-earth linear
+        col = mix(col, mix(dampRimCol, vec3(0.27, 0.21, 0.11), 0.36), dampRim * 0.68);
 
         if (roadMask > 0.01) {
-          vec3 dTexA = pow(max(texture2D(uDirtRoadMap, wp / 7.5).rgb, vec3(0.0)), vec3(2.2));
-          vec3 dTexB = pow(max(texture2D(uDirtRoadMap, (rot37 * wp) / 26.0).rgb, vec3(0.0)), vec3(2.2));
-          vec3 dirtTex = mix(dTexA, dTexB, 0.42);
-          // Warm sandy center (#D5BF89) -> darker compacted edges (#A48C62) modulated by painted gravel texture
-          vec3 centerTint = vec3(0.672, 0.527, 0.254); // #D5BF89 linear
-          vec3 edgeTint = vec3(0.376, 0.266, 0.125);   // #A48C62 linear
-          vec3 baseRoad = mix(edgeTint, centerTint, clamp(max(roadInner, dadanMask * 0.80), 0.0, 1.0));
+          // dirtRoadTex is SRGBColorSpace -> GPU decodes linear automatically (no manual pow 2.2!)
+          vec3 dTexA = texture2D(uDirtRoadMap, wp / 7.2).rgb;
+          vec3 dTexB = texture2D(uDirtRoadMap, (rot37 * wp) / 23.0).rgb;
+          vec3 dirtTex = mix(dTexA, dTexB, 0.40);
+          // Warm sandy-ochre center (#CBB382) -> darker damp tracks/edges (#8E7958 -> #9E8A6A)
+          vec3 centerTint = vec3(0.600, 0.456, 0.224); // #CBB382 linear
+          vec3 dampTrackTint = vec3(0.270, 0.194, 0.098); // #8E7958 linear
+          vec3 edgeSoilTint = vec3(0.342, 0.254, 0.144); // #9E8A6A linear
+          float trackWave = smoothstep(0.35, 0.72, fbm2(wp * 0.26 + vec2(-5.4, 2.9)));
+          vec3 borderTone = mix(dampTrackTint, edgeSoilTint, trackWave);
+          float edgeBand = clamp(max(roadInner, dadanMask * 0.80), 0.0, 1.0);
+          vec3 baseRoad = mix(borderTone, centerTint, edgeBand);
+          // Damp subtle wheel ruts around ~35-55% off-center
+          float rutDist = abs(roadDist - uRoadHalfWidth * 0.44);
+          float rutMask = (1.0 - smoothstep(0.18, 0.95, rutDist)) * (0.45 + trackWave * 0.45) * 0.42;
+          baseRoad = mix(baseRoad, dampTrackTint * 0.92, rutMask);
+          // Edge darkening directly next to grass tongue
+          float innerContact = (1.0 - smoothstep(0.0, 0.36, roadOuter)) * (1.0 - dadanMask);
           float dLum = dot(dirtTex, vec3(0.299, 0.587, 0.114));
-          vec3 roadCol = mix(baseRoad * clamp(dLum / 0.48, 0.68, 1.32), dirtTex * 1.06, 0.58);
+          vec3 roadCol = mix(baseRoad * clamp(dLum / 0.42, 0.65, 1.32), dirtTex * 1.02, 0.56);
+          roadCol = mix(roadCol, roadCol * 0.78, innerContact * 0.65);
           col = mix(col, roadCol, roadMask);
         }
 
@@ -2455,7 +2488,7 @@ function createSkyDomeMaterial(
       uCloudShade: { value: new THREE.Color(0xa2c1e8) },
       uHighCloudTex: { value: highCloudTex },
       uHighWindOffset: { value: new THREE.Vector2(0, 0) },
-      uHighCloudCoverage: { value: 0.48 },
+      uHighCloudCoverage: { value: 0.34 },
       uCloudMorph: { value: 0.2 },
       uMoonDir: { value: new THREE.Vector3(0.5, 0.6, 0.6).normalize() },
       uMoonFactor: { value: 0.0 },
@@ -2512,13 +2545,16 @@ function createSkyDomeMaterial(
         float dayFactor = smoothstep(0.08, 0.38, sun.y) * (1.0 - uMoonFactor * 0.92);
         float clearBoost = dayFactor * (1.0 - clamp(uOvercastFactor * 1.1, 0.0, 1.0));
 
-        vec3 horizonBright = mix(uSkyHorizon, uSkyHorizon * vec3(1.02, 1.04, 1.05), clearBoost * (1.0 - smoothstep(0.0, 0.16, h)));
-        vec3 midRich = mix(uSkyMid, uSkyMid * vec3(0.92, 0.98, 1.04), clearBoost * 0.45);
-        vec3 zenithDeep = mix(uSkyZenith, uSkyZenith * vec3(0.86, 0.92, 1.06), clearBoost * 0.42);
+        vec3 horizonBright = mix(uSkyHorizon, uSkyHorizon * vec3(0.96, 1.03, 1.08), clearBoost * (1.0 - smoothstep(0.0, 0.16, h)));
+        // Deepen daytime cerulean mid & Fontaine cobalt zenith (without touching dayNightCycle.ts)
+        vec3 midCobalt = mix(uSkyMid, vec3(0.085, 0.345, 0.855), 0.46);
+        vec3 zenithCobalt = mix(uSkyZenith, vec3(0.022, 0.145, 0.590), 0.56);
+        vec3 midRich = mix(uSkyMid, midCobalt, clearBoost * 0.82);
+        vec3 zenithDeep = mix(uSkyZenith, zenithCobalt, clearBoost * 0.86);
 
-        vec3 col = mix(horizonBright, midRich, smoothstep(0.0, 0.15, h));
-        col = mix(col, zenithDeep, smoothstep(0.15, 0.50, h));
-        col = mix(col, zenithDeep * vec3(0.86, 0.92, 1.05), smoothstep(0.48, 0.95, h) * clearBoost * 0.35);
+        vec3 col = mix(horizonBright, midRich, smoothstep(0.0, 0.18, h));
+        col = mix(col, zenithDeep, smoothstep(0.16, 0.54, h));
+        col = mix(col, zenithDeep * vec3(0.84, 0.90, 1.08), smoothstep(0.46, 0.96, h) * clearBoost * 0.38);
 
         // Mie horizon scatter: gentler at low sun (AMANECER) so peach->gold->lavender stays rich without cream blowout
         float sunAmtH = max(dot(d, sun), 0.0);
@@ -2636,33 +2672,49 @@ function createSkyDomeMaterial(
           }
         }
 
-        // Layer 2: Painted high-altitude cirrus & altocumulus (0 extra draw calls; curved-plane projection, zero zenith pinch)
-        if (d.y > 0.10 && uHighCloudCoverage > 0.01) {
-          vec2 hcUv = d.xz / (d.y + 0.28) * 0.34 + uHighWindOffset;
+        // Layer 2: Delicate sparse high-altitude altocumulus & short cirrus wisps (0 extra draw calls)
+        if (d.y > 0.12 && uHighCloudCoverage > 0.01) {
+          vec2 hcUv = d.xz / (d.y + 0.30) * 0.42 + uHighWindOffset;
           vec4 hcA = texture2D(uHighCloudTex, hcUv);
-          float hcErode = texture2D(uHighCloudTex, hcUv * 1.55 - uHighWindOffset * 0.62).b;
+          float hcFeather = texture2D(uHighCloudTex, hcUv * 1.48 - uHighWindOffset * 0.55).a;
 
           float shape = mix(hcA.r, hcA.g, uCloudMorph);
-          float combined = shape * 0.86 + hcErode * 0.16;
-          // Crisp painted anime brushstrokes leaving ~65-75% open sky
-          float thr = mix(0.88, 0.16, uHighCloudCoverage);
-          float mask = smoothstep(thr - 0.052, thr + 0.068, combined);
-          float horizFade = smoothstep(0.10, 0.28, d.y);
-          float alpha = mask * horizFade * mix(0.62, 0.92, uHighCloudCoverage);
+          float density = shape + (hcFeather - 0.5) * 0.22;
+          // 2-stage vaporous feathering leaving ~75-82% open cobalt blue sky (no hard ribbons!)
+          float thr = mix(0.76, 0.18, uHighCloudCoverage);
+          float alphaSoft = smoothstep(thr - 0.22, thr + 0.08, density);
+          float core = smoothstep(thr - 0.02, thr + 0.24, density);
+          float horizFade = smoothstep(0.12, 0.30, d.y);
+          float nightFade = mix(1.0, 0.34, uMoonFactor);
+          float alpha = mix(alphaSoft * 0.52, 0.88, core) * horizFade * mix(0.42, 0.78, uHighCloudCoverage) * nightFade;
 
           if (alpha > 0.004) {
             vec3 activeOrb = uMoonFactor > 0.5 ? normalize(uMoonDir) : sun;
-            float lightTone = clamp(hcA.a * 0.82 + smoothstep(0.12, 0.92, max(dot(d, activeOrb), 0.0)) * 0.28, 0.0, 1.0);
-            vec3 hcCol = mix(uCloudShade, uCloudMid, smoothstep(0.18, 0.48, lightTone));
-            hcCol = mix(hcCol, uCloudLit, smoothstep(0.44, 0.74, lightTone));
+            float lightTone = clamp(hcA.b * 0.78 + smoothstep(0.10, 0.90, max(dot(d, activeOrb), 0.0)) * 0.26, 0.0, 1.0);
+            float hcDay = smoothstep(0.10, 0.38, sun.y) * (1.0 - uMoonFactor * 0.90);
+            // Pure crisp white & soft sky-blue folds by day; warm peach/lavender at twilight; deep indigo at night
+            vec3 dayLitHc = vec3(1.0, 1.0, 1.0);
+            vec3 dayMidHc = vec3(0.831, 0.913, 1.0);
+            vec3 dayShadeHc = vec3(0.332, 0.584, 0.913);
+            vec3 hcLit = mix(uCloudLit, dayLitHc, hcDay);
+            vec3 hcMid = mix(uCloudMid, dayMidHc, hcDay);
+            vec3 hcShade = mix(uCloudShade, dayShadeHc, hcDay);
+            // Indigo-blue translucent night tone so stars remain crisp
+            hcLit = mix(hcLit, vec3(0.26, 0.36, 0.62), uMoonFactor * 0.72);
+            hcMid = mix(hcMid, vec3(0.13, 0.20, 0.42), uMoonFactor * 0.76);
+            hcShade = mix(hcShade, vec3(0.06, 0.10, 0.25), uMoonFactor * 0.82);
+
+            vec3 hcCol = mix(hcShade, hcMid, smoothstep(0.20, 0.52, lightTone));
+            hcCol = mix(hcCol, hcLit, smoothstep(0.48, 0.82, lightTone));
             hcCol = mix(hcCol, vec3(0.44, 0.48, 0.55), uOvercastFactor * 0.58);
             hcCol = mix(hcCol, vec3(0.24, 0.28, 0.34), uStormDarkness * 0.80);
-            // Focused sunlit or moonlit silver rim reacting smoothly across all 6 phases
-            float rimSun = pow(max(dot(d, sun), 0.0), 9.0) * (1.0 - uOvercastFactor * 0.85) * (1.0 - uMoonFactor * 0.85);
-            float rimMoon = pow(max(dot(d, normalize(uMoonDir)), 0.0), 8.0) * (1.0 - uOvercastFactor * 0.85) * uMoonFactor;
-            hcCol += uInscatterCol * (rimSun * 0.26 + rimMoon * 0.28);
-            // Fade gently into horizon haze near d.y == 0.10
-            hcCol = mix(uSkyHorizon, hcCol, smoothstep(0.10, 0.28, d.y));
+
+            float rimSun = pow(max(dot(d, sun), 0.0), 10.0) * (1.0 - uOvercastFactor * 0.85) * (1.0 - uMoonFactor * 0.85);
+            float rimMoon = pow(max(dot(d, normalize(uMoonDir)), 0.0), 9.0) * (1.0 - uOvercastFactor * 0.85) * uMoonFactor;
+            hcCol += uInscatterCol * (rimSun * 0.20) + vec3(0.58, 0.74, 0.96) * (rimMoon * 0.18);
+            // Soft sky bleed on vaporous outer fringe (dissolves smoothly into blue sky)
+            hcCol = mix(col, hcCol, mix(0.42, 1.0, core));
+            hcCol = mix(uSkyHorizon, hcCol, smoothstep(0.12, 0.30, d.y));
             col = mix(col, hcCol, alpha);
           }
         }
@@ -2700,130 +2752,171 @@ function periodicNoise2d(u: number, v: number, periodX: number, periodY: number,
 }
 
 /**
- * Seamless 1024x384 RGBA sculpted anime cumulus atlas generated ONCE at load:
- *   R = Bank A sculpted cauliflower cumulus banks (flat bases, stacked crests, wide sky gaps)
- *   G = Bank B distinct distribution/heights for silhouette morphing
- *   B = Crisp fine edge-erosion noise for organic birth/evaporation
- *   A = Internal 3D light relief (0.0-0.3 shaded belly -> 0.3-0.7 mid -> 0.7-1.0 sunlit crests)
+ * Seamless 1024x384 RGBA fractal cumulus range atlas baked ONCE on CPU at load:
+ *   R = Bank A (5–6 separated pyramidal cloud ranges built from ~180 overlapping puffs + r=5–22px crests,
+ *       top quarter kept empty so banks never clip straight)
+ *   G = Bank B (distinct pyramidal arrangement for slow uCloudMorph)
+ *   B = Baked directional light/volume relief (crests 0.78–1.0, body 0.45–0.78, belly/folds 0.0–0.45)
+ *   A = Fine feathery watercolor/vapor erosion mask for soft wispy borders
  */
 function buildHorizonCloudTexture(maxAnisotropy: number): THREE.DataTexture {
   const w = 1024;
   const h = 384;
   const data = new Uint8Array(w * h * 4);
 
-  interface CumulusPuff {
-    cx: number;
-    cy: number;
-    rx: number;
-    ry: number;
-  }
-
-  // Sculpted cauliflower clusters: flat-grounded base + stacked rounded towers + wide clear gaps
-  const bankAPuffs: ReadonlyArray<CumulusPuff> = [
-    // Cluster 1 (left-front)
-    { cx: 0.085, cy: 0.24, rx: 0.056, ry: 0.145 },
-    { cx: 0.125, cy: 0.36, rx: 0.044, ry: 0.215 },
-    { cx: 0.155, cy: 0.26, rx: 0.046, ry: 0.145 },
-    { cx: 0.112, cy: 0.50, rx: 0.028, ry: 0.135 },
-    // Cluster 2 (mid)
-    { cx: 0.395, cy: 0.24, rx: 0.054, ry: 0.145 },
-    { cx: 0.438, cy: 0.39, rx: 0.048, ry: 0.235 },
-    { cx: 0.482, cy: 0.31, rx: 0.042, ry: 0.180 },
-    { cx: 0.445, cy: 0.56, rx: 0.030, ry: 0.145 },
-    { cx: 0.515, cy: 0.23, rx: 0.036, ry: 0.115 },
-    // Cluster 3 (right-mid)
-    { cx: 0.725, cy: 0.24, rx: 0.050, ry: 0.140 },
-    { cx: 0.768, cy: 0.36, rx: 0.044, ry: 0.215 },
-    { cx: 0.806, cy: 0.25, rx: 0.044, ry: 0.140 },
-    { cx: 0.758, cy: 0.50, rx: 0.026, ry: 0.125 },
-    // Small isolated tuft
-    { cx: 0.935, cy: 0.23, rx: 0.032, ry: 0.115 },
-    { cx: 0.960, cy: 0.29, rx: 0.022, ry: 0.105 },
-  ];
-
-  const bankBPuffs: ReadonlyArray<CumulusPuff> = [
-    // Cluster 1
-    { cx: 0.235, cy: 0.24, rx: 0.058, ry: 0.150 },
-    { cx: 0.278, cy: 0.40, rx: 0.048, ry: 0.240 },
-    { cx: 0.318, cy: 0.28, rx: 0.044, ry: 0.165 },
-    { cx: 0.268, cy: 0.56, rx: 0.028, ry: 0.140 },
-    // Cluster 2
-    { cx: 0.585, cy: 0.24, rx: 0.052, ry: 0.140 },
-    { cx: 0.625, cy: 0.35, rx: 0.042, ry: 0.205 },
-    { cx: 0.658, cy: 0.25, rx: 0.038, ry: 0.130 },
-    { cx: 0.618, cy: 0.49, rx: 0.025, ry: 0.120 },
-    // Cluster 3 (wraps cleanly across seam 0/1)
-    { cx: 0.880, cy: 0.25, rx: 0.052, ry: 0.145 },
-    { cx: 0.922, cy: 0.38, rx: 0.046, ry: 0.220 },
-    { cx: 0.962, cy: 0.26, rx: 0.042, ry: 0.140 },
-    { cx: 0.916, cy: 0.53, rx: 0.027, ry: 0.130 },
-    // Small isolated tuft
-    { cx: 0.048, cy: 0.22, rx: 0.028, ry: 0.105 },
-  ];
-
-  const evalPuffBank = (
-    u: number,
-    v: number,
-    puffs: ReadonlyArray<CumulusPuff>,
+  const bakeBank = (
+    clusters: ReadonlyArray<{ cx: number; hw: number; peakY: number; puffs: number }>,
     seed: number,
-  ): { density: number; relief: number } => {
-    let field = -1e6;
-    let bestTopRel = 0;
-    for (let i = 0; i < puffs.length; i++) {
-      const p = puffs[i];
-      let du = u - p.cx;
-      if (du > 0.5) du -= 1.0;
-      if (du < -0.5) du += 1.0;
-      const dx = du / p.rx;
-      const dy = (v - p.cy) / p.ry;
-      // Slightly tighter vertical roundness on top, flat-ish cushion toward bottom
-      const dist = Math.hypot(dx, dy);
-      const sd = 1.0 - dist;
-      if (sd > field) {
-        field = sd;
-        // Internal sunlit crown vs shaded belly per individual puff lobe
-        bestTopRel = clamp(dy * 0.52 + 0.52, 0, 1);
+  ): { density: Float32Array; light: Float32Array } => {
+    const rng = createSeededRng(DAWN_TREE_SEED + seed);
+    const density = new Float32Array(w * h);
+    const light = new Float32Array(w * h);
+
+    // Paint one soft metaball puff with local top-lit crest & horizontal wrap
+    const stampPuff = (cxPx: number, cyPx: number, rPx: number, strength: number, relBoost: number) => {
+      const rx = rPx * (1.04 + (rng() - 0.5) * 0.18);
+      const ry = rPx * (0.94 + (rng() - 0.5) * 0.18);
+      const yMin = Math.max(0, Math.floor(cyPx - ry));
+      const yMax = Math.min(h - 1, Math.ceil(cyPx + ry));
+      const xStart = Math.floor(cxPx - rx);
+      const xEnd = Math.ceil(cxPx + rx);
+      for (let py = yMin; py <= yMax; py++) {
+        const dy = (py - cyPx) / ry;
+        const dy2 = dy * dy;
+        const rowOff = py * w;
+        // Directional top-light inside each little cottony pufflet
+        const puffLit = clamp(dy * 0.56 + 0.52 + relBoost, 0.0, 1.0);
+        for (let ix = xStart; ix <= xEnd; ix++) {
+          const dx = (ix - cxPx) / rx;
+          const d2 = dx * dx + dy2;
+          if (d2 >= 1.0) continue;
+          const px = ((ix % w) + w) % w;
+          // Smooth fluffy falloff (never hard-edged circle!)
+          const falloff = (1.0 - d2);
+          const val = Math.pow(falloff, 0.68) * strength;
+          const idx = rowOff + px;
+          if (val > density[idx]) {
+            density[idx] = val;
+            light[idx] = puffLit;
+          } else {
+            // Softly blend overlapping lobe brightness so ridges retain visible cottony relief
+            const blend = val * 0.16;
+            density[idx] = Math.min(1.0, density[idx] + val * 0.18);
+            light[idx] = clamp(light[idx] * (1.0 - blend) + puffLit * blend, 0.0, 1.0);
+          }
+        }
+      }
+    };
+
+    for (let ci = 0; ci < clusters.length; ci++) {
+      const cl = clusters[ci];
+      const basePx = h * 0.18;
+      // Pyramid of puffs: broad base -> mid towers -> dozens of crisp small r=5..22px crests!
+      for (let i = 0; i < cl.puffs; i++) {
+        const layerT = i / cl.puffs;
+        // Biased slightly toward upper-edge cottony tufts
+        const normX = (rng() + rng() - 1.0); // triangular distribution peaks at cluster center
+        const envelope = Math.pow(Math.max(0.0, 1.0 - Math.abs(normX) * 0.96), 0.78);
+        const cxPx = ((cl.cx + normX * cl.hw) % 1.0 + 1.0) % 1.0 * w;
+        let cyPx: number;
+        let rPx: number;
+        let relBoost: number;
+
+        if (layerT < 0.24) {
+          // Broad low grounding core
+          cyPx = basePx + rng() * h * 0.14;
+          rPx = 24 + rng() * 20;
+          relBoost = -0.14;
+        } else if (layerT < 0.56) {
+          // Mid billowing body
+          cyPx = basePx + rng() * (cl.peakY * h * 0.72 - basePx);
+          rPx = 15 + rng() * 14;
+          relBoost = 0.04;
+        } else {
+          // Dozens of small cottony crest & shoulder pufflets (r = 5–22 px!)
+          const crestY = basePx + envelope * (cl.peakY * h - basePx);
+          cyPx = Math.min(h * 0.71, crestY + (rng() - 0.55) * 32);
+          rPx = 5 + rng() * 17;
+          relBoost = 0.22;
+        }
+        const strength = 0.68 + rng() * 0.30;
+        stampPuff(cxPx, cyPx, rPx, strength, relBoost);
       }
     }
 
-    // Crisp cauliflower ridge detail along puff edges (exact horizontal periodicity)
-    const detail =
-      (periodicNoise2d(u, v, 18, 8, seed + 2.3) - 0.5) * 0.22 +
-      (periodicNoise2d(u, v, 36, 16, seed + 9.1) - 0.5) * 0.11 +
-      (periodicNoise2d(u, v, 72, 28, seed + 17.7) - 0.5) * 0.06;
+    // Apply periodic multi-octave FBM edge breakup & enforce empty top quarter (v > 0.74)
+    for (let y = 0; y < h; y++) {
+      const v = y / (h - 1);
+      const baseCut = smoothstepJs(0.10 + (periodicNoise2d(0.25, v, 1, 2, seed) - 0.5) * 0.02, 0.20, v);
+      const topGuard = 1.0 - smoothstepJs(0.64, 0.76, v);
+      const rowOff = y * w;
+      for (let x = 0; x < w; x++) {
+        const u = x / w;
+        const idx = rowOff + x;
+        const raw = density[idx];
+        if (raw <= 0.002) {
+          density[idx] = 0;
+          light[idx] = clamp(0.18 + v * 0.55, 0, 1);
+          continue;
+        }
+        const fbm =
+          (periodicNoise2d(u, v, 16, 6, seed + 3.1) - 0.5) * 0.24 +
+          (periodicNoise2d(u, v, 32, 12, seed + 11.7) - 0.5) * 0.14 +
+          (periodicNoise2d(u, v, 64, 24, seed + 23.4) - 0.5) * 0.08;
+        const baseRipple = 0.125 + (periodicNoise2d(u, 0.15, 10, 2, seed + 37.9) - 0.5) * 0.042;
+        const localBase = smoothstepJs(baseRipple - 0.03, baseRipple + 0.08, v);
+        // Keep soft continuous gradient (NO hard baked cutout!) so GLSL 2-stage smoothstep stays feathery
+        density[idx] = clamp((raw + fbm * (0.45 + 0.55 * (1.0 - raw))) * localBase * baseCut * topGuard, 0, 1);
+        const hGrad = clamp((v - baseRipple) / 0.52, 0, 1);
+        // Crests 0.78–1.0, body 0.45–0.78, belly/folds 0.0–0.45
+        light[idx] = clamp(hGrad * 0.48 + light[idx] * 0.52 + fbm * 0.30, 0, 1);
+      }
+    }
 
-    // Flat cumulus base line around v ~ 0.17 with subtle ripple
-    const baseY = 0.165 + (periodicNoise2d(u, 0.25, 12, 2, seed + 29.4) - 0.5) * 0.038;
-    const baseCut = smoothstepJs(baseY - 0.025, baseY + 0.045, v);
-    const topGuard = 1.0 - smoothstepJs(0.76, 0.90, v);
-
-    // Sharp painted anime silhouette (narrow edge band -> crisp puffy towers, not foggy gradients)
-    const shape = smoothstepJs(-0.08, 0.22, field + detail) * baseCut * topGuard;
-    // Internal 3D anime relief: belly 0.0-0.3, mid 0.3-0.7, sunlit stacked crown 0.7-1.0
-    const heightGrad = clamp((v - baseY) / 0.50, 0, 1);
-    const relief = clamp(heightGrad * 0.58 + bestTopRel * 0.42 + detail * 0.35, 0, 1);
-    return { density: clamp(shape, 0, 1), relief };
+    return { density, light };
   };
+
+  // Bank A: 5 majestic distant cumulus ranges separated by wide clear blue stretches
+  const bankA = bakeBank([
+    { cx: 0.09, hw: 0.090, peakY: 0.68, puffs: 48 },
+    { cx: 0.31, hw: 0.072, peakY: 0.58, puffs: 36 },
+    { cx: 0.51, hw: 0.105, peakY: 0.72, puffs: 54 },
+    { cx: 0.74, hw: 0.076, peakY: 0.60, puffs: 38 },
+    { cx: 0.91, hw: 0.062, peakY: 0.52, puffs: 28 },
+  ], 7101);
+
+  // Bank B: shifted distinct arrangement for smooth slow uCloudMorph
+  const bankB = bakeBank([
+    { cx: 0.19, hw: 0.086, peakY: 0.64, puffs: 44 },
+    { cx: 0.41, hw: 0.068, peakY: 0.55, puffs: 34 },
+    { cx: 0.64, hw: 0.098, peakY: 0.71, puffs: 52 },
+    { cx: 0.85, hw: 0.074, peakY: 0.62, puffs: 38 },
+    { cx: 0.02, hw: 0.058, peakY: 0.50, puffs: 26 },
+  ], 7209);
 
   for (let y = 0; y < h; y++) {
     const v = y / (h - 1);
+    const rowOff = y * w;
     for (let x = 0; x < w; x++) {
       const u = x / w;
-      const a = evalPuffBank(u, v, bankAPuffs, 11.3);
-      const b = evalPuffBank(u, v, bankBPuffs, 47.9);
-      const erode =
-        periodicNoise2d(u, v, 14, 7, 73.1) * 0.52 +
-        periodicNoise2d(u, v, 28, 14, 89.6) * 0.30 +
-        periodicNoise2d(u, v, 56, 28, 103.3) * 0.18;
-      // Blend internal relief weighted by whichever bank occupies this pixel
-      const wSum = a.density + b.density;
-      const reliefMix = wSum > 0.01 ? (a.relief * a.density + b.relief * b.density) / wSum : clamp(v * 0.95, 0, 1);
+      const idx = rowOff + x;
+      const da = bankA.density[idx];
+      const db = bankB.density[idx];
+      const wSum = da + db;
+      const relief = wSum > 0.01
+        ? (bankA.light[idx] * da + bankB.light[idx] * db) / wSum
+        : clamp(0.18 + v * 0.62, 0, 1);
+      // Channel A: fine feathery watercolor/vapor noise for soft wispy edge dissolution
+      const vapor =
+        periodicNoise2d(u, v, 18, 8, 91.3) * 0.48 +
+        periodicNoise2d(u, v, 36, 16, 117.6) * 0.30 +
+        periodicNoise2d(u, v, 72, 32, 149.2) * 0.22;
 
-      const idx = (y * w + x) * 4;
-      data[idx] = Math.round(a.density * 255);
-      data[idx + 1] = Math.round(b.density * 255);
-      data[idx + 2] = Math.round(clamp(erode, 0, 1) * 255);
-      data[idx + 3] = Math.round(clamp(reliefMix, 0, 1) * 255);
+      const p = idx * 4;
+      data[p] = Math.round(da * 255);     // R: Bank A
+      data[p + 1] = Math.round(db * 255); // G: Bank B
+      data[p + 2] = Math.round(clamp(relief, 0, 1) * 255); // B: Baked top-lit directional volume
+      data[p + 3] = Math.round(clamp(vapor, 0, 1) * 255);  // A: Fine feathery vapor mask
     }
   }
 
@@ -2839,54 +2932,108 @@ function buildHorizonCloudTexture(maxAnisotropy: number): THREE.DataTexture {
 }
 
 /**
- * Seamless 512x512 RGBA high-altitude cloud atlas generated ONCE at load:
- *   R = fine diagonal wispy cirrus streaks (open blue sky preserved)
- *   G = separated crisp altocumulus tuft groups (~65-75% open blue sky)
- *   B = soft fine erosion noise
- *   A = relative thickness for underside cool shading
+ * Seamless 512x512 RGBA sparse high-altitude cloud atlas baked ONCE on CPU:
+ *   R = Pattern A (isolated tiny altocumulus clusters & short wispy cirrus flecks, ~75–82% empty)
+ *   G = Pattern B (alternate isolated arrangement for slow uCloudMorph)
+ *   B = Soft internal puff volume (0..1)
+ *   A = Fine feathery erosion mask
  */
 function buildHighCloudTexture(maxAnisotropy: number): THREE.DataTexture {
   const size = 512;
   const data = new Uint8Array(size * size * 4);
 
+  const bakeHighPattern = (seed: number, groupCount: number, wispCount: number) => {
+    const rng = createSeededRng(DAWN_TREE_SEED + seed);
+    const density = new Float32Array(size * size);
+    const vol = new Float32Array(size * size);
+
+    const stampEllip = (cx: number, cy: number, rx: number, ry: number, ang: number, strength: number, litBias: number) => {
+      const bound = Math.ceil(Math.max(rx, ry) + 2);
+      const ca = Math.cos(-ang);
+      const sa = Math.sin(-ang);
+      for (let oy = -bound; oy <= bound; oy++) {
+        const py = (((Math.round(cy) + oy) % size) + size) % size;
+        const rowOff = py * size;
+        for (let ox = -bound; ox <= bound; ox++) {
+          const lx = (ox * ca - oy * sa) / rx;
+          const ly = (ox * sa + oy * ca) / ry;
+          const d2 = lx * lx + ly * ly;
+          if (d2 >= 1.0) continue;
+          const px = (((Math.round(cx) + ox) % size) + size) % size;
+          const idx = rowOff + px;
+          const val = Math.pow(1.0 - d2, 0.85) * strength;
+          if (val > density[idx]) {
+            density[idx] = val;
+            vol[idx] = clamp(0.55 - ly * 0.32 + litBias, 0.0, 1.0);
+          } else {
+            density[idx] = Math.min(1.0, density[idx] + val * 0.22);
+          }
+        }
+      }
+    };
+
+    // Small isolated altocumulus pufflet clusters (zero giant domes or stripes!)
+    for (let gi = 0; gi < groupCount; gi++) {
+      const gx = rng() * size;
+      const gy = rng() * size;
+      const puffs = 8 + Math.floor(rng() * 9);
+      for (let pi = 0; pi < puffs; pi++) {
+        const ang = rng() * Math.PI * 2;
+        const dist = rng() * (18 + rng() * 26);
+        const px = gx + Math.cos(ang) * dist * 1.38;
+        const py = gy + Math.sin(ang) * dist * 0.76;
+        const r = 6 + rng() * 14;
+        stampEllip(px, py, r * (1.05 + rng() * 0.45), r * (0.72 + rng() * 0.32), (rng() - 0.5) * 0.5, 0.62 + rng() * 0.30, (rng() - 0.3) * 0.25);
+      }
+    }
+
+    // Short delicate cirrus flecks (feathered, never thick continuous stripes)
+    for (let wi = 0; wi < wispCount; wi++) {
+      const wx = rng() * size;
+      const wy = rng() * size;
+      const ang = (rng() - 0.5) * 0.45 + 0.28;
+      const len = 22 + rng() * 30;
+      const wid = 5 + rng() * 7;
+      for (let s = 0; s < 3; s++) {
+        const off = (s - 1) * len * 0.34;
+        stampEllip(
+          wx + Math.cos(ang) * off + (rng() - 0.5) * 6,
+          wy + Math.sin(ang) * off + (rng() - 0.5) * 4,
+          len * (0.50 - Math.abs(s - 1) * 0.10),
+          wid * (0.85 + rng() * 0.3),
+          ang,
+          0.46 + rng() * 0.26,
+          0.18,
+        );
+      }
+    }
+
+    return { density, vol };
+  };
+
+  const patA = bakeHighPattern(8101, 20, 16);
+  const patB = bakeHighPattern(8209, 20, 16);
+
   for (let y = 0; y < size; y++) {
     const v = y / size;
+    const rowOff = y * size;
     for (let x = 0; x < size; x++) {
       const u = x / size;
-      // Diagonal sheared coordinates (exact periodic wrap in X and Y!)
-      const su = (u + v) % 1;
-      const sv = (v - u + 1) % 1;
-      const warp = (periodicNoise2d(u, v, 4, 4, 5.2) - 0.5) * 0.10;
-
-      // R: delicate wispy diagonal cirrus filaments with crisp open sky gaps (~68-74% sky open)
-      const cirrusRaw =
-        periodicNoise2d((su + warp + 1) % 1, sv, 4, 14, 17.5) * 0.56 +
-        periodicNoise2d((su + warp * 0.5 + 1) % 1, sv, 8, 28, 29.1) * 0.28 +
-        periodicNoise2d(su, sv, 16, 56, 41.8) * 0.16;
-      const cirrusMaskEnv = smoothstepJs(0.36, 0.64, periodicNoise2d(u, v, 2, 2, 12.4));
-      const cirrus = smoothstepJs(0.45, 0.71, cirrusRaw) * (0.48 + 0.52 * cirrusMaskEnv);
-
-      // G: crisp small altocumulus clusters separated by ~68-74% open sky
-      const altoGroup = smoothstepJs(0.30, 0.54, periodicNoise2d(u, v, 3, 3, 53.7));
-      const altoDetail =
-        periodicNoise2d(u, v, 8, 8, 67.3) * 0.58 +
-        periodicNoise2d(u, v, 16, 16, 79.9) * 0.28 +
-        periodicNoise2d(u, v, 32, 32, 85.1) * 0.14;
-      const alto = smoothstepJs(0.34, 0.58, altoDetail) * altoGroup;
-
+      const idx = rowOff + x;
       const erode =
-        periodicNoise2d(u, v, 8, 8, 91.2) * 0.54 +
-        periodicNoise2d(u, v, 16, 16, 107.6) * 0.30 +
-        periodicNoise2d(u, v, 32, 32, 121.4) * 0.16;
+        periodicNoise2d(u, v, 10, 10, 93.2) * 0.50 +
+        periodicNoise2d(u, v, 20, 20, 113.6) * 0.32 +
+        periodicNoise2d(u, v, 40, 40, 137.4) * 0.18;
+      const da = clamp(patA.density[idx] * (0.68 + erode * 0.55), 0, 1);
+      const db = clamp(patB.density[idx] * (0.68 + erode * 0.55), 0, 1);
+      const wSum = da + db;
+      const softVol = wSum > 0.01 ? (patA.vol[idx] * da + patB.vol[idx] * db) / wSum : 0.5;
 
-      // Relative thickness/light relief (cool base -> bright crown)
-      const light = clamp(0.28 + cirrus * 0.44 + alto * 0.46 + (erode - 0.5) * 0.22, 0, 1);
-
-      const idx = (y * size + x) * 4;
-      data[idx] = Math.round(clamp(cirrus, 0, 1) * 255);
-      data[idx + 1] = Math.round(clamp(alto, 0, 1) * 255);
-      data[idx + 2] = Math.round(clamp(erode, 0, 1) * 255);
-      data[idx + 3] = Math.round(light * 255);
+      const p = idx * 4;
+      data[p] = Math.round(da * 255);                      // R: Pattern A
+      data[p + 1] = Math.round(db * 255);                  // G: Pattern B
+      data[p + 2] = Math.round(clamp(softVol, 0, 1) * 255);// B: Soft directional volume
+      data[p + 3] = Math.round(clamp(erode, 0, 1) * 255);  // A: Feathery erosion mask
     }
   }
 
@@ -2991,8 +3138,8 @@ function buildHorizonSilhouetteTexture(maxAnisotropy: number): THREE.DataTexture
 }
 
 /**
- * Layer 1: Monumental painted horizon cumulus bank on ONE open cylinder
- * (48 segments = 96 tris, radius = CAMERA_FAR * 0.78, elevation -1°..+24.5°).
+ * Layer 1: Distant low fluffy cumulus range ring on ONE open cylinder
+ * (48 segments = 96 tris, radius = CAMERA_FAR * 0.78, elevation -1°..+21°, tiling 2.5x).
  * Hidden completely when cloudCoverage <= 0.005 (0 render cost on clear skies).
  */
 function buildHorizonCloudRing(
@@ -3007,7 +3154,7 @@ function buildHorizonCloudRing(
 } {
   const radius = CAMERA_FAR * 0.78; // 2028 u (safely inside skyDome 2400 & CAMERA_FAR 2600)
   const minY = -radius * Math.tan((1 * Math.PI) / 180); // ~ -35 u
-  const maxY = radius * Math.tan((24.5 * Math.PI) / 180); // ~ +924 u (clean ceiling, never climbs to zenith)
+  const maxY = radius * Math.tan((21 * Math.PI) / 180); // ~ +778 u (low distant horizon bank)
   const height = maxY - minY;
   const centerYOffset = (minY + maxY) * 0.5;
 
@@ -3023,13 +3170,13 @@ function buildHorizonCloudRing(
       uSunIntensity: { value: SUN_INTENSITY },
       uSkyHorizon: { value: new THREE.Color(DAWN_COLORS.skyHorizon) },
       uHazeHorizon: { value: new THREE.Color(DAWN_COLORS.aerialHaze) },
-      uCloudLit: { value: new THREE.Color(0xfffdf5) },
-      uCloudMid: { value: new THREE.Color(0xddf1ff) },
-      uCloudShade: { value: new THREE.Color(0xa2c1e8) },
+      uCloudLit: { value: new THREE.Color(0xffffff) },
+      uCloudMid: { value: new THREE.Color(0xebf5ff) },
+      uCloudShade: { value: new THREE.Color(0x9cc9f5) },
       uCloudRim: { value: new THREE.Color(0xffe6b8) },
       uOffsetA: { value: new THREE.Vector2(0, 0) },
-      uOffsetB: { value: new THREE.Vector2(0.31, 0) },
-      uCloudCoverage: { value: 0.55 },
+      uOffsetB: { value: new THREE.Vector2(0.37, 0) },
+      uCloudCoverage: { value: 0.52 },
       uCloudMorph: { value: 0.2 },
       uOvercastFactor: { value: 0.0 },
       uStormDarkness: { value: 0.0 },
@@ -3053,6 +3200,7 @@ function buildHorizonCloudRing(
     `,
     fragmentShader: /* glsl */ `
       uniform sampler2D uHorizonCloudTex;
+      uniform vec3 uSunDir;
       uniform vec3 uKeyDir;
       uniform vec3 uSunColor;
       uniform float uSunIntensity;
@@ -3077,52 +3225,69 @@ function buildHorizonCloudRing(
       ${SHARED_ANIME_GLSL}
 
       void main() {
-        // Strictly 2 texture2D reads: sculpted cumulus bank morph + fine drifting edge erosion
-        vec4 tA = texture2D(uHorizonCloudTex, vec2(vUv.x * 2.0 + uOffsetA.x, vUv.y));
-        float tErode = texture2D(uHorizonCloudTex, vec2(vUv.x * 3.45 + uOffsetB.x, clamp(vUv.y * 1.15 + uOffsetB.y, 0.0, 1.0))).b;
+        // Strictly 2 texture2D reads: 2.5x tiled cottony bank morph + drifting vapor edge mask
+        vec4 tA = texture2D(uHorizonCloudTex, vec2(vUv.x * 2.5 + uOffsetA.x, vUv.y));
+        vec4 tWisp = texture2D(uHorizonCloudTex, vec2(vUv.x * 4.25 + uOffsetB.x, clamp(vUv.y * 1.15 + uOffsetB.y, 0.0, 1.0)));
 
         float baseShape = mix(tA.r, tA.g, uCloudMorph);
-        float combinedDensity = baseShape * 0.88 + (tErode - 0.5) * 0.24;
+        float density = baseShape + (tWisp.a - 0.5) * 0.26;
 
-        // Crisp painted anime silhouette: tight crest feather (0.045..0.082), soft melt only at horizon base
-        float threshold = mix(0.86, 0.04, uCloudCoverage);
-        float baseSoft = 1.0 - smoothstep(0.06, 0.20, vUv.y);
-        float feather = mix(mix(0.045, 0.082, 1.0 - uCloudCoverage * 0.45), 0.115, baseSoft);
-        float alpha = smoothstep(threshold - feather, threshold + feather, combinedDensity);
-        // Clean fade along very base (< 0.19) and top ceiling (> 0.83)
-        float baseFade = smoothstep(0.02, 0.19, vUv.y);
-        float topFade = 1.0 - smoothstep(0.83, 0.96, vUv.y);
+        // 2-stage vaporous transparency (goodbye flat sticker cutouts!)
+        float threshold = mix(0.76, 0.16, uCloudCoverage);
+        float alphaSoft = smoothstep(threshold - 0.24, threshold + 0.08, density);
+        float core = smoothstep(threshold - 0.03, threshold + 0.26, density);
+        float alpha = mix(alphaSoft * 0.62, 1.0, core);
+
+        // Smooth melt into horizon haze below 0.24 & complete fade before top edge (0.86)
+        float baseFade = smoothstep(0.02, 0.24, vUv.y);
+        float topFade = 1.0 - smoothstep(0.68, 0.86, vUv.y);
         alpha *= baseFade * topFade * smoothstep(0.005, 0.10, uCloudCoverage);
-        if (alpha < 0.008) discard;
+        if (alpha < 0.006) discard;
 
-        // High-contrast 3-tone anime volume shading (fresh shaded belly -> bright sunlit crests)
-        float crestTone = clamp(tA.a * 0.78 + vUv.y * 0.30 + (tErode - 0.5) * 0.14, 0.0, 1.0);
-        vec3 shadeCol = mix(uCloudShade, vec3(0.24, 0.28, 0.36), uOvercastFactor * 0.68);
-        vec3 midCol = mix(uCloudMid, vec3(0.40, 0.44, 0.52), uOvercastFactor * 0.64);
-        vec3 litCol = mix(uCloudLit, vec3(0.58, 0.62, 0.68), uOvercastFactor * 0.58);
+        // Baked cottony puff volume (B channel) -> bright pure-white crests & soft sky-blue folds
+        float crestTone = clamp(tA.b * 0.82 + vUv.y * 0.22 + (tWisp.b - 0.5) * 0.12, 0.0, 1.0);
+        float dayAmt = smoothstep(0.08, 0.36, normalize(uSunDir).y) * (1.0 - uMoonFactor * 0.92);
+
+        // Clean Fontaine palette: #FFFFFF crests, #EBF5FF body, #9CC9F5 cool-blue folds
+        vec3 litCol = mix(uCloudLit, vec3(1.0, 1.0, 1.0), dayAmt);
+        vec3 midCol = mix(uCloudMid, vec3(0.831, 0.913, 1.0), dayAmt);
+        vec3 shadeCol = mix(uCloudShade, vec3(0.332, 0.584, 0.913), dayAmt);
+
+        // Night: deep translucent blue-indigo (no giant opaque grey sheet covering stars!)
+        litCol = mix(litCol, vec3(0.28, 0.39, 0.65), uMoonFactor * 0.72);
+        midCol = mix(midCol, vec3(0.14, 0.22, 0.44), uMoonFactor * 0.76);
+        shadeCol = mix(shadeCol, vec3(0.07, 0.11, 0.27), uMoonFactor * 0.82);
+
+        // Overcast / storm hooks preserved
+        shadeCol = mix(shadeCol, vec3(0.24, 0.28, 0.36), uOvercastFactor * 0.68);
+        midCol = mix(midCol, vec3(0.40, 0.44, 0.52), uOvercastFactor * 0.64);
+        litCol = mix(litCol, vec3(0.58, 0.62, 0.68), uOvercastFactor * 0.58);
         shadeCol = mix(shadeCol, vec3(0.10, 0.13, 0.19), uStormDarkness * 0.85);
         midCol = mix(midCol, vec3(0.19, 0.23, 0.29), uStormDarkness * 0.84);
         litCol = mix(litCol, vec3(0.32, 0.36, 0.43), uStormDarkness * 0.82);
 
-        vec3 col = mix(shadeCol, midCol, smoothstep(0.22, 0.48, crestTone));
-        col = mix(col, litCol, smoothstep(0.46, 0.74, crestTone));
+        vec3 col = mix(shadeCol, midCol, smoothstep(0.22, 0.52, crestTone));
+        col = mix(col, litCol, smoothstep(0.50, 0.82, crestTone));
 
-        // Crisp narrow silver lining strictly along silhouette edge facing Sun or Moon (no giant blurred wash)
+        // Delicate backlit silver/gold lining facing Sun or Moon
         vec3 viewDir = normalize(vWorldPos - cameraPosition);
-        float edgeMask = (1.0 - smoothstep(0.18, 0.82, alpha)) * (0.35 + 0.65 * crestTone);
-        float silverSun = pow(max(dot(viewDir, normalize(uKeyDir)), 0.0), 11.0) * clamp(uSunIntensity / 1.15, 0.0, 1.0) * (1.0 - uMoonFactor * 0.80);
+        float edgeMask = (1.0 - smoothstep(0.18, 0.86, core)) * (0.35 + 0.65 * crestTone);
+        float silverSun = pow(max(dot(viewDir, normalize(uKeyDir)), 0.0), 11.0) * clamp(uSunIntensity / 1.15, 0.0, 1.0) * (1.0 - uMoonFactor * 0.85);
         float silverMoon = pow(max(dot(viewDir, normalize(uMoonDir)), 0.0), 9.0) * uMoonFactor;
         vec3 rimSunCol = mix(uCloudRim, uSunColor, 0.34);
-        col += rimSunCol * silverSun * (0.14 + edgeMask * 0.72) * (1.0 - uOvercastFactor * 0.85);
-        col += uCloudRim * silverMoon * (0.12 + edgeMask * 0.55) * (1.0 - uOvercastFactor * 0.85);
+        col += rimSunCol * silverSun * (0.10 + edgeMask * 0.56) * (1.0 - uOvercastFactor * 0.85);
+        col += vec3(0.68, 0.82, 1.0) * silverMoon * (0.08 + edgeMask * 0.44) * (1.0 - uOvercastFactor * 0.85);
 
-        // Seamless haze melt along base (vUv.y < 0.22)
-        vec3 horizonMelt = mix(uHazeHorizon, uSkyHorizon, 0.52);
+        // Seamless haze melt along base (vUv.y < 0.24) + sky translucency along vaporous edge
+        vec3 horizonMelt = mix(uHazeHorizon, uSkyHorizon, 0.56);
         horizonMelt = mix(horizonMelt, vec3(0.26, 0.30, 0.37), max(uOvercastFactor * 0.55, uStormDarkness * 0.82));
-        col = mix(horizonMelt, col, smoothstep(0.04, 0.24, vUv.y));
+        col = mix(horizonMelt, col, mix(0.46, 1.0, core));
+        col = mix(horizonMelt, col, smoothstep(0.03, 0.24, vUv.y));
 
+        // Cap night cloud opacity (~0.45) so stars & deep sky remain clearly legible
+        float maxOpacity = mix(0.94, 0.45, uMoonFactor);
         col = applyAnimeColorGrade(col);
-        gl_FragColor = vec4(col, alpha * 0.96);
+        gl_FragColor = vec4(col, alpha * maxOpacity);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
       }
@@ -3333,50 +3498,54 @@ function createSeaStackMaterial(sunDir: THREE.Vector3, rockAlbedoTex: THREE.Data
 // ============================================================================
 
 function buildLowGrassGeometry(): THREE.BufferGeometry {
-  // Near carpet tuft: 3 slender curved blades, 3 vertical segments each (tapered tip, outward arch, 0.28..0.68 u scaled)
+  // Dense carpet clump: 4 slender curved blades, 3 vertical segments each (narrow base, organic arch, sharp tip -> 20 tris/clump)
   const positions: number[] = [];
   const uvs: number[] = [];
   const indices: number[] = [];
   let vi = 0;
 
-  for (let b = 0; b < 3; b++) {
-    const ang = (b * Math.PI * 2) / 3 + (b === 1 ? 0.28 : b === 2 ? -0.22 : 0.06);
-    const cos = Math.cos(ang);
-    const sin = Math.sin(ang);
+  const bladeCfg = [
+    { ang: 0.08, h: 0.48, arch: 0.16, r: 0.078, w: 0.025 },
+    { ang: 1.72, h: 0.58, arch: 0.21, r: 0.068, w: 0.023 },
+    { ang: 3.18, h: 0.40, arch: 0.14, r: 0.082, w: 0.022 },
+    { ang: 4.80, h: 0.52, arch: 0.19, r: 0.062, w: 0.024 },
+  ];
+
+  for (let b = 0; b < bladeCfg.length; b++) {
+    const cfg = bladeCfg[b];
+    const cos = Math.cos(cfg.ang);
+    const sin = Math.sin(cfg.ang);
     const rx = -sin;
     const rz = cos;
-    const hMax = 0.42 + (b === 1 ? 0.14 : b === 2 ? -0.06 : 0.04);
-    const arch = 0.13 + (b % 2) * 0.06;
-    const ox = cos * 0.085;
-    const oz = sin * 0.085;
-    const w0 = 0.036;
-    const w1 = 0.029;
-    const w2 = 0.017;
+    const ox = cos * cfg.r;
+    const oz = sin * cfg.r;
+    const w0 = cfg.w;
+    const w1 = cfg.w * 0.78;
+    const w2 = cfg.w * 0.42;
 
-    // 3 vertical segments -> 4 rows (7 verts, 5 tris per blade -> 15 tris/tuft)
     const r0x = ox;
     const r0z = oz;
-    const r1x = ox + cos * arch * 0.22;
-    const r1z = oz + sin * arch * 0.22;
-    const r2x = ox + cos * arch * 0.62;
-    const r2z = oz + sin * arch * 0.62;
-    const r3x = ox + cos * arch;
-    const r3z = oz + sin * arch;
+    const r1x = ox + cos * cfg.arch * 0.20;
+    const r1z = oz + sin * cfg.arch * 0.20;
+    const r2x = ox + cos * cfg.arch * 0.58;
+    const r2z = oz + sin * cfg.arch * 0.58;
+    const r3x = ox + cos * cfg.arch;
+    const r3z = oz + sin * cfg.arch;
 
     positions.push(
       r0x - rx * w0, 0.0, r0z - rz * w0,
       r0x + rx * w0, 0.0, r0z + rz * w0,
-      r1x - rx * w1, hMax * 0.34, r1z - rz * w1,
-      r1x + rx * w1, hMax * 0.34, r1z + rz * w1,
-      r2x - rx * w2, hMax * 0.70, r2z - rz * w2,
-      r2x + rx * w2, hMax * 0.70, r2z + rz * w2,
-      r3x, hMax, r3z,
+      r1x - rx * w1, cfg.h * 0.34, r1z - rz * w1,
+      r1x + rx * w1, cfg.h * 0.34, r1z + rz * w1,
+      r2x - rx * w2, cfg.h * 0.72, r2z - rz * w2,
+      r2x + rx * w2, cfg.h * 0.72, r2z + rz * w2,
+      r3x, cfg.h, r3z,
     );
     uvs.push(
       0, 0,
       1, 0,
-      0, 0.35,
-      1, 0.35,
+      0, 0.34,
+      1, 0.34,
       0, 0.72,
       1, 0.72,
       0.5, 1,
@@ -3398,35 +3567,54 @@ function buildLowGrassGeometry(): THREE.BufferGeometry {
 }
 
 function buildTallGrassGeometry(): THREE.BufferGeometry {
-  // Mid/far arching clump: 2 wider curved blades x 2 vertical segments (6 tris/clump for fast 0..224 u coverage)
+  // Mid/far arching clump: 3 slender curved blades x 3 vertical segments (15 tris/clump, eliminates wide ribbon look)
   const positions: number[] = [];
   const uvs: number[] = [];
   const indices: number[] = [];
   let vi = 0;
 
-  for (let b = 0; b < 2; b++) {
-    const ang = b * Math.PI * 0.62 + 0.25;
-    const cos = Math.cos(ang);
-    const sin = Math.sin(ang);
+  const bladeCfg = [
+    { ang: 0.24, h: 0.74, arch: 0.25, r: 0.088, w: 0.034 },
+    { ang: 2.38, h: 0.62, arch: 0.20, r: 0.095, w: 0.031 },
+    { ang: 4.35, h: 0.80, arch: 0.28, r: 0.075, w: 0.032 },
+  ];
+
+  for (let b = 0; b < bladeCfg.length; b++) {
+    const cfg = bladeCfg[b];
+    const cos = Math.cos(cfg.ang);
+    const sin = Math.sin(cfg.ang);
     const rx = -sin;
     const rz = cos;
-    const hMax = 0.62 + b * 0.14;
-    const lean = 0.20 + b * 0.08;
-    const ox = cos * 0.08;
-    const oz = sin * 0.08;
-    const w0 = 0.072;
-    const w1 = 0.044;
+    const ox = cos * cfg.r;
+    const oz = sin * cfg.r;
+    const w0 = cfg.w;
+    const w1 = cfg.w * 0.76;
+    const w2 = cfg.w * 0.40;
 
     positions.push(
       ox - rx * w0, 0.0, oz - rz * w0,
       ox + rx * w0, 0.0, oz + rz * w0,
-      ox + cos * lean * 0.42 - rx * w1, hMax * 0.52, oz + sin * lean * 0.42 - rz * w1,
-      ox + cos * lean * 0.42 + rx * w1, hMax * 0.52, oz + sin * lean * 0.42 + rz * w1,
-      ox + cos * lean, hMax, oz + sin * lean,
+      ox + cos * cfg.arch * 0.22 - rx * w1, cfg.h * 0.36, oz + sin * cfg.arch * 0.22 - rz * w1,
+      ox + cos * cfg.arch * 0.22 + rx * w1, cfg.h * 0.36, oz + sin * cfg.arch * 0.22 + rz * w1,
+      ox + cos * cfg.arch * 0.62 - rx * w2, cfg.h * 0.72, oz + sin * cfg.arch * 0.62 - rz * w2,
+      ox + cos * cfg.arch * 0.62 + rx * w2, cfg.h * 0.72, oz + sin * cfg.arch * 0.62 + rz * w2,
+      ox + cos * cfg.arch, cfg.h, oz + sin * cfg.arch,
     );
-    uvs.push(0, 0, 1, 0, 0, 0.54, 1, 0.54, 0.5, 1);
-    indices.push(vi, vi + 1, vi + 2, vi + 1, vi + 3, vi + 2, vi + 2, vi + 3, vi + 4);
-    vi += 5;
+    uvs.push(
+      0, 0,
+      1, 0,
+      0, 0.36,
+      1, 0.36,
+      0, 0.72,
+      1, 0.72,
+      0.5, 1,
+    );
+    indices.push(
+      vi, vi + 1, vi + 2, vi + 1, vi + 3, vi + 2,
+      vi + 2, vi + 3, vi + 4, vi + 3, vi + 5, vi + 4,
+      vi + 4, vi + 5, vi + 6,
+    );
+    vi += 7;
   }
 
   const geo = new THREE.BufferGeometry();
@@ -3445,8 +3633,9 @@ function createGrassMaterial(
   windAmp: number,
   backlightBoost: number,
 ): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({
-    uniforms: {
+  const uniforms = THREE.UniformsUtils.merge([
+    THREE.UniformsLib.lights,
+    {
       uTime: { value: 0 },
       uSunDir: { value: sunDir.clone().normalize() },
       uPlayerPos: { value: new THREE.Vector3(0, -100, 0) },
@@ -3456,8 +3645,16 @@ function createGrassMaterial(
       uBacklight: { value: backlightBoost },
       uTipColor: { value: new THREE.Color(tipHex) },
     },
+  ]);
+
+  return new THREE.ShaderMaterial({
+    lights: true,
+    uniforms,
     side: THREE.DoubleSide,
     vertexShader: /* glsl */ `
+      #include <common>
+      #include <shadowmap_pars_vertex>
+
       uniform float uTime;
       uniform vec3 uPlayerPos;
       uniform float uFadeInner;
@@ -3478,37 +3675,51 @@ function createGrassMaterial(
         float dCam = length(baseWorld.xz - cameraPosition.xz);
         // Smooth scaleY -> 0 fade in outer band so grass never pops off sharply
         float distFade = 1.0 - smoothstep(uFadeInner, uFadeOuter, dCam);
-        vec3 localPos = vec3(position.x * mix(0.65, 1.0, distFade), position.y * distFade, position.z * mix(0.65, 1.0, distFade));
+        vec3 localPos = vec3(
+          position.x * mix(0.65, 1.0, distFade),
+          position.y * distFade,
+          position.z * mix(0.65, 1.0, distFade)
+        );
 
         float h = uv.y;
         vHeight = h;
-        vGroundNorm = normalize(aGroundNorm);
+        vec3 gn = normalize(aGroundNorm);
+        vGroundNorm = gn;
         vFoosha = aFoosha;
 
-        vec4 worldPos = instanceMatrix * vec4(localPos, 1.0);
+        vec4 worldPosition = instanceMatrix * vec4(localPos, 1.0);
         // Giant slow Windrise meadow wave + crisp local flutter
         float megaWave = sin(baseWorld.x * 0.032 + baseWorld.z * 0.024 - uTime * 1.15) * 0.5 + 0.5;
         vMegaWave = megaWave;
         float sway = (megaWave * 0.85 + 0.15) * uWindAmp
                    + sin(baseWorld.x * 0.24 + baseWorld.z * 0.19 + uTime * 2.3) * (uWindAmp * 0.42);
-        worldPos.x += sway * h * h * distFade;
-        worldPos.z += sway * 0.58 * h * h * distFade;
+        worldPosition.x += sway * h * h * distFade;
+        worldPosition.z += sway * 0.58 * h * h * distFade;
 
         // Player radial push across 1.8 u radius when mannequin walks/runs through grass
-        vec2 toGrass = worldPos.xz - uPlayerPos.xz;
+        vec2 toGrass = worldPosition.xz - uPlayerPos.xz;
         float pDist = length(toGrass);
-        if (pDist < 1.8 && abs(worldPos.y - uPlayerPos.y) < 1.65) {
+        if (pDist < 1.8 && abs(worldPosition.y - uPlayerPos.y) < 1.65) {
           float push = pow(1.0 - pDist / 1.8, 1.35) * h * 0.72;
           vec2 pDir = toGrass / max(pDist, 0.001);
-          worldPos.xz += pDir * push;
-          worldPos.y -= push * 0.34;
+          worldPosition.xz += pDir * push;
+          worldPosition.y -= push * 0.34;
         }
 
-        vWorldPos = worldPos.xyz;
-        gl_Position = projectionMatrix * viewMatrix * worldPos;
+        // Smooth terrain normal used for shadowmap normalBias (zero blade acne / detached shadows)
+        vec3 transformedNormal = normalize(mat3(viewMatrix) * gn);
+        vWorldPos = worldPosition.xyz;
+        gl_Position = projectionMatrix * viewMatrix * worldPosition;
+
+        #include <shadowmap_vertex>
       }
     `,
     fragmentShader: /* glsl */ `
+      #include <common>
+      #include <packing>
+      #include <lights_pars_begin>
+      #include <shadowmap_pars_fragment>
+
       uniform vec3 uSunDir;
       uniform vec3 uTipColor;
       uniform float uBacklight;
@@ -3527,26 +3738,44 @@ function createGrassMaterial(
         vec3 viewDir = normalize(vWorldPos - cameraPosition);
         float dayWarm = smoothstep(-0.04, 0.28, uCycleSunY);
 
-        // Exact ground-synchronized root color (x0.86 soft root AO) rising to sunlit lime tip (#9FEE4A)
-        vec3 rootCol = evalMeadowMacroColor(vWorldPos.xz, vFoosha) * 0.86;
+        // Exact real-time PCF shadow map reception so grass under trees, rocks & cliffs drops into cool shade
+        float shadowFactor = 1.0;
+        #if defined(USE_SHADOWMAP) && NUM_DIR_LIGHT_SHADOWS > 0
+          DirectionalLightShadow dirShadow = directionalLightShadows[0];
+          shadowFactor = getShadow(
+            directionalShadowMap[0],
+            dirShadow.shadowMapSize,
+            dirShadow.shadowIntensity,
+            dirShadow.shadowBias,
+            dirShadow.shadowRadius,
+            vDirectionalShadowCoord[0]
+          );
+          vec2 sc = vDirectionalShadowCoord[0].xy / max(vDirectionalShadowCoord[0].w, 1e-4);
+          float scEdge = max(abs(sc.x - 0.5), abs(sc.y - 0.5));
+          shadowFactor = mix(1.0, shadowFactor, 1.0 - smoothstep(0.41, 0.495, scEdge));
+        #endif
+
+        // Exact ground-synchronized root color (x0.82 soft root AO) rising to vibrant sunlit lime tip
+        vec3 rootCol = evalMeadowMacroColor(vWorldPos.xz, vFoosha) * 0.82;
         vec3 col = mix(rootCol, uTipColor, smoothstep(0.10, 0.96, vHeight));
 
-        // Deep turquoise-blue shadows (~18-32% luminance) vs crisp sunlit lime blades
+        // Real sun-vs-shadow contrast: deep cool blue-green shadow vs warm lime-yellow sunlit blades
         float gNdl = dot(normalize(vGroundNorm), sun) * 0.5 + 0.5;
-        vec3 shadeMul = mix(uCycleShadowTint * 0.68, vec3(0.28, 0.56, 0.72), dayWarm * 0.28);
-        vec3 litMul = mix(uCycleKeyCol * 1.12, vec3(1.14, 1.12, 0.88), dayWarm * 0.44);
-        litMul = mix(litMul, vec3(0.64, 0.86, 1.16), uCycleMoonFactor * 0.72);
-        float lightMix = clamp(mix(gNdl * 0.85, 1.0, smoothstep(0.25, 0.95, vHeight)), 0.0, 1.0);
-        col = mix(col * shadeMul, col * litMul, lightMix);
+        float heightLift = mix(0.76, 1.08, smoothstep(0.08, 0.96, vHeight));
+        float sunLit = smoothstep(0.28, 0.72, gNdl) * mix(0.06, 1.0, shadowFactor);
+        vec3 coolShadow = mix(uCycleShadowTint * 0.56, vec3(0.16, 0.42, 0.58), dayWarm * 0.42);
+        vec3 warmSun = mix(uCycleKeyCol * 1.14, vec3(1.22, 1.18, 0.82), dayWarm * 0.46);
+        warmSun = mix(warmSun, vec3(0.60, 0.84, 1.16), uCycleMoonFactor * 0.72);
+        col *= mix(coolShadow, warmSun, clamp(sunLit, 0.0, 1.0)) * heightLift;
         col *= mix(0.56, 1.08, clamp(uCycleLightScale, 0.0, 1.0));
-        // Rolling meadow wind wave brightness sheen
-        col *= mix(0.92, 1.16, smoothstep(0.28, 0.86, vMegaWave));
+        // Rolling meadow wind wave sheen (stronger in sunlit patches)
+        col *= mix(0.92, 1.16, smoothstep(0.28, 0.86, vMegaWave) * mix(0.35, 1.0, shadowFactor));
 
-        // Soft warm solar translucency on upper tips (vHeight > 0.5)
-        float tipMask = smoothstep(0.48, 0.98, vHeight);
-        float backLight = pow(max(dot(viewDir, sun), 0.0), 2.8);
-        vec3 blTint = mix(vec3(0.76, 0.92, 0.24), uCycleKeyCol, mix(0.45, 0.75, uCycleMoonFactor));
-        col += blTint * backLight * tipMask * uBacklight * mix(0.32, 1.0, dayWarm);
+        // Soft warm solar translucency on upper tips (suppressed strictly inside cast shadows)
+        float tipMask = smoothstep(0.45, 0.98, vHeight);
+        float backLight = pow(max(dot(viewDir, sun), 0.0), 3.0);
+        vec3 blTint = mix(vec3(0.80, 0.96, 0.24), uCycleKeyCol, mix(0.45, 0.75, uCycleMoonFactor));
+        col += blTint * backLight * tipMask * uBacklight * mix(0.30, 1.0, dayWarm) * shadowFactor;
 
         col = applyAerialPerspective(col, vWorldPos, viewDir, sun);
         col = applyAnimeColorGrade(col);
@@ -3559,8 +3788,8 @@ function createGrassMaterial(
 }
 
 /**
- * Delicate wildflower bouquet: 3 tiny flowers (0.08-0.14 u radius) atop slender
- * curved green stems (0.28-0.50 u) with 2 basal leaves.
+ * Delicate wildflower bouquet: 3 tiny dot-like blossoms (0.052-0.082 u radius) atop slender
+ * curved green stems (0.28-0.46 u) with 2 basal leaves.
  * `aPartType`: 0 = green stem/leaves, 1 = petals (instanceColor), 2 = warm center button.
  */
 function buildFlowerGeometry(): THREE.BufferGeometry {
@@ -3596,20 +3825,20 @@ function buildFlowerGeometry(): THREE.BufferGeometry {
   for (let l = 0; l < 2; l++) {
     const la = l * Math.PI + 0.5;
     const lx = Math.cos(la), lz = Math.sin(la);
-    const rx = -lz * 0.032, rz = lx * 0.032;
-    pushTri(-rx, 0, -rz, rx, 0, rz, lx * 0.14, 0.17, lz * 0.14, 0, 0, 0, 0.45);
+    const rx = -lz * 0.024, rz = lx * 0.024;
+    pushTri(-rx, 0, -rz, rx, 0, rz, lx * 0.12, 0.14, lz * 0.12, 0, 0, 0, 0.45);
   }
 
-  // 3 tiny stemmed blossoms at slightly staggered heights & tilts
+  // 3 tiny delicate dot-blossoms (0.052..0.082 u radius) at staggered heights & tilts
   const blooms = [
-    { x: 0.0, z: 0.0, h: 0.48, r: 0.125, tiltX: 0.18, tiltZ: 0.10 },
-    { x: -0.14, z: 0.10, h: 0.36, r: 0.098, tiltX: -0.22, tiltZ: 0.25 },
-    { x: 0.13, z: -0.09, h: 0.30, r: 0.088, tiltX: 0.24, tiltZ: -0.20 },
+    { x: 0.0, z: 0.0, h: 0.44, r: 0.082, tiltX: 0.18, tiltZ: 0.10 },
+    { x: -0.11, z: 0.08, h: 0.34, r: 0.064, tiltX: -0.22, tiltZ: 0.25 },
+    { x: 0.10, z: -0.07, h: 0.28, r: 0.052, tiltX: 0.24, tiltZ: -0.20 },
   ];
 
   for (let bi = 0; bi < blooms.length; bi++) {
     const b = blooms[bi];
-    const stemW = 0.014;
+    const stemW = 0.011;
     const midX = b.x * 0.45;
     const midZ = b.z * 0.45;
     const midY = b.h * 0.52;
@@ -3865,8 +4094,9 @@ function dilateRgbaBleed(data: Uint8ClampedArray, size: number): void {
 }
 
 /**
- * 512x512 painted anime broadleaf cluster atlas (~46 tapered leaves, subtle veins,
- * 32-38% transparent gaps, neutral tintable green-grey + exact RGB bleed dilation).
+ * 512x512 painted anime broadleaf cluster atlas (~126 small individual pointed leaves
+ * with mid/side veins in 3 real painted depth layers: deep 0.36–0.50, mid 0.58–0.76,
+ * outer tips 0.84–1.00; neutral-green tintable RGB, ~70–76% opaque core, strict RGB bleed).
  */
 function buildLeafClusterTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTexture {
   const size = 512;
@@ -3878,22 +4108,22 @@ function buildLeafClusterTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTex
 
   const rng = createSeededRng(DAWN_TREE_SEED + 5001);
 
-  // Subtle branching twig scaffold behind the leaves (muted grey-brown)
+  // Delicate dark branching twig scaffold hidden deep behind the leaves
   ctx.lineCap = 'round';
-  ctx.strokeStyle = 'rgb(112, 102, 92)';
-  ctx.lineWidth = 7;
+  ctx.strokeStyle = 'rgb(84, 72, 58)';
+  ctx.lineWidth = 6.5;
   ctx.beginPath();
-  ctx.moveTo(256, 452);
-  ctx.quadraticCurveTo(252, 340, 256, 152);
+  ctx.moveTo(256, 444);
+  ctx.quadraticCurveTo(250, 332, 256, 146);
   ctx.stroke();
 
   const twigs: [number, number, number, number, number][] = [
-    [256, 376, 138, 294, 4.5],
-    [256, 360, 382, 280, 4.5],
-    [256, 282, 154, 186, 3.8],
-    [256, 268, 364, 178, 3.8],
-    [256, 206, 204, 114, 3.0],
-    [256, 202, 312, 118, 3.0],
+    [256, 368, 134, 286, 4.2],
+    [256, 352, 384, 272, 4.2],
+    [256, 276, 148, 180, 3.4],
+    [256, 262, 368, 172, 3.4],
+    [256, 198, 200, 114, 2.8],
+    [256, 194, 316, 116, 2.8],
   ];
   for (let i = 0; i < twigs.length; i++) {
     const [x0, y0, x1, y1, lw] = twigs[i];
@@ -3904,56 +4134,99 @@ function buildLeafClusterTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTex
     ctx.stroke();
   }
 
-  // Paint 46 asymmetric anime leaves (light neutral green-grey 0.68..1.0 for clean instanceColor tinting)
-  const leafCount = 46;
-  const drawLeaf = (cx: number, cy: number, len: number, wid: number, ang: number, shade: number, backLayer: boolean) => {
+  // Paint one small individual tapered leaf with subtle central/side veins
+  // layer 0 = deep shadow core (0.36..0.50), 1 = mid body (0.58..0.76), 2 = sunlit tips (0.84..1.00)
+  const drawLeaf = (cx: number, cy: number, len: number, wid: number, ang: number, shade01: number, layer: 0 | 1 | 2) => {
     ctx.save();
     ctx.translate(cx, cy);
     ctx.rotate(ang);
 
-    const gBase = Math.round((backLayer ? 176 : 210) + shade * 42);
-    const rBase = Math.round(gBase * (0.83 + (rng() - 0.5) * 0.06));
-    const bBase = Math.round(gBase * (0.76 + (rng() - 0.5) * 0.07));
-    const tipBoost = backLayer ? 1.04 : 1.12;
+    const lumLo = layer === 0 ? 0.36 : layer === 1 ? 0.58 : 0.84;
+    const lumHi = layer === 0 ? 0.50 : layer === 1 ? 0.76 : 1.00;
+    const lum = lumLo + (lumHi - lumLo) * clamp(shade01, 0, 1);
+
+    // Subtle cool shift in deep shadow layer -> neutral-warm green at sunlit tips (lets instanceColor drive true hue!)
+    const rMul = layer === 0 ? 0.80 : layer === 1 ? 0.89 : 0.94;
+    const gMul = 1.0;
+    const bMul = layer === 0 ? 0.90 : layer === 1 ? 0.86 : 0.83;
+
+    const r = Math.min(252, Math.round(lum * 252 * (rMul + (rng() - 0.5) * 0.04)));
+    const g = Math.min(254, Math.round(lum * 252 * (gMul + (rng() - 0.5) * 0.03)));
+    const b = Math.min(248, Math.round(lum * 252 * (bMul + (rng() - 0.5) * 0.04)));
 
     const grad = ctx.createLinearGradient(0, 0, len, 0);
-    grad.addColorStop(0, `rgb(${Math.round(rBase * 0.84)}, ${Math.round(gBase * 0.86)}, ${Math.round(bBase * 0.88)})`);
-    grad.addColorStop(0.55, `rgb(${rBase}, ${gBase}, ${bBase})`);
-    grad.addColorStop(1, `rgb(${Math.min(255, Math.round(rBase * tipBoost))}, ${Math.min(255, Math.round(gBase * tipBoost))}, ${Math.min(255, Math.round(bBase * tipBoost))})`);
+    grad.addColorStop(0, `rgb(${Math.round(r * 0.78)}, ${Math.round(g * 0.82)}, ${Math.round(b * 0.86)})`);
+    grad.addColorStop(0.55, `rgb(${r}, ${g}, ${b})`);
+    grad.addColorStop(1, `rgb(${Math.min(255, Math.round(r * 1.10))}, ${Math.min(255, Math.round(g * 1.08))}, ${Math.min(255, Math.round(b * 1.04))})`);
 
     ctx.fillStyle = grad;
     ctx.beginPath();
     ctx.moveTo(0, 0);
-    ctx.bezierCurveTo(len * 0.28, -wid * 1.12, len * 0.72, -wid * 0.88, len, 0);
-    ctx.bezierCurveTo(len * 0.72, wid * 0.92, len * 0.28, wid * 1.08, 0, 0);
+    ctx.bezierCurveTo(len * 0.24, -wid * 1.10, len * 0.68, -wid * 0.94, len, 0);
+    ctx.bezierCurveTo(len * 0.68, wid * 0.94, len * 0.24, wid * 1.10, 0, 0);
     ctx.closePath();
     ctx.fill();
 
-    // Subtle crisp mid-vein highlight for painterly anime readability
-    ctx.strokeStyle = `rgba(${Math.min(255, rBase + 26)}, ${Math.min(255, gBase + 28)}, ${Math.min(255, bBase + 18)}, 0.45)`;
-    ctx.lineWidth = Math.max(1.2, wid * 0.08);
+    // Subtle mid-vein & side vein suggestion (adds close-up botanical detail)
+    ctx.strokeStyle = layer === 0
+      ? `rgba(${Math.round(r * 0.75)}, ${Math.round(g * 0.80)}, ${Math.round(b * 0.80)}, 0.45)`
+      : `rgba(${Math.min(255, r + 24)}, ${Math.min(255, g + 26)}, ${Math.min(255, b + 16)}, 0.46)`;
+    ctx.lineWidth = Math.max(1.0, wid * 0.065);
     ctx.beginPath();
-    ctx.moveTo(len * 0.08, 0);
-    ctx.quadraticCurveTo(len * 0.52, wid * 0.04, len * 0.86, 0);
+    ctx.moveTo(len * 0.12, 0);
+    ctx.quadraticCurveTo(len * 0.50, wid * 0.03, len * 0.86, 0);
+    if (layer >= 1) {
+      ctx.moveTo(len * 0.34, 0);
+      ctx.lineTo(len * 0.50, -wid * 0.44);
+      ctx.moveTo(len * 0.46, 0);
+      ctx.lineTo(len * 0.64, wid * 0.42);
+    }
     ctx.stroke();
 
     ctx.restore();
   };
 
-  for (let i = 0; i < leafCount; i++) {
-    const backLayer = i < 20;
-    // Clustered organic radial rings with deliberate airy gaps (leaves ~34% transparent!)
-    const ring = i / leafCount;
-    const theta = i * 2.39996 + (rng() - 0.5) * 0.42; // golden-angle spiral + organic break
-    const rad = Math.pow(ring, 0.58) * (backLayer ? 148 : 168) * (0.76 + rng() * 0.42);
-    const cx = 256 + Math.cos(theta) * rad * 0.92;
-    const cy = 248 + Math.sin(theta) * rad * 0.86;
-    // Leave occasional peek holes so silhouettes are airy & never disc-like
-    if (rng() < 0.08 && rad < 95) continue;
-    const ang = theta + (rng() - 0.5) * 0.95;
-    const len = (backLayer ? 72 : 66) + rng() * 44;
-    const wid = (backLayer ? 24 : 20) + rng() * 14;
-    drawLeaf(cx, cy, len, wid, ang, rng(), backLayer);
+  // Cohesive fluffy sub-bouquet clusters (~72% opaque core with scalloped outer leaf silhouettes)
+  const bouquets: [number, number, number][] = [
+    [256, 250, 108],
+    [152, 258, 86],
+    [360, 254, 86],
+    [202, 154, 82],
+    [312, 156, 82],
+    [182, 342, 78],
+    [330, 338, 78],
+    [256, 130, 72],
+  ];
+
+  // Layer 0: Deep interior shadow core (0.36..0.50) — 40 dense overlapping base leaves
+  for (let b = 0; b < bouquets.length; b++) {
+    const [bx, by, br] = bouquets[b];
+    for (let i = 0; i < 5; i++) {
+      const a = (i / 5) * Math.PI * 2 + rng() * 0.55;
+      const d = br * (0.10 + rng() * 0.30);
+      drawLeaf(bx + Math.cos(a) * d, by + Math.sin(a) * d, 68 + rng() * 28, 30 + rng() * 11, a + (rng() - 0.5) * 0.45, rng(), 0);
+    }
+  }
+
+  // Layer 1: Mid body overlapping leaves (0.58..0.76) — 48 smaller crisp leaves
+  for (let b = 0; b < bouquets.length; b++) {
+    const [bx, by, br] = bouquets[b];
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2 + b * 0.4 + rng() * 0.48;
+      const d = br * (0.24 + rng() * 0.40);
+      drawLeaf(bx + Math.cos(a) * d, by + Math.sin(a) * d, 56 + rng() * 26, 24 + rng() * 10, a + (rng() - 0.5) * 0.55, rng(), 1);
+    }
+  }
+
+  // Layer 2: Sunlit outer rim & crest leaves (0.84..1.00) — 40 crisp small leaves with dappled peek gaps
+  for (let b = 0; b < bouquets.length; b++) {
+    const [bx, by, br] = bouquets[b];
+    for (let i = 0; i < 5; i++) {
+      if (b === 0 && rng() < 0.16) continue;
+      const a = (i / 5) * Math.PI * 2 + b * 0.65 + rng() * 0.5;
+      const d = br * (0.34 + rng() * 0.46);
+      drawLeaf(bx + Math.cos(a) * d, by + Math.sin(a) * d, 46 + rng() * 24, 19 + rng() * 9, a + (rng() - 0.5) * 0.62, 0.25 + rng() * 0.75, 2);
+    }
   }
 
   const img = ctx.getImageData(0, 0, size, size);
@@ -3961,7 +4234,7 @@ function buildLeafClusterTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTex
   ctx.putImageData(img, 0, 0);
 
   const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.NoColorSpace;
+  tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.ClampToEdgeWrapping;
   tex.wrapT = THREE.ClampToEdgeWrapping;
   tex.generateMipmaps = true;
@@ -3973,9 +4246,125 @@ function buildLeafClusterTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTex
 }
 
 /**
- * 512x512 painted feathered serrated pine needle frond atlas (light tintable color,
- * central woody twig + 5 asymmetric sub-branchlets, transparent gaps + RGB bleed dilation).
+ * 512x512 plush Fontaine spruce bough cushion atlas:
+ * - Stem originates at top-center (v ≈ 0.90 / canvasY ≈ 48) and opens into a continuous,
+ *   ~82–88% opaque fluffy fan/bell cushion of short rounded lobed needle tufts (zero comb slots
+ *   exposing sky or straight trunk!). Scalloped only along the outer ~15–20% perimeter.
+ * - 3 neutral tintable depth layers (0.40–0.54 deep core, 0.62–0.80 mid body, 0.86–1.00 outer tufts)
+ *   so instanceColor faithfully drives blue-green, emerald, olive-lime & golden/copper larch pines.
  */
+/**
+ * Procedural 256x512 RGBA feathered palm frond atlas (SRGBColorSpace + RGB bleed):
+ * Central fibrous rachis + 24 pairs of arched tapering pinnae leaflets with warm-neutral
+ * green values tinted cleanly by instanceColor (#3D9E42 / #5CB342).
+ */
+function buildPalmFrondTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTexture {
+  const w = 256;
+  const h = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, w, h);
+
+  const rng = createSeededRng(DAWN_TREE_SEED + 7331);
+  const cx = w * 0.5;
+  const baseY = h * 0.96;
+  const tipY = h * 0.04;
+
+  // Draw 24 pairs of slender tapering pinnae leaflets radiating outward & forward along the rachis
+  const pairs = 24;
+  for (let i = 0; i < pairs; i++) {
+    const t = i / (pairs - 1); // 0 = base near trunk, 1 = frond tip
+    const py = baseY + (tipY - baseY) * t;
+    const envelope = Math.sin(Math.pow(t, 0.72) * Math.PI);
+    const leafLen = (26 + envelope * 84) * (0.94 + rng() * 0.12);
+    const leafWid = 8.2 + envelope * 5.2;
+
+    for (const side of [-1, 1] as const) {
+      // Slight upward/forward sweep along the frond axis
+      const sweepY = -leafLen * (0.28 + t * 0.52);
+      const endX = cx + side * leafLen * (1.0 - t * 0.28);
+      const endY = py + sweepY;
+      const midX = cx + side * leafLen * 0.52;
+      const midY = py + sweepY * 0.34 - 4.0;
+
+      // Shadow underside layer -> sunlit neutral-green tip gradient so instanceColor stays crisp
+      const shade = 0.62 + t * 0.30 + (rng() - 0.5) * 0.08;
+      const r = Math.round(clamp(162 * shade, 0, 255));
+      const g = Math.round(clamp(232 * shade, 0, 255));
+      const b = Math.round(clamp(142 * shade, 0, 255));
+      const grad = ctx.createLinearGradient(cx, py, endX, endY);
+      grad.addColorStop(0, `rgb(${Math.round(r * 0.74)}, ${Math.round(g * 0.78)}, ${Math.round(b * 0.72)})`);
+      grad.addColorStop(0.55, `rgb(${r}, ${g}, ${b})`);
+      grad.addColorStop(1, `rgb(${Math.min(255, Math.round(r * 1.12))}, ${Math.min(255, Math.round(g * 1.08))}, ${Math.min(255, Math.round(b * 1.06))})`);
+
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(cx, py - leafWid * 0.34);
+      ctx.quadraticCurveTo(midX, midY - leafWid * 0.58, endX, endY);
+      ctx.quadraticCurveTo(midX, midY + leafWid * 0.52, cx, py + leafWid * 0.48);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  // Central woody-green rachis spine tapering cleanly to the tip
+  ctx.beginPath();
+  ctx.moveTo(cx - 8, baseY + 6);
+  ctx.lineTo(cx - 1.5, tipY);
+  ctx.lineTo(cx + 1.5, tipY);
+  ctx.lineTo(cx + 8, baseY + 6);
+  ctx.closePath();
+  ctx.fillStyle = 'rgb(112, 168, 86)';
+  ctx.fill();
+
+  // RGB bleed dilation prevents black alpha fringes across mipmaps
+  const img = ctx.getImageData(0, 0, w, h);
+  const data = img.data;
+  const copy = new Uint8ClampedArray(data);
+  const dirs = [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1]];
+  for (let pass = 0; pass < 8; pass++) {
+    let changed = false;
+    for (let y = 1; y < h - 1; y++) {
+      for (let x = 1; x < w - 1; x++) {
+        const idx = (y * w + x) * 4;
+        if (data[idx + 3] > 24) continue;
+        let sr = 0, sg = 0, sb = 0, cnt = 0;
+        for (let d = 0; d < dirs.length; d++) {
+          const ni = ((y + dirs[d][1]) * w + (x + dirs[d][0])) * 4;
+          if (copy[ni + 3] > 24) {
+            sr += copy[ni];
+            sg += copy[ni + 1];
+            sb += copy[ni + 2];
+            cnt++;
+          }
+        }
+        if (cnt > 0) {
+          data[idx] = sr / cnt;
+          data[idx + 1] = sg / cnt;
+          data[idx + 2] = sb / cnt;
+          changed = true;
+        }
+      }
+    }
+    copy.set(data);
+    if (!changed) break;
+  }
+  ctx.putImageData(img, 0, 0);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
+  tex.needsUpdate = true;
+  return tex;
+}
+
 function buildPineFrondTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTexture {
   const size = 512;
   const canvas = document.createElement('canvas');
@@ -3984,77 +4373,149 @@ function buildPineFrondTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTextu
   const ctx = canvas.getContext('2d')!;
   ctx.clearRect(0, 0, size, size);
 
-  const rng = createSeededRng(DAWN_TREE_SEED + 5002);
+  const rng = createSeededRng(DAWN_TREE_SEED + 5017);
 
-  // Tapered central twig + asymmetric side sprigs
-  ctx.lineCap = 'round';
-  const drawSprig = (
-    x0: number,
-    y0: number,
-    x1: number,
-    y1: number,
-    needleLenMax: number,
-    needleCount: number,
-    shadeBoost: number,
+  // Paint a soft rounded/lobed spruce needle cushion puff (never thin spiky comb tines)
+  const drawCushionLobe = (
+    ox: number,
+    oy: number,
+    angle: number,
+    rx: number,
+    ry: number,
+    shade01: number,
+    layer: 0 | 1 | 2,
   ) => {
-    const dx = x1 - x0;
-    const dy = y1 - y0;
-    const segLen = Math.hypot(dx, dy);
-    const baseAng = Math.atan2(dy, dx);
+    const lo = layer === 0 ? 0.40 : layer === 1 ? 0.62 : 0.86;
+    const hi = layer === 0 ? 0.54 : layer === 1 ? 0.80 : 1.00;
+    const c = clamp(lo + (hi - lo) * clamp(shade01, 0, 1), 0.40, 1.0);
 
-    ctx.strokeStyle = 'rgb(104, 96, 86)';
-    ctx.lineWidth = Math.max(2.0, needleLenMax * 0.085);
+    // Near-neutral cool-tinted value ramp so pine instanceColor (incl. golden larch!) stays pure
+    const r = Math.round(240 * c * (layer === 0 ? 0.90 : 0.96));
+    const g = Math.round(248 * c);
+    const b = Math.round(242 * c * (layer === 0 ? 0.98 : 0.93));
+
+    ctx.save();
+    ctx.translate(ox, oy);
+    ctx.rotate(angle);
+    ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
     ctx.beginPath();
-    ctx.moveTo(x0, y0);
-    ctx.lineTo(x1, y1);
-    ctx.stroke();
-
-    for (let i = 0; i < needleCount; i++) {
-      const t = i / Math.max(1, needleCount - 1);
-      const px = x0 + dx * t;
-      const py = y0 + dy * t;
-      const profile = Math.sin(Math.pow(t, 0.72) * Math.PI * 0.96 + 0.14);
-      const side = i % 2 === 0 ? -1 : 1;
-      const nLen = (needleLenMax * (0.34 + 0.66 * profile)) * (0.76 + rng() * 0.42);
-      const spread = 0.56 + (1.0 - t) * 0.42 + (rng() - 0.5) * 0.24;
-      const nAng = baseAng + side * spread;
-
-      const gVal = Math.min(252, Math.round((176 + shadeBoost * 24 + t * 34 + rng() * 20)));
-      const rVal = Math.round(gVal * 0.77);
-      const bVal = Math.round(gVal * 0.85);
-      const nWid = Math.max(2.6, Math.min(6.4, segLen * 0.022 + rng() * 2.2));
-
-      ctx.save();
-      ctx.translate(px, py);
-      ctx.rotate(nAng);
-      ctx.fillStyle = `rgb(${rVal}, ${gVal}, ${bVal})`;
-      ctx.beginPath();
-      ctx.moveTo(0, -nWid * 0.55);
-      ctx.quadraticCurveTo(nLen * 0.55, -nWid * 0.72, nLen, 0);
-      ctx.quadraticCurveTo(nLen * 0.55, nWid * 0.72, 0, nWid * 0.55);
-      ctx.closePath();
-      ctx.fill();
-      ctx.restore();
+    // 6-lobed plush rounded scallop cushion
+    const steps = 12;
+    for (let i = 0; i <= steps; i++) {
+      const a = (i / steps) * Math.PI * 2;
+      const lobe = i % 2 === 0 ? 1.08 : 0.84;
+      const x = Math.cos(a) * rx * lobe;
+      const y = Math.sin(a) * ry * lobe;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
     }
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
   };
 
-  // Main spine
-  drawSprig(256, 474, 256, 44, 62, 62, 0.2);
+  // Continuous bell/fan silhouette envelope (~82-88% opaque inside; scalloped only at outer edge)
+  const fanRowCount = 16;
+  const topY = 48;
+  const botY = 466;
+  const halfSpanAt = (t: number): number => {
+    const dome = Math.pow(Math.sin(clamp(t, 0.02, 0.99) * Math.PI * 0.88), 0.58);
+    return 44 + 188 * dome * (1.0 - 0.14 * Math.pow(Math.max(0, t - 0.72) / 0.28, 1.6));
+  };
 
-  // Asymmetric lateral sub-branchlets forming a serrated feathered conifer fan
-  const sprigs: [number, number, number, number, number, number, number][] = [
-    [256, 420, 74, 294, 48, 38, -0.3],
-    [256, 408, 434, 286, 48, 38, -0.2],
-    [256, 336, 92, 198, 46, 34, 0.15],
-    [256, 322, 418, 190, 44, 34, 0.22],
-    [256, 242, 134, 118, 38, 28, 0.55],
-    [256, 228, 376, 112, 38, 28, 0.6],
-    [256, 146, 192, 58, 30, 20, 0.9],
-    [256, 142, 322, 58, 30, 20, 0.95],
-  ];
-  for (let i = 0; i < sprigs.length; i++) {
-    const s = sprigs[i];
-    drawSprig(s[0], s[1], s[2], s[3], s[4], s[5], s[6]);
+  // Layer 0: Dense uninterrupted deep shadow base cushion (0.40–0.54)
+  for (let ri = 0; ri < fanRowCount; ri++) {
+    const t = ri / (fanRowCount - 1);
+    const cy = topY + (botY - topY) * t;
+    const hw = halfSpanAt(t);
+    const cols = Math.max(3, Math.round((hw * 2) / 36));
+    for (let ci = 0; ci < cols; ci++) {
+      const u = cols === 1 ? 0.5 : ci / (cols - 1);
+      const sx = (u - 0.5) * 2; // -1..1
+      const cx = 256 + sx * (hw - 14) + (rng() - 0.5) * 14;
+      // Droop lower skirt gently into a scalloped bell
+      const archY = Math.pow(Math.abs(sx), 1.6) * (16 + t * 22);
+      const y = cy + archY + (rng() - 0.5) * 10;
+      const radX = 36 + (1.0 - Math.abs(sx) * 0.25) * 16 + rng() * 10;
+      const radY = 30 + rng() * 12;
+      const ang = sx * 0.52 + Math.PI * 0.5 + (rng() - 0.5) * 0.35;
+      const sh = clamp(0.18 + t * 0.58 + (1.0 - Math.abs(sx)) * 0.12 + (rng() - 0.5) * 0.18, 0, 1);
+      drawCushionLobe(cx, y, ang, radX, radY, sh, 0);
+    }
+  }
+
+  // Subtle solid inner cushion fill connecting top stem to lower skirt so zero sky pinholes bleed
+  const fillGrad = ctx.createRadialGradient(256, 230, 18, 256, 252, 198);
+  fillGrad.addColorStop(0, 'rgba(116, 128, 120, 0.96)');
+  fillGrad.addColorStop(0.75, 'rgba(128, 140, 132, 0.92)');
+  fillGrad.addColorStop(1, 'rgba(128, 140, 132, 0.0)');
+  ctx.fillStyle = fillGrad;
+  ctx.beginPath();
+  ctx.moveTo(256, 56);
+  ctx.bezierCurveTo(118, 118, 66, 286, 74, 386);
+  ctx.bezierCurveTo(132, 466, 380, 466, 438, 386);
+  ctx.bezierCurveTo(446, 286, 394, 118, 256, 56);
+  ctx.closePath();
+  ctx.fill();
+
+  // Subtle tiny woody stem tucked near top-center origin (v ≈ 0.92..0.76)
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = 'rgba(84, 66, 48, 0.68)';
+  ctx.lineWidth = 8;
+  ctx.beginPath();
+  ctx.moveTo(256, 42);
+  ctx.lineTo(256, 126);
+  ctx.stroke();
+
+  // Layer 1: Plush overlapping mid-depth rounded needle tufts (0.62–0.80)
+  for (let ri = 0; ri < 14; ri++) {
+    const t = (ri + 0.35) / 14;
+    const cy = topY + 8 + (botY - topY - 12) * t;
+    const hw = halfSpanAt(t) * 0.96;
+    const cols = Math.max(3, Math.round((hw * 2) / 42));
+    for (let ci = 0; ci < cols; ci++) {
+      const u = cols === 1 ? 0.5 : ci / (cols - 1);
+      const sx = (u - 0.5) * 2;
+      const cx = 256 + sx * (hw - 12) + (rng() - 0.5) * 18;
+      const archY = Math.pow(Math.abs(sx), 1.55) * (14 + t * 20);
+      const y = cy + archY + (rng() - 0.5) * 12;
+      const radX = 31 + rng() * 14;
+      const radY = 23 + rng() * 10;
+      const ang = sx * 0.58 + Math.PI * 0.5 + (rng() - 0.5) * 0.44;
+      const sh = clamp(0.16 + t * 0.66 + (1.0 - Math.abs(sx)) * 0.14 + (rng() - 0.5) * 0.24, 0, 1);
+      drawCushionLobe(cx, y, ang, radX, radY, sh, 1);
+    }
+  }
+
+  // Layer 2: Bright sunlit top & outer scalloped bough tufts (0.86–1.00)
+  for (let ri = 1; ri < 13; ri++) {
+    const t = (ri + 0.2) / 13;
+    const cy = topY + 12 + (botY - topY - 22) * t;
+    const hw = halfSpanAt(t) * 0.94;
+    const cols = Math.max(2, Math.round((hw * 2) / 56));
+    for (let ci = 0; ci < cols; ci++) {
+      const u = cols === 1 ? 0.5 : ci / (cols - 1);
+      const sx = (u - 0.5) * 2;
+      const cx = 256 + sx * (hw - 18) + (rng() - 0.5) * 20;
+      const archY = Math.pow(Math.abs(sx), 1.5) * (14 + t * 18);
+      const y = cy + archY + (rng() - 0.5) * 12;
+      const radX = 24 + rng() * 11;
+      const radY = 17 + rng() * 8;
+      const ang = sx * 0.6 + Math.PI * 0.5 + (rng() - 0.5) * 0.48;
+      const sh = clamp(0.22 + t * 0.64 + (rng() - 0.5) * 0.22, 0, 1);
+      drawCushionLobe(cx, y, ang, radX, radY, sh, 2);
+    }
+  }
+
+  // Outer perimeter scalloped fringe lobes (~15% edge break-up so cards never look rectangular)
+  const fringeCount = 15;
+  for (let fi = 0; fi < fringeCount; fi++) {
+    const u = fi / (fringeCount - 1);
+    const sx = (u - 0.5) * 2;
+    const ang = sx * 0.72 + Math.PI * 0.5;
+    const fx = 256 + sx * 196 + (rng() - 0.5) * 14;
+    const fy = 408 + (1.0 - Math.abs(sx)) * 58 + (rng() - 0.5) * 14;
+    drawCushionLobe(fx, fy, ang, 24 + rng() * 8, 16 + rng() * 6, 0.72 + rng() * 0.28, 2);
   }
 
   const img = ctx.getImageData(0, 0, size, size);
@@ -4062,7 +4523,7 @@ function buildPineFrondTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTextu
   ctx.putImageData(img, 0, 0);
 
   const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.NoColorSpace;
+  tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.ClampToEdgeWrapping;
   tex.wrapT = THREE.ClampToEdgeWrapping;
   tex.generateMipmaps = true;
@@ -4074,10 +4535,266 @@ function buildPineFrondTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTextu
 }
 
 /**
- * 256x512 seamless cool neutral greyish-brown bark texture (#463C38 -> #6A5D55),
- * vertical furrows, subtle knots, and delicate desaturated base moss.
+ * 512x512 seamless interlocked vertical bark plates texture (SRGBColorSpace) paired with a
+ * matched 512x512 tangent-space normal map (NoColorSpace, linear data).
+ * Uses tileable stretched Voronoi/cellular plates + irregular fissures + knots + base moss
+ * (eliminates periodic wavy zebra stripes completely).
  */
-function buildBarkTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTexture {
+function buildBarkTextures(renderer: THREE.WebGLRenderer): {
+  barkTex: THREE.CanvasTexture;
+  barkNormalTex: THREE.CanvasTexture;
+} {
+  const size = 512;
+  const height = new Float32Array(size * size);
+  const rng = createSeededRng(DAWN_TREE_SEED + 5099);
+
+  // Tileable cellular Voronoi seed points for interlocked vertical bark plates (elongated in Y)
+  const gx = 10;
+  const gy = 5;
+  const ptsX = new Float32Array(gx * gy);
+  const ptsY = new Float32Array(gx * gy);
+  const cellTint = new Float32Array(gx * gy);
+  for (let cy = 0; cy < gy; cy++) {
+    for (let cx = 0; cx < gx; cx++) {
+      const i = cy * gx + cx;
+      ptsX[i] = cx + 0.14 + rng() * 0.72;
+      ptsY[i] = cy + 0.10 + rng() * 0.80;
+      cellTint[i] = (rng() - 0.5) * 0.20;
+    }
+  }
+
+  // Secondary smaller crack cell layer for splintered secondary fissures
+  const sgx = 20;
+  const sgy = 8;
+  const sPtsX = new Float32Array(sgx * sgy);
+  const sPtsY = new Float32Array(sgx * sgy);
+  for (let cy = 0; cy < sgy; cy++) {
+    for (let cx = 0; cx < sgx; cx++) {
+      const i = cy * sgx + cx;
+      sPtsX[i] = cx + 0.15 + rng() * 0.70;
+      sPtsY[i] = cy + 0.12 + rng() * 0.76;
+    }
+  }
+
+  // Deterministic tileable value noise helper
+  const tileHash = (ix: number, iy: number, px: number, py: number): number => {
+    const x = ((ix % px) + px) % px;
+    const y = ((iy % py) + py) % py;
+    const n = Math.sin(x * 127.1 + y * 311.7 + 19.3) * 43758.5453123;
+    return n - Math.floor(n);
+  };
+  const tileNoise = (u: number, v: number, px: number, py: number): number => {
+    const fx = u * px;
+    const fy = v * py;
+    const ix = Math.floor(fx);
+    const iy = Math.floor(fy);
+    const tx = fx - ix;
+    const ty = fy - iy;
+    const sx = tx * tx * (3 - 2 * tx);
+    const sy = ty * ty * (3 - 2 * ty);
+    const a = tileHash(ix, iy, px, py);
+    const b = tileHash(ix + 1, iy, px, py);
+    const c = tileHash(ix, iy + 1, px, py);
+    const d = tileHash(ix + 1, iy + 1, px, py);
+    return (a + (b - a) * sx) * (1 - sy) + (c + (d - c) * sx) * sy;
+  };
+
+  const voronoiEdge = (
+    u: number,
+    v: number,
+    nx: number,
+    ny: number,
+    pxArr: Float32Array,
+    pyArr: Float32Array,
+    tintArr?: Float32Array,
+  ): [number, number] => {
+    const sx = u * nx;
+    const sy = v * ny;
+    const bix = Math.floor(sx);
+    const biy = Math.floor(sy);
+    let d1 = 1e9;
+    let d2 = 1e9;
+    let cId = 0;
+    for (let oy = -1; oy <= 1; oy++) {
+      for (let ox = -1; ox <= 1; ox++) {
+        const cx = ((bix + ox) % nx + nx) % nx;
+        const cy = ((biy + oy) % ny + ny) % ny;
+        const idx = cy * nx + cx;
+        const px = pxArr[idx] + Math.floor((bix + ox) / nx) * nx;
+        const py = pyArr[idx] + Math.floor((biy + oy) / ny) * ny;
+        // Stretch Y slightly so cracks feel vertical and organic
+        const dx = px - sx;
+        const dy = (py - sy) * 0.92;
+        const dist = Math.hypot(dx, dy);
+        if (dist < d1) {
+          d2 = d1;
+          d1 = dist;
+          cId = idx;
+        } else if (dist < d2) {
+          d2 = dist;
+        }
+      }
+    }
+    const edge = clamp((d2 - d1) * 3.1, 0, 1);
+    return [edge, tintArr ? tintArr[cId] : 0];
+  };
+
+  // Recessed wood knots
+  const knots: [number, number, number][] = [
+    [0.27, 0.34, 0.048],
+    [0.72, 0.68, 0.042],
+    [0.48, 0.14, 0.036],
+  ];
+
+  const colCanvas = document.createElement('canvas');
+  colCanvas.width = size;
+  colCanvas.height = size;
+  const colCtx = colCanvas.getContext('2d')!;
+  const colImg = colCtx.createImageData(size, size);
+  const cd = colImg.data;
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      // Gentle organic warp (tileable across UV boundaries)
+      const wu = (u + (tileNoise(u, v, 4, 4) - 0.5) * 0.055 + (tileNoise(u, v, 8, 8) - 0.5) * 0.025 + 1.0) % 1.0;
+      const wv = (v + (tileNoise(u, v, 4, 8) - 0.5) * 0.045 + 1.0) % 1.0;
+
+      const [edge1, plateTint] = voronoiEdge(wu, wv, gx, gy, ptsX, ptsY, cellTint);
+      const [edge2] = voronoiEdge(wu, wv, sgx, sgy, sPtsX, sPtsY);
+      const fiber = tileNoise(wu, wv, 48, 10) * 0.62 + tileNoise(wu, wv, 96, 20) * 0.38;
+
+      // Deep sharp primary fissures + softer secondary bark plate ridges
+      const plateProfile = Math.pow(edge1, 0.55);
+      const crackMask = smoothstepJs(0.06, 0.34, edge1);
+      const subCrack = smoothstepJs(0.04, 0.28, edge2);
+      let hVal = plateProfile * 0.64 * crackMask + subCrack * 0.16 + fiber * 0.20 + plateTint * 0.45;
+
+      // Horizontal bark plate breaks
+      const horizSplit = tileNoise(wu, wv, 6, 18);
+      if (horizSplit < 0.14) hVal -= (0.14 - horizSplit) * 1.1;
+
+      // Recessed dark wood knots with pinched ring ridge
+      for (let k = 0; k < knots.length; k++) {
+        let du = u - knots[k][0];
+        let dv = v - knots[k][1];
+        if (du > 0.5) du -= 1;
+        if (du < -0.5) du += 1;
+        if (dv > 0.5) dv -= 1;
+        if (dv < -0.5) dv += 1;
+        const dist = Math.hypot(du * 1.5, dv * 0.9);
+        const kr = knots[k][2];
+        if (dist < kr * 1.8) {
+          const t = dist / kr;
+          if (t < 0.85) hVal -= (1 - t / 0.85) * 0.42;
+          else hVal += Math.sin((t - 0.85) * Math.PI) * 0.12;
+        }
+      }
+
+      hVal = clamp(hVal, 0, 1);
+      height[y * size + x] = hVal;
+
+      // Neutral wood plate ramp: deep crevices #382A22 -> body #6B5341/#8F735B -> raised edges #AD9178
+      let r: number;
+      let g: number;
+      let b: number;
+      if (hVal < 0.32) {
+        const k = hVal / 0.32;
+        r = 56 + (107 - 56) * k;
+        g = 42 + (83 - 42) * k;
+        b = 34 + (65 - 34) * k;
+      } else if (hVal < 0.72) {
+        const k = (hVal - 0.32) / 0.40;
+        r = 107 + (143 - 107) * k;
+        g = 83 + (115 - 83) * k;
+        b = 65 + (91 - 65) * k;
+      } else {
+        const k = (hVal - 0.72) / 0.28;
+        r = 143 + (173 - 143) * k;
+        g = 115 + (145 - 115) * k;
+        b = 91 + (120 - 91) * k;
+      }
+
+      // Subtle lichen/moss grain tucked inside bark crevices
+      const mossNoise = tileNoise(u, v, 7, 7);
+      const creviceMoss = clamp((0.36 - hVal) * 1.4, 0, 1) * smoothstepJs(0.60, 0.88, mossNoise) * 0.28;
+      r = r * (1 - creviceMoss) + 86 * creviceMoss;
+      g = g * (1 - creviceMoss) + 112 * creviceMoss;
+      b = b * (1 - creviceMoss) + 72 * creviceMoss;
+
+      const idx = (y * size + x) * 4;
+      cd[idx] = Math.round(r);
+      cd[idx + 1] = Math.round(g);
+      cd[idx + 2] = Math.round(b);
+      cd[idx + 3] = 255;
+    }
+  }
+  colCtx.putImageData(colImg, 0, 0);
+
+  // Build matched tileable tangent-space normal map from the exact bark heightfield (linear NoColorSpace!)
+  const nCanvas = document.createElement('canvas');
+  nCanvas.width = size;
+  nCanvas.height = size;
+  const nCtx = nCanvas.getContext('2d')!;
+  const nImg = nCtx.createImageData(size, size);
+  const nd = nImg.data;
+  const bumpStrength = 3.6;
+  const sampleH = (x: number, y: number) =>
+    height[((y + size) % size) * size + ((x + size) % size)];
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const hL = sampleH(x - 1, y);
+      const hR = sampleH(x + 1, y);
+      const hD = sampleH(x, y - 1);
+      const hU = sampleH(x, y + 1);
+      let nx = (hL - hR) * bumpStrength;
+      let ny = (hD - hU) * bumpStrength;
+      let nz = 1.0;
+      const inv = 1.0 / Math.hypot(nx, ny, nz);
+      nx *= inv;
+      ny *= inv;
+      nz *= inv;
+      const idx = (y * size + x) * 4;
+      nd[idx] = Math.round((nx * 0.5 + 0.5) * 255);
+      nd[idx + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      nd[idx + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      nd[idx + 3] = 255;
+    }
+  }
+  nCtx.putImageData(nImg, 0, 0);
+
+  const maxAniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  const barkTex = new THREE.CanvasTexture(colCanvas);
+  barkTex.colorSpace = THREE.SRGBColorSpace;
+  barkTex.wrapS = THREE.RepeatWrapping;
+  barkTex.wrapT = THREE.RepeatWrapping;
+  barkTex.generateMipmaps = true;
+  barkTex.minFilter = THREE.LinearMipmapLinearFilter;
+  barkTex.magFilter = THREE.LinearFilter;
+  barkTex.anisotropy = maxAniso;
+  barkTex.needsUpdate = true;
+
+  const barkNormalTex = new THREE.CanvasTexture(nCanvas);
+  barkNormalTex.colorSpace = THREE.NoColorSpace;
+  barkNormalTex.wrapS = THREE.RepeatWrapping;
+  barkNormalTex.wrapT = THREE.RepeatWrapping;
+  barkNormalTex.generateMipmaps = true;
+  barkNormalTex.minFilter = THREE.LinearMipmapLinearFilter;
+  barkNormalTex.magFilter = THREE.LinearFilter;
+  barkNormalTex.anisotropy = maxAniso;
+  barkNormalTex.needsUpdate = true;
+
+  return { barkTex, barkNormalTex };
+}
+
+/**
+ * 256x512 seamless RGB birch bark texture (SRGBColorSpace):
+ * soft ivory-white bark (#ECEAE2 -> #D9D6CC) speckled with irregular dark horizontal
+ * lenticels, stripes & knots (#3D3B38 -> #5E5A54) and a subtle cool-grey tint near the base.
+ */
+function buildBirchBarkTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTexture {
   const w = 256;
   const h = 512;
   const canvas = document.createElement('canvas');
@@ -4086,50 +4803,81 @@ function buildBarkTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTexture {
   const ctx = canvas.getContext('2d')!;
   const img = ctx.createImageData(w, h);
   const d = img.data;
-  const TAU = Math.PI * 2;
+  const rng = createSeededRng(DAWN_TREE_SEED + 5411);
 
-  for (let y = 0; y < h; y++) {
-    const v = y / h;
-    const ay = v * TAU;
-    for (let x = 0; x < w; x++) {
-      const u = x / w;
-      const ax = u * TAU;
-      // Seamless periodic multi-octave vertical furrow noise (tiles seamlessly in X and Y!)
-      const warp = Math.sin(ay * 2.0 + Math.cos(ax * 2.0)) * 0.28 + Math.cos(ay * 4.0 - Math.sin(ax * 3.0)) * 0.14;
-      const f1 = Math.sin(ax * 9.0 + warp * 4.5);
-      const f2 = Math.sin(ax * 19.0 - warp * 3.2 + Math.sin(ay * 6.0) * 0.8);
-      const f3 = Math.cos(ax * 37.0 + Math.cos(ay * 10.0) * 1.1);
-      const plate = Math.sin(ay * 5.0 + f1 * 0.9) * 0.15;
-      const ridge = clamp(0.50 + f1 * 0.24 + f2 * 0.14 + f3 * 0.06 + plate * 0.18, 0, 1);
+  // Subtle vertical ivory-white gradient with cool grey hint at lower base (wrap-safe)
+  const bg = ctx.createLinearGradient(0, 0, 0, h);
+  bg.addColorStop(0.0, '#eceae2');
+  bg.addColorStop(0.55, '#e5e2d8');
+  bg.addColorStop(0.86, '#d9d6cc');
+  bg.addColorStop(1.0, '#e8e5dc');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, w, h);
 
-      // Cool knot spots (subtle darker eye rings)
-      const knotD = Math.hypot((u - 0.34 + 1.5) % 1.0 - 0.5, (v - 0.62) * 2.2);
-      const knot = Math.exp(-knotD * knotD * 85.0) * 0.28;
-      const t = clamp(ridge - knot, 0, 1);
-
-      // Cool neutral grey-brown #463C38 -> #6A5D55 (never saturated orange)
-      let r = 70 + (106 - 70) * t;
-      let g = 60 + (93 - 60) * t;
-      let b = 56 + (85 - 56) * t;
-
-      // Subtle cool moss tint near base (remember canvas y=h-1 is bottom v=0)
-      const bottomMask = clamp(1.0 - (1.0 - v) * 4.4, 0, 1);
-      const mossPatch = clamp((Math.sin(ax * 5.0 + Math.cos(ay * 3.0)) * 0.5 + 0.5) * bottomMask - 0.18, 0, 1) * 0.52;
-      r = r * (1.0 - mossPatch) + 74 * mossPatch;
-      g = g * (1.0 - mossPatch) + 92 * mossPatch;
-      b = b * (1.0 - mossPatch) + 70 * mossPatch;
-
-      const idx = (y * w + x) * 4;
-      d[idx] = Math.round(r);
-      d[idx + 1] = Math.round(g);
-      d[idx + 2] = Math.round(b);
-      d[idx + 3] = 255;
+  // Soft vertical papery tonal variation (seamless horizontal wrap)
+  for (let i = 0; i < 65; i++) {
+    const x = rng() * w;
+    const y = rng() * h;
+    const rw = 8 + rng() * 24;
+    const rh = 38 + rng() * 96;
+    ctx.globalAlpha = 0.14 + rng() * 0.16;
+    ctx.fillStyle = rng() < 0.5 ? '#f2f0e9' : '#cbc7bc';
+    for (let ox = -1; ox <= 1; ox++) {
+      for (let oy = -1; oy <= 1; oy++) {
+        ctx.beginPath();
+        ctx.ellipse(x + ox * w, y + oy * h, rw, rh, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
   }
-  ctx.putImageData(img, 0, 0);
+
+  // Irregular horizontal dark lenticel stripes & papery flecks (#3D3B38 -> #5E5A54)
+  for (let i = 0; i < 290; i++) {
+    const x = rng() * w;
+    const y = rng() * h;
+    const lw = 6 + Math.pow(rng(), 1.5) * 44;
+    const lh = 1.2 + Math.pow(rng(), 1.8) * 5.2;
+    const darkRoll = rng();
+    ctx.globalAlpha = 0.45 + rng() * 0.45;
+    ctx.fillStyle = darkRoll < 0.42 ? '#3d3b38' : darkRoll < 0.78 ? '#5e5a54' : '#7b766d';
+    for (let ox = -1; ox <= 1; ox++) {
+      const px = x + ox * w;
+      if (px < -55 || px > w + 55) continue;
+      ctx.beginPath();
+      ctx.ellipse(px, y, lw * 0.5, lh * 0.5, (rng() - 0.5) * 0.08, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // A few larger dark diamond/eye knots characteristic of mature silver birch
+  for (let i = 0; i < 18; i++) {
+    const x = rng() * w;
+    const y = rng() * h;
+    const kw = 14 + rng() * 20;
+    const kh = 8 + rng() * 14;
+    for (let ox = -1; ox <= 1; ox++) {
+      const px = x + ox * w;
+      if (px < -30 || px > w + 30) continue;
+      ctx.globalAlpha = 0.85;
+      ctx.fillStyle = '#33312e';
+      ctx.beginPath();
+      ctx.moveTo(px - kw * 0.55, y);
+      ctx.quadraticCurveTo(px, y - kh * 0.72, px + kw * 0.55, y);
+      ctx.quadraticCurveTo(px, y + kh * 0.72, px - kw * 0.55, y);
+      ctx.fill();
+      ctx.globalAlpha = 0.35;
+      ctx.fillStyle = '#5e5a54';
+      ctx.beginPath();
+      ctx.ellipse(px, y, kw * 0.88, kh * 0.42, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.globalAlpha = 1.0;
+  void d;
+  void img;
 
   const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.NoColorSpace;
+  tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
   tex.generateMipmaps = true;
@@ -4140,38 +4888,342 @@ function buildBarkTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTexture {
   return tex;
 }
 
-/** Build a tapered tube segment with clean bark UV mapping (u=around, v=length). */
+/**
+ * 128x256 seamless RGB bamboo culm texture (SRGBColorSpace):
+ * fresh olive-green internodes (#5C8244 -> #769C52) with crisp dark horizontal node rings
+ * (#354D2B) repeated cleanly across real arc-length UVs (~1.1-1.4 u spacing).
+ */
+function buildBambooBarkTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTexture {
+  const w = 128;
+  const h = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+  const rng = createSeededRng(DAWN_TREE_SEED + 5779);
+
+  // 2 internode segments per tile (~1.25 u real height per node with UV scaling)
+  const nodes = [0, 128, 256];
+  for (let ni = 0; ni < 2; ni++) {
+    const y0 = nodes[ni];
+    const y1 = nodes[ni + 1];
+    const grad = ctx.createLinearGradient(0, y0, 0, y1);
+    grad.addColorStop(0.0, '#466134');
+    grad.addColorStop(0.10, ni === 0 ? '#5c8244' : '#658d48');
+    grad.addColorStop(0.55, ni === 0 ? '#769c52' : '#70984e');
+    grad.addColorStop(0.90, '#628746');
+    grad.addColorStop(1.0, '#435e31');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, y0, w, y1 - y0);
+  }
+
+  // Subtle vertical silky bamboo fiber streaks
+  for (let i = 0; i < 88; i++) {
+    const x = rng() * w;
+    ctx.globalAlpha = 0.08 + rng() * 0.12;
+    ctx.fillStyle = rng() < 0.5 ? '#94b86a' : '#405d30';
+    ctx.fillRect(x, 0, 1 + rng() * 2, h);
+  }
+
+  // Crisp dark horizontal node rings (#354D2B) + thin pale upper ridge
+  ctx.globalAlpha = 1.0;
+  for (const ny of [0, 128]) {
+    ctx.fillStyle = '#354d2b';
+    ctx.fillRect(0, ny, w, 6);
+    ctx.fillStyle = '#90b068';
+    ctx.globalAlpha = 0.45;
+    ctx.fillRect(0, ny + 6, w, 3);
+    ctx.globalAlpha = 0.35;
+    ctx.fillStyle = '#293d20';
+    ctx.fillRect(0, (ny - 4 + h) % h, w, 4);
+    ctx.globalAlpha = 1.0;
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * 256x256 RGBA feathery lanceolate bamboo leaf sprig atlas (SRGBColorSpace + RGB bleed):
+ * airy jade-green blades (#3F8C4F / #5CA858) allowing crisp sunlight stripes onto the road below.
+ */
+function buildBambooLeafTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+  const rng = createSeededRng(DAWN_TREE_SEED + 5813);
+
+  const drawBlade = (
+    ox: number,
+    oy: number,
+    ang: number,
+    len: number,
+    maxW: number,
+    colHex: string,
+    tipHex: string,
+  ) => {
+    ctx.save();
+    ctx.translate(ox, oy);
+    ctx.rotate(ang);
+    const grad = ctx.createLinearGradient(0, 0, len, 0);
+    grad.addColorStop(0.0, colHex);
+    grad.addColorStop(0.72, colHex);
+    grad.addColorStop(1.0, tipHex);
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.quadraticCurveTo(len * 0.28, -maxW, len * 0.65, -maxW * 0.42);
+    ctx.quadraticCurveTo(len * 0.88, -maxW * 0.14, len, 0);
+    ctx.quadraticCurveTo(len * 0.88, maxW * 0.14, len * 0.65, maxW * 0.42);
+    ctx.quadraticCurveTo(len * 0.28, maxW, 0, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  };
+
+  // Delicate thin twig spine
+  ctx.strokeStyle = '#386d3e';
+  ctx.lineWidth = 3.2;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(128, 240);
+  ctx.quadraticCurveTo(122, 130, 132, 34);
+  ctx.stroke();
+
+  // Back darker jade lanceolate spray
+  const clusters = [
+    { x: 128, y: 185, count: 5, spread: 1.5 },
+    { x: 118, y: 128, count: 6, spread: 1.75 },
+    { x: 138, y: 120, count: 6, spread: 1.75 },
+    { x: 128, y: 74, count: 6, spread: 1.85 },
+  ];
+  for (let ci = 0; ci < clusters.length; ci++) {
+    const cl = clusters[ci];
+    for (let li = 0; li < cl.count; li++) {
+      const side = li % 2 === 0 ? -1 : 1;
+      const ang = -Math.PI * 0.5 + side * (0.28 + rng() * cl.spread * 0.55);
+      const len = 52 + rng() * 54;
+      const w = 7.5 + rng() * 5.2;
+      drawBlade(cl.x, cl.y, ang, len, w, '#337644', '#4a9852');
+    }
+  }
+  // Mid & sunlit outer jade-lime blades leaving bright air gaps
+  for (let ci = 0; ci < clusters.length; ci++) {
+    const cl = clusters[ci];
+    for (let li = 0; li < cl.count - 1; li++) {
+      const side = li % 2 === 0 ? 1 : -1;
+      const ang = -Math.PI * 0.5 + side * (0.18 + rng() * cl.spread * 0.62);
+      const len = 46 + rng() * 58;
+      const w = 6.5 + rng() * 4.8;
+      const bright = rng() < 0.48;
+      drawBlade(cl.x + (rng() - 0.5) * 14, cl.y + (rng() - 0.5) * 12, ang, len, w, bright ? '#5ca858' : '#3f8c4f', bright ? '#84c966' : '#5eb058');
+    }
+  }
+
+  // Exact O(N) BFS RGB bleed dilation so cutout edges never bleed black on mipmaps
+  const img = ctx.getImageData(0, 0, size, size);
+  dilateRgbaBleed(img.data, size);
+  ctx.putImageData(img, 0, 0);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Build a twist-free tapered organic tube using parallel-transport frames (zero Frenet
+ * spiral!) with bark UVs proportional to real arc length & local circumference.
+ */
 function buildTaperedBranchTube(
   points: THREE.Vector3[],
   rStart: number,
   rEnd: number,
   tubularSegs: number,
   radialSegs: number,
-  uvVScale = 1.6,
+  uvVScale = 0.42,
   flareBase = 0.0,
+  twistRad = 0.0,
+  capEnds = false,
+  lobeCount = 0,
 ): THREE.BufferGeometry {
   const curve = new THREE.CatmullRomCurve3(points);
-  const geo = new THREE.TubeGeometry(curve, tubularSegs, 1.0, radialSegs, false);
-  const pos = geo.attributes.position;
-  const uv = geo.attributes.uv;
-  const center = new THREE.Vector3();
   const ringStride = radialSegs + 1;
+  const sideVertCount = (tubularSegs + 1) * ringStride;
+  const capVertCount = capEnds ? (radialSegs + 1) * 2 : 0;
+  const vertCount = sideVertCount + capVertCount;
+  const pos = new Float32Array(vertCount * 3);
+  const uv = new Float32Array(vertCount * 2);
+  const indices: number[] = [];
+
+  const centers: THREE.Vector3[] = [];
+  const tangents: THREE.Vector3[] = [];
+  const cumLen = new Float32Array(tubularSegs + 1);
 
   for (let ti = 0; ti <= tubularSegs; ti++) {
     const t = ti / tubularSegs;
-    curve.getPointAt(t, center);
+    centers.push(curve.getPointAt(t));
+    tangents.push(curve.getTangentAt(t).normalize());
+    if (ti > 0) cumLen[ti] = cumLen[ti - 1] + centers[ti].distanceTo(centers[ti - 1]);
+  }
+
+  // Parallel-transport frame prevents sudden twisting on curving roots and branches
+  let normal = new THREE.Vector3(1, 0, 0);
+  if (Math.abs(tangents[0].dot(normal)) > 0.9) normal.set(0, 0, 1);
+  normal.sub(tangents[0].clone().multiplyScalar(normal.dot(tangents[0]))).normalize();
+  const binormal = new THREE.Vector3().crossVectors(tangents[0], normal).normalize();
+  const rotAxis = new THREE.Vector3();
+  const tmpN = new THREE.Vector3();
+  const avgCirc = Math.PI * (rStart + rEnd);
+  const uTileCount = Math.max(1, Math.round(avgCirc / 1.45));
+  const activeLobes = lobeCount > 0 ? lobeCount : 5;
+
+  for (let ti = 0; ti <= tubularSegs; ti++) {
+    if (ti > 0) {
+      const prevT = tangents[ti - 1];
+      const curT = tangents[ti];
+      const dot = clamp(prevT.dot(curT), -1, 1);
+      if (dot < 0.9999) {
+        rotAxis.crossVectors(prevT, curT);
+        const axisLen = rotAxis.length();
+        if (axisLen > 1e-6) {
+          rotAxis.divideScalar(axisLen);
+          const ang = Math.acos(dot);
+          normal.applyAxisAngle(rotAxis, ang).normalize();
+          binormal.crossVectors(curT, normal).normalize();
+        }
+      }
+    }
+
+    const t = ti / tubularSegs;
     const baseR = rStart + (rEnd - rStart) * t;
-    const flare = flareBase > 0 ? flareBase * Math.pow(1.0 - t, 4.0) : 0.0;
+    const flare = flareBase > 0 ? flareBase * Math.pow(1.0 - t, 3.0) : 0.0;
     const r = baseR + flare;
+    const twist = twistRad * t;
+    const c = centers[ti];
+    const vCoord = cumLen[ti] * uvVScale;
+
     for (let ri = 0; ri <= radialSegs; ri++) {
+      const frac = ri / radialSegs;
+      const a = frac * Math.PI * 2 + twist;
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      // Organic root-matched flare lobes on bottom rings (ri=radialSegs matches ri=0 seamlessly!)
+      const lobe = flareBase > 0
+        ? 1.0 + Math.cos(frac * Math.PI * 2 * activeLobes + t * 1.4) * 0.16 * Math.pow(1.0 - t, 2.2)
+        : 1.0;
+      const rr = r * lobe;
+      tmpN.set(
+        normal.x * ca + binormal.x * sa,
+        normal.y * ca + binormal.y * sa,
+        normal.z * ca + binormal.z * sa,
+      );
       const idx = ti * ringStride + ri;
-      const vx = pos.getX(idx) - center.x;
-      const vy = pos.getY(idx) - center.y;
-      const vz = pos.getZ(idx) - center.z;
-      pos.setXYZ(idx, center.x + vx * r, center.y + vy * r, center.z + vz * r);
-      uv.setXY(idx, ri / radialSegs, t * uvVScale);
+      pos[idx * 3] = c.x + tmpN.x * rr;
+      pos[idx * 3 + 1] = c.y + tmpN.y * rr;
+      pos[idx * 3 + 2] = c.z + tmpN.z * rr;
+      uv[idx * 2] = frac * uTileCount;
+      uv[idx * 2 + 1] = vCoord;
     }
   }
+
+  // Helper: mathematically verify triangle winding faces outward (dot(faceNormal, outDir) > 0)
+  const pushOutwardTri = (
+    i0: number,
+    i1: number,
+    i2: number,
+    ox: number,
+    oy: number,
+    oz: number,
+  ) => {
+    const ax = pos[i0 * 3], ay = pos[i0 * 3 + 1], az = pos[i0 * 3 + 2];
+    const e1x = pos[i1 * 3] - ax, e1y = pos[i1 * 3 + 1] - ay, e1z = pos[i1 * 3 + 2] - az;
+    const e2x = pos[i2 * 3] - ax, e2y = pos[i2 * 3 + 1] - ay, e2z = pos[i2 * 3 + 2] - az;
+    const fnx = e1y * e2z - e1z * e2y;
+    const fny = e1z * e2x - e1x * e2z;
+    const fnz = e1x * e2y - e1y * e2x;
+    if (fnx * ox + fny * oy + fnz * oz >= 0) {
+      indices.push(i0, i1, i2);
+    } else {
+      indices.push(i0, i2, i1);
+    }
+  };
+
+  for (let ti = 0; ti < tubularSegs; ti++) {
+    const cx = (centers[ti].x + centers[ti + 1].x) * 0.5;
+    const cy = (centers[ti].y + centers[ti + 1].y) * 0.5;
+    const cz = (centers[ti].z + centers[ti + 1].z) * 0.5;
+    for (let ri = 0; ri < radialSegs; ri++) {
+      const a = ti * ringStride + ri;
+      const b = a + 1;
+      const c = a + ringStride;
+      const d = c + 1;
+      // Outward vector from segment centerline to quad midpoint (fixes former inverted a,c,b winding!)
+      const ox = (pos[a * 3] + pos[b * 3] + pos[c * 3] + pos[d * 3]) * 0.25 - cx;
+      const oy = (pos[a * 3 + 1] + pos[b * 3 + 1] + pos[c * 3 + 1] + pos[d * 3 + 1]) * 0.25 - cy;
+      const oz = (pos[a * 3 + 2] + pos[b * 3 + 2] + pos[c * 3 + 2] + pos[d * 3 + 2]) * 0.25 - cz;
+      pushOutwardTri(a, b, c, ox, oy, oz);
+      pushOutwardTri(b, d, c, ox, oy, oz);
+    }
+  }
+
+  // Closed watertight fan end caps with dedicated vertices so side normals stay silky smooth
+  if (capEnds) {
+    const addCap = (ringIdx: number, center: THREE.Vector3, outDir: THREE.Vector3, vCap: number, writeOffset: number) => {
+      const cIdx = writeOffset;
+      pos[cIdx * 3] = center.x;
+      pos[cIdx * 3 + 1] = center.y;
+      pos[cIdx * 3 + 2] = center.z;
+      uv[cIdx * 2] = 0.5;
+      uv[cIdx * 2 + 1] = 0.5;
+      for (let ri = 0; ri < radialSegs; ri++) {
+        const src = ringIdx * ringStride + ri;
+        const dst = writeOffset + 1 + ri;
+        pos[dst * 3] = pos[src * 3];
+        pos[dst * 3 + 1] = pos[src * 3 + 1];
+        pos[dst * 3 + 2] = pos[src * 3 + 2];
+        const ang = (ri / radialSegs) * Math.PI * 2;
+        uv[dst * 2] = 0.5 + Math.cos(ang) * 0.35;
+        uv[dst * 2 + 1] = clamp(vCap + Math.sin(ang) * 0.25, 0.05, 0.95);
+      }
+      for (let ri = 0; ri < radialSegs; ri++) {
+        const p1 = writeOffset + 1 + ri;
+        const p2 = writeOffset + 1 + ((ri + 1) % radialSegs);
+        pushOutwardTri(cIdx, p1, p2, outDir.x, outDir.y, outDir.z);
+      }
+    };
+
+    addCap(0, centers[0], tangents[0].clone().negate(), 0.2, sideVertCount);
+    addCap(
+      tubularSegs,
+      centers[tubularSegs],
+      tangents[tubularSegs],
+      0.8,
+      sideVertCount + radialSegs + 1,
+    );
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  geo.setIndex(indices);
   geo.computeVertexNormals();
   return geo;
 }
@@ -4195,9 +5247,10 @@ function buildCurvedFoliageCard(
   windPhaseBias: number,
   normalUpBlend = 0.35,
   isPineFrond = false,
+  segX = 2,
+  segY = 2,
 ): THREE.BufferGeometry {
-  const seg = 2; // 2x2 grid = 9 verts, 8 tris
-  const verts = (seg + 1) * (seg + 1);
+  const verts = (segX + 1) * (segY + 1);
   const pos = new Float32Array(verts * 3);
   const norm = new Float32Array(verts * 3);
   const uv = new Float32Array(verts * 2);
@@ -4208,16 +5261,16 @@ function buildCurvedFoliageCard(
   const nTmp = new THREE.Vector3();
 
   let vi = 0;
-  for (let iy = 0; iy <= seg; iy++) {
-    const v = iy / seg; // 0 = base near twig, 1 = outer tip
-    for (let ix = 0; ix <= seg; ix++) {
-      const u = ix / seg;
+  for (let iy = 0; iy <= segY; iy++) {
+    const v = iy / segY; // 0 = base near twig, 1 = outer tip
+    for (let ix = 0; ix <= segX; ix++) {
+      const u = ix / segX;
       const lx = (u - 0.5) * width;
       const ly = isPineFrond ? v * height : (v - 0.5) * height;
       // Gentle dome/droop curve so cards keep lush volume even viewed near edge-on
       const cupX = 1.0 - Math.pow((u - 0.5) * 2.0, 2.0);
-      const cupY = isPineFrond ? -v * v * dome * 1.15 : 1.0 - Math.pow((v - 0.5) * 2.0, 2.0);
-      const lz = isPineFrond ? cupY + (cupX - 0.5) * dome * 0.45 : (cupX * 0.65 + cupY * 0.35 - 0.35) * dome;
+      const cupY = isPineFrond ? -v * v * dome * 1.05 : 1.0 - Math.pow((v - 0.5) * 2.0, 2.0);
+      const lz = isPineFrond ? cupY + (cupX - 0.5) * dome * 0.42 : (cupX * 0.65 + cupY * 0.35 - 0.35) * dome;
 
       vTmp.set(lx, ly, lz).applyQuaternion(quat);
       const wx = cx + vTmp.x;
@@ -4230,7 +5283,7 @@ function buildCurvedFoliageCard(
       uv[vi * 2] = u;
       uv[vi * 2 + 1] = v;
 
-      // Transferred spherical normal from sub-crown center blended upward (0.35)
+      // Transferred spherical normal from sub-crown center blended upward
       nTmp.set(wx - subCrownCenter.x, wy - subCrownCenter.y, wz - subCrownCenter.z);
       if (nTmp.lengthSq() < 1e-5) nTmp.set(0, 1, 0);
       else nTmp.normalize();
@@ -4240,11 +5293,11 @@ function buildCurvedFoliageCard(
       norm[vi * 3 + 1] = nTmp.y;
       norm[vi * 3 + 2] = nTmp.z;
 
-      // aCrownData: x=interior AO (0.30..1.0), y=relative height (0..1), z=wind weight/phase
+      // aCrownData: x=interior AO (0.46..1.0 — never black!), y=relative height (0..1), z=wind weight
       const relH = clamp((wy - minY) / Math.max(0.1, maxY - minY), 0, 1);
       const distOut = Math.hypot(wx - crownCenter.x, (wy - crownCenter.y) * 0.85, wz - crownCenter.z);
-      const radialAo = clamp((distOut - 0.45) / 2.6, 0, 1);
-      const interiorAo = clamp(0.30 + radialAo * 0.46 + relH * 0.32, 0.30, 1.0);
+      const radialAo = clamp((distOut - 0.35) / 2.4, 0, 1);
+      const interiorAo = clamp(0.46 + radialAo * 0.32 + relH * 0.28, 0.46, 1.0);
       const edgeWeight = isPineFrond ? v : Math.max(0.15, Math.hypot(u - 0.5, v - 0.5) * 1.41);
       const windWeight = clamp(edgeWeight * (0.45 + relH * 0.55) * windPhaseBias, 0.08, 1.0);
 
@@ -4255,9 +5308,9 @@ function buildCurvedFoliageCard(
     }
   }
 
-  const row = seg + 1;
-  for (let iy = 0; iy < seg; iy++) {
-    for (let ix = 0; ix < seg; ix++) {
+  const row = segX + 1;
+  for (let iy = 0; iy < segY; iy++) {
+    for (let ix = 0; ix < segX; ix++) {
       const a = iy * row + ix;
       const b = a + 1;
       const c = a + row;
@@ -4275,76 +5328,99 @@ function buildCurvedFoliageCard(
   return geo;
 }
 
-/** Prototype A trunk: curved tapered trunk with 4-5 flared roots below y=0 & 3 bifurcated branches. */
+/** Prototype A trunk: curved spline trunk, 6 thick crooked exterior roots (-1.15..-1.65), and 2-level arched branches. */
 function buildBroadleafTrunkGeo(detail: 0 | 1): THREE.BufferGeometry {
   const high = detail === 0;
   const parts: THREE.BufferGeometry[] = [];
-  const mainSeg = high ? 8 : 5;
+  const mainSeg = high ? 9 : 5;
   const radSeg = high ? 8 : 5;
 
-  // Main curved tapered trunk anchored below ground (-0.55 u)
+  // Main curved tapered spline trunk anchored deep below ground (-1.15 u) with fluted root-matched flare
   parts.push(buildTaperedBranchTube([
-    new THREE.Vector3(0, -0.55, 0),
-    new THREE.Vector3(0.08, 1.25, 0.06),
-    new THREE.Vector3(-0.14, 2.85, -0.05),
-    new THREE.Vector3(-0.04, 4.35, 0.04),
-  ], 0.42, 0.16, mainSeg, radSeg, 1.9, 0.24));
+    new THREE.Vector3(0, -1.15, 0),
+    new THREE.Vector3(0.11, 0.85, 0.08),
+    new THREE.Vector3(-0.16, 2.25, -0.09),
+    new THREE.Vector3(0.08, 3.45, 0.06),
+    new THREE.Vector3(-0.05, 4.42, 0.02),
+  ], 0.48, 0.16, mainSeg, radSeg, 0.46, 0.28, 0.28, true, 6));
 
-  // 5 (LOD0) / 4 (LOD1) flared roots plunging below y = 0 so slopes never expose flat bases
-  const rootCount = high ? 5 : 4;
-  for (let i = 0; i < rootCount; i++) {
-    const a = (i / rootCount) * Math.PI * 2 + 0.35 + (i % 2) * 0.18;
-    const reach = 0.88 + (i % 3) * 0.18;
-    parts.push(buildTaperedBranchTube([
-      new THREE.Vector3(Math.cos(a) * 0.22, 0.82, Math.sin(a) * 0.22),
-      new THREE.Vector3(Math.cos(a) * reach * 0.56, 0.14, Math.sin(a) * reach * 0.56),
-      new THREE.Vector3(Math.cos(a) * reach, -0.62, Math.sin(a) * reach),
-    ], 0.22, 0.09, 3, high ? 5 : 4, 0.65));
+  // LOD0 only: 6 closed watertight buttress roots starting DEEP inside trunk core (r ≈ 0.17) & plunging underground
+  // LOD1 omits root tubes (flared trunk base keeps silhouette grounded while cutting medium-distance tris!)
+  if (high) {
+    const rootCount = 6;
+    for (let i = 0; i < rootCount; i++) {
+      const a = (i / rootCount) * Math.PI * 2 + 0.24 + (i % 2) * 0.20;
+      const reach = 1.24 + (i % 3) * 0.22;
+      const crook = ((i % 2) * 2 - 1) * 0.18;
+      const startY = 0.72 + (i % 3) * 0.22;
+      const plungeY = -1.18 - (i % 2) * 0.36;
+      parts.push(buildTaperedBranchTube([
+        new THREE.Vector3(Math.cos(a) * 0.17, startY, Math.sin(a) * 0.17),
+        new THREE.Vector3(Math.cos(a + crook * 0.45) * reach * 0.42, 0.34, Math.sin(a + crook * 0.45) * reach * 0.42),
+        new THREE.Vector3(Math.cos(a - crook * 0.35) * reach * 0.78, -0.18, Math.sin(a - crook * 0.35) * reach * 0.78),
+        new THREE.Vector3(Math.cos(a) * reach, plungeY, Math.sin(a) * reach),
+      ], 0.24, 0.085, 5, 6, 0.52, 0.04, 0.0, true));
+    }
   }
 
-  // Bifurcated main branches reaching into the sub-crowns
+  // Level 1: arched primary boughs tucked organically inside the crown
   const branches: [THREE.Vector3[], number, number][] = [
     [
-      [new THREE.Vector3(-0.06, 2.85, -0.02), new THREE.Vector3(-0.92, 3.85, 0.56), new THREE.Vector3(-1.72, 4.65, 0.88)],
+      [new THREE.Vector3(-0.08, 2.75, -0.02), new THREE.Vector3(-0.68, 3.55, 0.38), new THREE.Vector3(-1.32, 4.18, 0.66), new THREE.Vector3(-1.82, 4.68, 0.88)],
+      0.20, 0.075,
+    ],
+    [
+      [new THREE.Vector3(0.02, 2.95, -0.04), new THREE.Vector3(0.64, 3.72, -0.32), new THREE.Vector3(1.26, 4.32, -0.52), new THREE.Vector3(1.74, 4.82, -0.68)],
       0.19, 0.075,
     ],
     [
-      [new THREE.Vector3(-0.05, 3.05, -0.04), new THREE.Vector3(0.88, 4.02, -0.45), new THREE.Vector3(1.68, 4.82, -0.66)],
-      0.18, 0.075,
-    ],
-    [
-      [new THREE.Vector3(-0.08, 3.35, 0.02), new THREE.Vector3(0.18, 4.22, 0.86), new THREE.Vector3(0.42, 4.92, 1.56)],
-      0.16, 0.068,
+      [new THREE.Vector3(-0.05, 3.22, 0.02), new THREE.Vector3(0.14, 3.92, 0.58), new THREE.Vector3(0.32, 4.48, 1.12), new THREE.Vector3(0.46, 4.88, 1.54)],
+      0.17, 0.068,
     ],
   ];
   if (high) {
     branches.push([
-      [new THREE.Vector3(-0.06, 3.55, -0.06), new THREE.Vector3(-0.34, 4.45, -0.88), new THREE.Vector3(-0.62, 5.18, -1.52)],
-      0.15, 0.065,
+      [new THREE.Vector3(-0.04, 3.45, -0.05), new THREE.Vector3(-0.28, 4.12, -0.66), new THREE.Vector3(-0.52, 4.72, -1.18), new THREE.Vector3(-0.68, 5.14, -1.52)],
+      0.16, 0.065,
     ]);
   }
   for (let i = 0; i < branches.length; i++) {
-    parts.push(buildTaperedBranchTube(branches[i][0], branches[i][1], branches[i][2], 3, high ? 5 : 4, 0.9));
+    parts.push(buildTaperedBranchTube(branches[i][0], branches[i][1], branches[i][2], high ? 3 : 2, high ? 4 : 4, 0.48, 0, 0, true));
+  }
+
+  // Level 2 (LOD0): secondary inner forks feeding the overlapping sub-crowns
+  if (high) {
+    const subBranches: [THREE.Vector3[], number, number][] = [
+      [[new THREE.Vector3(-1.12, 3.98, 0.54), new THREE.Vector3(-1.58, 4.55, 0.12), new THREE.Vector3(-1.92, 5.02, -0.22)], 0.095, 0.042],
+      [[new THREE.Vector3(1.06, 4.12, -0.44), new THREE.Vector3(1.42, 4.72, 0.18), new THREE.Vector3(1.62, 5.24, 0.62)], 0.090, 0.040],
+      [[new THREE.Vector3(0.28, 4.35, 0.96), new THREE.Vector3(-0.22, 4.92, 1.38)], 0.085, 0.038],
+      [[new THREE.Vector3(-0.46, 4.58, -0.98), new THREE.Vector3(0.18, 5.18, -1.24)], 0.085, 0.038],
+      [[new THREE.Vector3(-0.04, 4.02, 0.02), new THREE.Vector3(0.32, 5.12, 0.24), new THREE.Vector3(0.18, 5.95, -0.10)], 0.11, 0.045],
+    ];
+    for (let i = 0; i < subBranches.length; i++) {
+      parts.push(buildTaperedBranchTube(subBranches[i][0], subBranches[i][1], subBranches[i][2], 2, 3, 0.5, 0, 0, true));
+    }
   }
 
   return mergeGeos(parts);
 }
 
 /**
- * Prototype A canopy: 5 asymmetric sub-crowns of domed curved 2x2 leaf cards
- * (LOD0: 42 cards / LOD1: 20 wider cards), transferred normals + aCrownData.
+ * Prototype A canopy: 6 asymmetric overlapping sub-crowns of strongly domed curved 2x2 leaf cards
+ * (LOD0: 54 cards / LOD1: 22 wider cards), hugging inner 2-level branches with zero flat holes.
  */
 function buildBroadleafCanopyGeo(detail: 0 | 1): THREE.BufferGeometry {
   const high = detail === 0;
   const rng = createSeededRng(DAWN_TREE_SEED + (high ? 6101 : 6102));
   const subCrowns = [
-    { x: 0.0, y: 6.38, z: 0.0, rx: 1.95, ry: 1.25, rz: 1.88, cards: high ? 11 : 5 },
-    { x: -1.78, y: 5.05, z: 0.82, rx: 1.42, ry: 0.92, rz: 1.38, cards: high ? 8 : 4 },
-    { x: 1.72, y: 5.22, z: -0.62, rx: 1.48, ry: 0.95, rz: 1.40, cards: high ? 8 : 4 },
-    { x: 0.42, y: 5.18, z: 1.56, rx: 1.36, ry: 0.88, rz: 1.32, cards: high ? 8 : 4 },
-    { x: -0.58, y: 5.42, z: -1.52, rx: 1.38, ry: 0.90, rz: 1.35, cards: high ? 7 : 3 },
+    { x: 0.0, y: 6.28, z: 0.0, rx: 2.08, ry: 1.32, rz: 2.02, cards: high ? 13 : 5 },
+    { x: -1.68, y: 4.92, z: 0.72, rx: 1.56, ry: 1.02, rz: 1.52, cards: high ? 9 : 4 },
+    { x: 1.66, y: 5.08, z: -0.58, rx: 1.58, ry: 1.04, rz: 1.50, cards: high ? 9 : 4 },
+    { x: 0.44, y: 5.02, z: 1.48, rx: 1.48, ry: 0.96, rz: 1.44, cards: high ? 8 : 3 },
+    { x: -0.62, y: 5.26, z: -1.44, rx: 1.50, ry: 0.98, rz: 1.44, cards: high ? 8 : 3 },
+    { x: 0.16, y: 4.48, z: -0.18, rx: 1.72, ry: 0.88, rz: 1.66, cards: high ? 7 : 3 }, // hides straight branch hub
   ];
-  const crownCenter = new THREE.Vector3(0.0, 5.42, 0.0);
+  const crownCenter = new THREE.Vector3(0.0, 5.28, 0.0);
   const subCenter = new THREE.Vector3();
   const q = new THREE.Quaternion();
   const e = new THREE.Euler();
@@ -4355,33 +5431,28 @@ function buildBroadleafCanopyGeo(detail: 0 | 1): THREE.BufferGeometry {
     const sc = subCrowns[si];
     subCenter.set(sc.x, sc.y, sc.z);
     for (let ci = 0; ci < sc.cards; ci++) {
-      // Fibonacci-like distribution over sub-crown shell with slight radial jitter
       const u = (ci + 0.5) / sc.cards;
-      const phi = Math.acos(clamp(1.0 - u * 1.48, -0.75, 0.96));
-      const theta = ci * 2.39996 + si * 1.15 + (rng() - 0.5) * 0.45;
-      const rMul = 0.52 + rng() * 0.46;
+      const phi = Math.acos(clamp(1.0 - u * 1.52, -0.78, 0.96));
+      const theta = ci * 2.39996 + si * 1.15 + (rng() - 0.5) * 0.48;
+      const rMul = 0.44 + rng() * 0.50;
       const lx = Math.sin(phi) * Math.cos(theta) * sc.rx * rMul;
       const ly = Math.cos(phi) * sc.ry * rMul;
       const lz = Math.sin(phi) * Math.sin(theta) * sc.rz * rMul;
 
-      const wx = sc.x + lx;
-      const wy = sc.y + ly;
-      const wz = sc.z + lz;
-
-      // Orient card outward from sub-crown center with painterly random twist
-      const outDir = new THREE.Vector3(lx, ly * 0.8 + 0.45, lz).normalize();
+      const outDir = new THREE.Vector3(lx, ly * 0.78 + 0.44, lz).normalize();
       q.setFromUnitVectors(new THREE.Vector3(0, 0, 1), outDir);
-      e.set((rng() - 0.5) * 0.62, (rng() - 0.5) * 0.65, rng() * Math.PI * 2);
+      e.set((rng() - 0.5) * 0.68, (rng() - 0.5) * 0.70, rng() * Math.PI * 2);
       q.multiply(new THREE.Quaternion().setFromEuler(e));
 
-      const w = (2.15 + rng() * 0.82) * scaleBoost;
-      const h = (2.05 + rng() * 0.78) * scaleBoost;
-      const dome = 0.52 + rng() * 0.28;
+      const w = (2.18 + rng() * 0.80) * scaleBoost;
+      const h = (2.10 + rng() * 0.76) * scaleBoost;
+      const dome = 0.68 + rng() * 0.34;
       cardGeos.push(
         buildCurvedFoliageCard(
-          wx, wy, wz, w, h, dome, q,
-          subCenter, crownCenter, 3.8, 8.2,
-          0.62 + rng() * 0.38, 0.35, false,
+          sc.x + lx, sc.y + ly, sc.z + lz, w, h, dome, q,
+          subCenter, crownCenter, 3.6, 8.1,
+          0.60 + rng() * 0.40, 0.32, false,
+          2, high ? 2 : 1,
         ),
       );
     }
@@ -4390,151 +5461,398 @@ function buildBroadleafCanopyGeo(detail: 0 | 1): THREE.BufferGeometry {
   return mergeGeos(cardGeos);
 }
 
-/** Prototype B trunk: tall tapered slightly curved pine trunk with 4 flared roots below y=0. */
+/**
+ * Prototype B trunk (fixed for future drum_winter; OFF in Isla Dawn):
+ * Extends trunk tip to y=9.45 so the upper cap anchors cleanly at trunkTopY - 0.15*crownH (~8.22)
+ * with ZERO floating pyramid gap.
+ */
 function buildPineTrunkGeo(detail: 0 | 1): THREE.BufferGeometry {
   const high = detail === 0;
   const parts: THREE.BufferGeometry[] = [];
   parts.push(buildTaperedBranchTube([
-    new THREE.Vector3(0, -0.58, 0),
-    new THREE.Vector3(0.18, 2.35, 0.06),
-    new THREE.Vector3(-0.14, 5.45, -0.10),
-    new THREE.Vector3(0.06, 8.95, 0.04),
-  ], 0.36, 0.08, high ? 8 : 5, high ? 7 : 5, 2.5, 0.20));
+    new THREE.Vector3(0, -1.15, 0),
+    new THREE.Vector3(0.05, 1.55, 0.02),
+    new THREE.Vector3(0.06, 4.10, -0.02),
+    new THREE.Vector3(-0.03, 6.85, -0.02),
+    new THREE.Vector3(0.0, 9.45, 0.0),
+  ], 0.44, 0.032, high ? 9 : 5, high ? 7 : 5, 0.46, 0.25, 0.14, true, 5));
 
-  const rootCount = high ? 4 : 3;
-  for (let i = 0; i < rootCount; i++) {
-    const a = (i / rootCount) * Math.PI * 2 + 0.55;
-    const reach = 0.82 + (i % 2) * 0.16;
-    parts.push(buildTaperedBranchTube([
-      new THREE.Vector3(Math.cos(a) * 0.18, 0.72, Math.sin(a) * 0.18),
-      new THREE.Vector3(Math.cos(a) * reach * 0.55, 0.10, Math.sin(a) * reach * 0.55),
-      new THREE.Vector3(Math.cos(a) * reach, -0.60, Math.sin(a) * reach),
-    ], 0.18, 0.07, 3, 4, 0.55));
+  // LOD0 only: 5 closed watertight buttress roots anchored deep inside trunk core (r ≈ 0.15)
+  if (high) {
+    const rootCount = 5;
+    for (let i = 0; i < rootCount; i++) {
+      const a = (i / rootCount) * Math.PI * 2 + 0.35 + (i % 2) * 0.18;
+      const reach = 1.18 + (i % 3) * 0.20;
+      const crook = ((i % 2) * 2 - 1) * 0.14;
+      const startY = 0.72 + (i % 2) * 0.24;
+      const plungeY = -1.14 - (i % 2) * 0.34;
+      parts.push(buildTaperedBranchTube([
+        new THREE.Vector3(Math.cos(a) * 0.15, startY, Math.sin(a) * 0.15),
+        new THREE.Vector3(Math.cos(a + crook * 0.45) * reach * 0.46, 0.28, Math.sin(a + crook * 0.45) * reach * 0.46),
+        new THREE.Vector3(Math.cos(a - crook * 0.30) * reach * 0.80, -0.20, Math.sin(a - crook * 0.30) * reach * 0.80),
+        new THREE.Vector3(Math.cos(a) * reach, plungeY, Math.sin(a) * reach),
+      ], 0.21, 0.08, 4, 6, 0.52, 0.03, 0.0, true));
+    }
   }
   return mergeGeos(parts);
 }
 
 /**
- * Prototype B canopy: 7 irregular spiral whorls of drooping curved pineFrondTex cards
- * (24% -> 100% height, 5-7 fronds/tier tilted down 20-35 deg), transferred normals + aCrownData.
+ * Domed plush Fontaine spruce shingle card (`2x3` LOD0 / `1x2` LOD1) tilted gently 22°–36°
+ * with subtle arch & slight outward tip curl, stem mapped to top-center UV (v≈0.92), and
+ * smooth blended lateral+upward normals for warm-top / cool-under volume (no night mint blowout).
+ */
+function buildPineBoughCard(
+  anchorX: number,
+  anchorY: number,
+  anchorZ: number,
+  width: number,
+  length: number,
+  yaw: number,
+  droopRad: number,
+  tipLift: number,
+  roll: number,
+  baseY: number,
+  maxY: number,
+  windBias: number,
+  segX: number,
+  segY: number,
+  isSpire = false,
+): THREE.BufferGeometry {
+  const verts = (segX + 1) * (segY + 1);
+  const pos = new Float32Array(verts * 3);
+  const norm = new Float32Array(verts * 3);
+  const uv = new Float32Array(verts * 2);
+  const crownData = new Float32Array(verts * 3);
+  const indices: number[] = [];
+
+  const cosY = Math.cos(yaw);
+  const sinY = Math.sin(yaw);
+  const cosR = Math.cos(roll);
+  const sinR = Math.sin(roll);
+  const cosD = Math.cos(droopRad);
+  const sinD = Math.sin(droopRad);
+
+  let vi = 0;
+  for (let iy = 0; iy <= segY; iy++) {
+    const t = iy / segY; // 0 = near trunk, 1 = outer scalloped bough edge (or apex for pyramidal cap)
+    for (let ix = 0; ix <= segX; ix++) {
+      const u = ix / segX;
+      let lx: number;
+      let ly: number;
+      let lz: number;
+      let vu: number;
+      let vv: number;
+
+      if (isSpire) {
+        // Full lush pyramidal cap card (broad plush skirt -> rounded-sharp spruce peak at 103%)
+        const wScale = 1.0 - Math.pow(t, 1.15) * 0.72;
+        lx = (u - 0.5) * width * wScale;
+        ly = t * length;
+        lz = (1.0 - Math.pow((u - 0.5) * 2.0, 2.0)) * 0.24 * (1.0 - t * 0.45);
+        vu = u;
+        vv = 0.10 + t * 0.84; // broad scalloped cushion bottom -> tight top stem apex
+      } else {
+        // Wide domed overlapping shingle card with gentle 22°-36° pitch and subtle bell dome
+        const cup = 1.0 - Math.pow((u - 0.5) * 2.0, 2.0);
+        const rx = (u - 0.5) * width;
+        const arch = (cup - 0.28) * Math.min(0.42, width * 0.18);
+        lx = rx * cosR - arch * sinR;
+        const archR = rx * sinR + arch * cosR;
+        ly = -t * length * sinD + t * t * tipLift + archR * 0.34;
+        lz = t * length * cosD + t * t * tipLift * 0.20 + cup * 0.12 * Math.sin(t * Math.PI);
+        vu = u;
+        vv = 1.0 - t * 0.94; // stem top-center (v≈0.92) at trunk -> scalloped outer bell edge (v≈0.06)
+      }
+
+      const wx = anchorX + lx * cosY + lz * sinY;
+      const wy = anchorY + ly;
+      const wz = anchorZ - lx * sinY + lz * cosY;
+
+      pos[vi * 3] = wx;
+      pos[vi * 3 + 1] = wy;
+      pos[vi * 3 + 2] = wz;
+      uv[vi * 2] = vu;
+      uv[vi * 2 + 1] = vv;
+
+      // Smooth blended lateral + upward normals so tops catch sunlit warmth without night mint glare
+      const relH = clamp((wy - baseY) / Math.max(0.1, maxY - baseY), 0, 1);
+      let nx: number;
+      let ny: number;
+      let nz: number;
+      if (isSpire) {
+        nx = sinY * 0.78 + wx * 0.22;
+        nz = cosY * 0.78 + wz * 0.22;
+        ny = 0.34 + t * 0.20;
+      } else {
+        nx = wx * 0.85;
+        ny = (wy - baseY) * 0.24 + 0.28;
+        nz = wz * 0.85;
+      }
+      const nLen = Math.hypot(nx, ny, nz) || 1.0;
+      norm[vi * 3] = nx / nLen;
+      norm[vi * 3 + 1] = ny / nLen;
+      norm[vi * 3 + 2] = nz / nLen;
+
+      // aCrownData: x = radial/depth AO, y = relative height, z = windWeight
+      const radial = Math.hypot(wx, wz);
+      const interiorAo = isSpire
+        ? clamp(0.74 + t * 0.24, 0.70, 0.98)
+        : clamp(0.40 + clamp(radial / 2.65, 0, 1) * 0.32 + t * 0.22 + relH * 0.12, 0.38, 1.0);
+      const windWeight = clamp((isSpire ? 0.32 + t * 0.56 : t) * (0.38 + relH * 0.62) * windBias, 0.05, 1.0);
+
+      crownData[vi * 3] = interiorAo;
+      crownData[vi * 3 + 1] = relH;
+      crownData[vi * 3 + 2] = windWeight;
+      vi++;
+    }
+  }
+
+  const row = segX + 1;
+  for (let iy = 0; iy < segY; iy++) {
+    for (let ix = 0; ix < segX; ix++) {
+      const a = iy * row + ix;
+      const b = a + 1;
+      const c = a + row;
+      const d = c + 1;
+      indices.push(a, b, c, b, d, c);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  geo.setAttribute('aCrownData', new THREE.BufferAttribute(crownData, 3));
+  geo.setIndex(indices);
+  return geo;
+}
+
+/**
+ * Prototype B canopy (fixed continuous spruce cone for future drum_winter; OFF in Isla Dawn):
+ * - trunkTopY = 9.45, crownH = 8.20 (1.92 -> 10.12).
+ * - Cap anchored at trunkTopY - 0.15 * crownH = 8.22 (wraps real trunk tip, zero floating cap!).
+ * - LOD0: 10 overlapping tiers (30°–48° steep droop, >= 40% vertical overlap).
+ * - LOD1: 8 overlapping tiers (30°–48° steep droop, >= 31% vertical overlap — no flat discs!).
  */
 function buildPineCanopyGeo(detail: 0 | 1): THREE.BufferGeometry {
   const high = detail === 0;
   const rng = createSeededRng(DAWN_TREE_SEED + (high ? 6201 : 6202));
-  const tiers = [
-    { y: 2.65, r: 3.15, fronds: high ? 7 : 4, cx: 0.12, cz: 0.04, droop: 0.52 },
-    { y: 3.85, r: 2.82, fronds: high ? 7 : 3, cx: 0.05, cz: -0.02, droop: 0.48 },
-    { y: 5.05, r: 2.42, fronds: high ? 6 : 3, cx: -0.08, cz: -0.06, droop: 0.44 },
-    { y: 6.18, r: 2.02, fronds: high ? 6 : 3, cx: -0.10, cz: -0.04, droop: 0.40 },
-    { y: 7.25, r: 1.60, fronds: high ? 6 : 3, cx: -0.04, cz: 0.02, droop: 0.34 },
-    { y: 8.20, r: 1.18, fronds: high ? 5 : 3, cx: 0.02, cz: 0.03, droop: 0.24 },
-    { y: 9.02, r: 0.72, fronds: high ? 5 : 2, cx: 0.05, cz: 0.04, droop: -0.35 },
-  ];
-  const crownCenter = new THREE.Vector3(0.0, 5.8, 0.0);
-  const subCenter = new THREE.Vector3();
-  const q = new THREE.Quaternion();
-  const qTilt = new THREE.Quaternion();
-  const qRoll = new THREE.Quaternion();
-  const xAxis = new THREE.Vector3(1, 0, 0);
-  const yAxis = new THREE.Vector3(0, 1, 0);
-  const zAxis = new THREE.Vector3(0, 0, 1);
+  const baseY = 1.92;
+  const trunkTopY = 9.45;
+  const crownH = 8.20;
+  const crownTopY = baseY + crownH; // 10.12
+  const maxY = crownTopY + 0.30;
+  const capAnchorY = trunkTopY - 0.15 * crownH; // 8.22 — anchored directly onto trunk tip!
+  const baseR = high ? 3.12 : 3.24;
+  const tierCount = high ? 10 : 8;
+  const tierSpan = 6.10; // ty: 1.96 -> 8.06 (spacing: 0.68 LOD0 / 0.87 LOD1)
   const cardGeos: THREE.BufferGeometry[] = [];
-  const scaleBoost = high ? 1.0 : 1.24;
 
-  for (let ti = 0; ti < tiers.length; ti++) {
-    const t = tiers[ti];
-    const phaseOff = ti * 0.73;
-    subCenter.set(t.cx, t.y - 0.55, t.cz);
-    for (let fi = 0; fi < t.fronds; fi++) {
-      const ang = phaseOff + (fi / t.fronds) * Math.PI * 2 + (rng() - 0.5) * 0.46;
-      const yOff = (rng() - 0.5) * 0.42;
-      const fLen = t.r * (0.94 + rng() * 0.28) * scaleBoost;
-      const fWid = Math.max(1.25, t.r * (0.64 + rng() * 0.16) * scaleBoost);
-      const droop = t.droop + (rng() - 0.5) * 0.14; // ~20-35 deg downward pitch
+  for (let ti = 0; ti < tierCount; ti++) {
+    const f = ti / (tierCount - 1);
+    const tCone = f * 0.78;
+    const ty = baseY + 0.04 + f * tierSpan;
+    const envR = baseR * Math.pow(1.0 - tCone, 0.74);
+    const droopDeg = 30 + f * 16; // 30° broad lower skirt -> 46° steeper upper boughs
+    const droopRad = clamp(droopDeg + (rng() - 0.5) * 6, 28, 50) * (Math.PI / 180);
+    // Guarantee continuous >= 31% vertical overlap on LOD1 (spacing 0.87 u -> min drape >= 1.15 u)
+    const minLenForOverlap = (high ? 1.15 : 1.24) / Math.max(0.5, Math.sin(droopRad));
+    const bLenBase = Math.max(minLenForOverlap, envR * (high ? 1.08 : 1.16));
+    const fronds = high
+      ? Math.max(5, Math.round(7 - f * 2))
+      : Math.max(4, Math.round(5 - f * 1));
+    const bWidBase = Math.max(1.36, (2 * Math.PI * (bLenBase * 0.58) / fronds) * (high ? 1.40 : 1.50));
+    const phaseOff = ti * 1.39 + 0.28;
+    const segY = high ? (f < 0.55 ? 3 : 2) : 1;
 
-      // Rotate local +Y outward along radial azimuth, then droop around local X
-      q.setFromAxisAngle(yAxis, ang);
-      qTilt.setFromAxisAngle(xAxis, Math.PI * 0.5 + droop);
-      qRoll.setFromAxisAngle(zAxis, (rng() - 0.5) * 0.34);
-      q.multiply(qTilt).multiply(qRoll);
+    for (let fi = 0; fi < fronds; fi++) {
+      const yaw = phaseOff + (fi / fronds) * Math.PI * 2 + (rng() - 0.5) * 0.30;
+      const yOff = (rng() - 0.5) * 0.18;
+      const bLen = bLenBase * (0.94 + rng() * 0.16);
+      const bWid = bWidBase * (0.94 + rng() * 0.14);
+      // Eliminate upward tip-flattening on upper tiers so shingles never read as horizontal discs
+      const tipLift = f < 0.5 ? bLen * (0.02 + rng() * 0.03) : 0.0;
+      const roll = (rng() - 0.5) * 0.16;
+      const anchorR = 0.02 + (1.0 - f) * 0.04;
+      const ax = Math.sin(yaw) * anchorR;
+      const az = Math.cos(yaw) * anchorR;
 
       cardGeos.push(
-        buildCurvedFoliageCard(
-          t.cx + Math.sin(ang) * 0.08,
-          t.y + yOff,
-          t.cz + Math.cos(ang) * 0.08,
-          fWid,
-          fLen,
-          0.42 + (1.0 - ti / tiers.length) * 0.36,
-          q,
-          subCenter,
-          crownCenter,
-          2.1,
-          9.9,
-          0.58 + rng() * 0.42,
-          0.35,
-          true,
+        buildPineBoughCard(
+          ax, ty + yOff, az,
+          bWid, bLen,
+          yaw, droopRad, tipLift, roll,
+          baseY, maxY,
+          0.48 + rng() * 0.32,
+          high ? 2 : 1,
+          segY,
+          false,
         ),
       );
     }
+  }
+
+  // Overlapping shoulder rosettes nestled directly around trunk tip (8.18 -> 8.95)
+  const rosettes = high
+    ? [
+        { y: capAnchorY + 0.08, fronds: 5, len: 1.48, wid: 1.40, droopDeg: 44 },
+        { y: capAnchorY + 0.62, fronds: 4, len: 1.18, wid: 1.16, droopDeg: 48 },
+      ]
+    : [{ y: capAnchorY + 0.22, fronds: 4, len: 1.46, wid: 1.44, droopDeg: 46 }];
+  for (let ri = 0; ri < rosettes.length; ri++) {
+    const ros = rosettes[ri];
+    const phase = ri * 0.82 + 0.5;
+    for (let fi = 0; fi < ros.fronds; fi++) {
+      const yaw = phase + (fi / ros.fronds) * Math.PI * 2 + (rng() - 0.5) * 0.22;
+      cardGeos.push(
+        buildPineBoughCard(
+          0, ros.y + (rng() - 0.5) * 0.10, 0,
+          ros.wid, ros.len,
+          yaw, ros.droopDeg * (Math.PI / 180), 0.0, (rng() - 0.5) * 0.12,
+          baseY, maxY,
+          0.60,
+          high ? 2 : 1, high ? 2 : 1,
+          false,
+        ),
+      );
+    }
+  }
+
+  // Crossed pyramidal cap anchored squarely at capAnchorY = trunkTopY - 0.15 * crownH (zero floating!)
+  const capCount = high ? 4 : 3;
+  const capLen = crownTopY - capAnchorY + 0.24; // 8.22 -> 10.36
+  for (let si = 0; si < capCount; si++) {
+    const yaw = (si / capCount) * Math.PI * 2 + 0.22;
+    cardGeos.push(
+      buildPineBoughCard(
+        0, capAnchorY, 0,
+        high ? 1.62 : 1.72,
+        capLen,
+        yaw, 0, 0, 0,
+        baseY, maxY,
+        0.68,
+        1, 2,
+        true,
+      ),
+    );
   }
 
   return mergeGeos(cardGeos);
 }
 
 /**
- * Windrise-inspired Hero Landmark trunk: thick twisted trunk, 5 pronounced gnarled roots
- * extending deep below y=0, and 6 wide horizontal spreading boughs.
+ * Liyue-inspired dramatic ancient Hero trunk: bold sweeping S-curve main trunk,
+ * 7 thick solid gnarled buttress roots buried deep under y = 0 (FrontSide, zero hollow faces),
+ * and 5 long dark sinuous horizontal/arched primary boughs with fine crown bifurcations.
  */
 function buildHeroBroadleafTrunkGeo(): THREE.BufferGeometry {
   const parts: THREE.BufferGeometry[] = [];
+  // Sweeping S-curve trunk leaning noticeably before rebalancing gracefully under the layered pads
   parts.push(buildTaperedBranchTube([
-    new THREE.Vector3(0, -0.85, 0),
-    new THREE.Vector3(0.24, 1.35, 0.12),
-    new THREE.Vector3(-0.28, 3.05, -0.18),
-    new THREE.Vector3(0.08, 4.95, 0.06),
-  ], 0.72, 0.30, 10, 10, 2.1, 0.38));
+    new THREE.Vector3(-0.22, -1.95, -0.08),
+    new THREE.Vector3(0.86, 1.48, 0.34),
+    new THREE.Vector3(-0.96, 3.38, -0.46),
+    new THREE.Vector3(0.32, 5.28, 0.22),
+  ], 0.92, 0.30, 11, 10, 0.44, 0.48, 0.42, true, 7));
 
-  for (let i = 0; i < 5; i++) {
-    const a = (i / 5) * Math.PI * 2 + 0.25;
-    const reach = 1.95 + (i % 2) * 0.42;
+  // 7 thick solid gnarled buttress roots deeply sunk below y = 0 (FrontSide watertight)
+  for (let i = 0; i < 7; i++) {
+    const a = (i / 7) * Math.PI * 2 + 0.16 + (i % 2) * 0.18;
+    const reach = 4.15 + (i % 3) * 0.56;
+    const crook = ((i % 2) * 2 - 1) * 0.26;
+    const startY = 1.38 + (i % 3) * 0.24;
+    const plungeY = -1.95 - (i % 2) * 0.42;
     parts.push(buildTaperedBranchTube([
-      new THREE.Vector3(Math.cos(a) * 0.38, 1.25, Math.sin(a) * 0.38),
-      new THREE.Vector3(Math.cos(a + 0.12) * reach * 0.56, 0.18, Math.sin(a + 0.12) * reach * 0.56),
-      new THREE.Vector3(Math.cos(a) * reach, -0.92, Math.sin(a) * reach),
-    ], 0.38, 0.13, 4, 6, 0.9));
+      new THREE.Vector3(Math.cos(a) * 0.24, startY, Math.sin(a) * 0.24),
+      new THREE.Vector3(Math.cos(a + crook * 0.55) * reach * 0.35, 0.66, Math.sin(a + crook * 0.55) * reach * 0.35),
+      new THREE.Vector3(Math.cos(a - crook * 0.34) * reach * 0.68, 0.04, Math.sin(a - crook * 0.34) * reach * 0.68),
+      new THREE.Vector3(Math.cos(a + crook * 0.20) * reach * 0.88, -0.68, Math.sin(a + crook * 0.20) * reach * 0.88),
+      new THREE.Vector3(Math.cos(a) * reach, plungeY, Math.sin(a) * reach),
+    ], 0.48, 0.14, 6, 7, 0.48, 0.06, 0.0, true));
   }
 
-  // 6 sweeping horizontal Windrise boughs
-  for (let i = 0; i < 6; i++) {
-    const a = (i / 6) * Math.PI * 2 + 0.18;
-    const reach = 3.85 + (i % 2) * 0.85;
-    const midY = 4.35 + (i % 3) * 0.35;
-    const tipY = 5.45 + (i % 2) * 0.58;
-    parts.push(buildTaperedBranchTube([
-      new THREE.Vector3(Math.cos(a) * 0.16, 3.45 + (i % 2) * 0.28, Math.sin(a) * 0.16),
-      new THREE.Vector3(Math.cos(a + 0.18) * reach * 0.54, midY, Math.sin(a + 0.18) * reach * 0.54),
-      new THREE.Vector3(Math.cos(a) * reach, tipY, Math.sin(a) * reach),
-    ], 0.28, 0.11, 5, 6, 1.3));
+  // 5 long dark sinuous arched primary boughs + fine secondary forks readable from below
+  const boughs: Array<{ pts: THREE.Vector3[]; r0: number; r1: number; forkA: number; forkLen: number }> = [
+    {
+      pts: [
+        new THREE.Vector3(-0.35, 3.65, -0.18),
+        new THREE.Vector3(-2.35, 4.35, 0.82),
+        new THREE.Vector3(-4.15, 4.02, 1.48),
+        new THREE.Vector3(-5.25, 4.92, 1.62),
+      ],
+      r0: 0.36, r1: 0.09, forkA: 0.55, forkLen: 2.35,
+    },
+    {
+      pts: [
+        new THREE.Vector3(0.05, 4.18, -0.05),
+        new THREE.Vector3(2.15, 4.88, -0.92),
+        new THREE.Vector3(4.08, 4.62, -1.45),
+        new THREE.Vector3(5.38, 5.56, -1.35),
+      ],
+      r0: 0.34, r1: 0.085, forkA: -0.48, forkLen: 2.45,
+    },
+    {
+      pts: [
+        new THREE.Vector3(0.18, 4.65, 0.12),
+        new THREE.Vector3(1.12, 5.65, 2.35),
+        new THREE.Vector3(1.48, 5.42, 4.15),
+        new THREE.Vector3(1.05, 6.22, 4.95),
+      ],
+      r0: 0.28, r1: 0.075, forkA: 0.62, forkLen: 2.05,
+    },
+    {
+      pts: [
+        new THREE.Vector3(-0.18, 4.48, -0.22),
+        new THREE.Vector3(-1.35, 5.52, -2.42),
+        new THREE.Vector3(-1.72, 5.38, -4.08),
+        new THREE.Vector3(-1.25, 6.25, -4.85),
+      ],
+      r0: 0.27, r1: 0.075, forkA: -0.58, forkLen: 2.1,
+    },
+    {
+      pts: [
+        new THREE.Vector3(0.28, 5.10, 0.16),
+        new THREE.Vector3(-0.42, 6.38, 0.32),
+        new THREE.Vector3(0.55, 7.22, -0.28),
+        new THREE.Vector3(0.22, 7.95, -0.10),
+      ],
+      r0: 0.26, r1: 0.07, forkA: 0.4, forkLen: 1.85,
+    },
+  ];
+  for (let i = 0; i < boughs.length; i++) {
+    const b = boughs[i];
+    parts.push(buildTaperedBranchTube(b.pts, b.r0, b.r1, 7, 6, 0.46, 0, 0, true));
+    const mid = b.pts[1];
+    const dir = new THREE.Vector3().subVectors(b.pts[2], b.pts[1]).normalize();
+    dir.applyAxisAngle(new THREE.Vector3(0, 1, 0), b.forkA);
+    const tip = mid.clone().addScaledVector(dir, b.forkLen);
+    tip.y += 0.92;
+    const elbow = mid.clone().lerp(tip, 0.52);
+    elbow.y -= 0.14;
+    parts.push(buildTaperedBranchTube([mid, elbow, tip], b.r0 * 0.54, b.r1 * 0.62, 4, 4, 0.5, 0, 0, true));
   }
 
   return mergeGeos(parts);
 }
 
-/** Windrise-inspired Hero Landmark umbrella canopy (~86 curved leaf cards). */
+/**
+ * Wide, airy, layered Liyue parasol canopy (~96 curved cards) with deliberate sky gaps
+ * between spreading boughs so blue sky & golden crown undersides read clearly from below.
+ */
 function buildHeroBroadleafCanopyGeo(): THREE.BufferGeometry {
   const rng = createSeededRng(DAWN_TREE_SEED + 6301);
   const subCrowns = [
-    { x: 0.0, y: 7.45, z: 0.0, rx: 3.15, ry: 1.55, rz: 3.05, cards: 16 },
-    { x: -3.65, y: 5.95, z: 1.25, rx: 2.35, ry: 1.15, rz: 2.25, cards: 10 },
-    { x: 3.72, y: 6.18, z: -0.95, rx: 2.40, ry: 1.18, rz: 2.28, cards: 10 },
-    { x: 0.85, y: 6.08, z: 3.65, rx: 2.22, ry: 1.10, rz: 2.18, cards: 10 },
-    { x: -1.15, y: 6.28, z: -3.52, rx: 2.25, ry: 1.12, rz: 2.15, cards: 10 },
-    { x: -2.95, y: 6.45, z: -2.55, rx: 2.10, ry: 1.05, rz: 2.05, cards: 10 },
-    { x: 3.05, y: 6.38, z: 2.48, rx: 2.10, ry: 1.05, rz: 2.05, cards: 10 },
-    { x: 0.15, y: 8.15, z: -0.15, rx: 2.15, ry: 1.02, rz: 2.05, cards: 10 },
+    { x: 0.22, y: 8.35, z: -0.10, rx: 3.10, ry: 1.12, rz: 2.95, cards: 18 },
+    { x: -4.95, y: 5.38, z: 1.55, rx: 2.75, ry: 0.96, rz: 2.55, cards: 14 },
+    { x: 5.05, y: 5.95, z: -1.32, rx: 2.82, ry: 0.98, rz: 2.58, cards: 14 },
+    { x: 1.15, y: 6.58, z: 4.55, rx: 2.45, ry: 0.90, rz: 2.38, cards: 12 },
+    { x: -1.35, y: 6.62, z: -4.45, rx: 2.48, ry: 0.92, rz: 2.40, cards: 12 },
+    { x: -2.25, y: 6.85, z: 0.92, rx: 2.05, ry: 0.80, rz: 1.98, cards: 8 },
+    { x: 2.35, y: 7.12, z: -0.82, rx: 2.12, ry: 0.82, rz: 2.04, cards: 8 },
+    { x: 0.05, y: 9.05, z: -0.18, rx: 2.18, ry: 0.88, rz: 2.05, cards: 10 },
   ];
-  const crownCenter = new THREE.Vector3(0.0, 6.25, 0.0);
+  const crownCenter = new THREE.Vector3(0.0, 6.75, 0.0);
   const subCenter = new THREE.Vector3();
   const q = new THREE.Quaternion();
   const e = new THREE.Euler();
@@ -4545,29 +5863,758 @@ function buildHeroBroadleafCanopyGeo(): THREE.BufferGeometry {
     subCenter.set(sc.x, sc.y, sc.z);
     for (let ci = 0; ci < sc.cards; ci++) {
       const u = (ci + 0.5) / sc.cards;
-      const phi = Math.acos(clamp(1.0 - u * 1.42, -0.68, 0.96));
+      const phi = Math.acos(clamp(1.0 - u * 1.24, -0.46, 0.96));
       const theta = ci * 2.39996 + si * 0.95 + (rng() - 0.5) * 0.4;
-      const rMul = 0.50 + rng() * 0.50;
+      const rMul = 0.46 + rng() * 0.54;
       const lx = Math.sin(phi) * Math.cos(theta) * sc.rx * rMul;
       const ly = Math.cos(phi) * sc.ry * rMul;
       const lz = Math.sin(phi) * Math.sin(theta) * sc.rz * rMul;
 
-      const outDir = new THREE.Vector3(lx, ly * 0.8 + 0.48, lz).normalize();
+      const outDir = new THREE.Vector3(lx * 0.72, ly * 0.5 + 0.76, lz * 0.72).normalize();
       q.setFromUnitVectors(new THREE.Vector3(0, 0, 1), outDir);
-      e.set((rng() - 0.5) * 0.58, (rng() - 0.5) * 0.62, rng() * Math.PI * 2);
+      e.set((rng() - 0.5) * 0.46, (rng() - 0.5) * 0.48, rng() * Math.PI * 2);
       q.multiply(new THREE.Quaternion().setFromEuler(e));
 
       cardGeos.push(
         buildCurvedFoliageCard(
           sc.x + lx, sc.y + ly, sc.z + lz,
-          2.65 + rng() * 0.95, 2.55 + rng() * 0.90, 0.65 + rng() * 0.28,
-          q, subCenter, crownCenter, 4.6, 9.6,
-          0.55 + rng() * 0.45, 0.35, false,
+          2.45 + rng() * 0.85, 2.32 + rng() * 0.80, 0.62 + rng() * 0.24,
+          q, subCenter, crownCenter, 4.4, 9.8,
+          0.55 + rng() * 0.45, 0.36, false,
         ),
       );
     }
   }
   return mergeGeos(cardGeos);
+}
+
+/** Bamboo culm: tall slender gently arched segmented stalk (11-18 u scaled, closed base under y = 0). */
+function buildBambooCulmGeo(detail: 0 | 1): THREE.BufferGeometry {
+  const high = detail === 0;
+  const pts = [
+    new THREE.Vector3(0, -1.15, 0),
+    new THREE.Vector3(0.06, 3.4, 0.03),
+    new THREE.Vector3(0.28, 7.6, 0.14),
+    new THREE.Vector3(0.74, 11.4, 0.36),
+    new THREE.Vector3(1.38, 14.3, 0.64),
+  ];
+  return buildTaperedBranchTube(pts, 0.135, 0.052, high ? 10 : 5, high ? 7 : 5, 0.46, 0.02, 0.0, true);
+}
+
+/** Bamboo upper-third airy canopy: 6 (LOD0) or 4 (LOD1) slender arched lanceolate leaf sprigs. */
+function buildBambooCanopyGeo(detail: 0 | 1): THREE.BufferGeometry {
+  const high = detail === 0;
+  const rng = createSeededRng(DAWN_TREE_SEED + (high ? 6611 : 6612));
+  const crownCenter = new THREE.Vector3(1.12, 12.2, 0.52);
+  const subCenter = new THREE.Vector3();
+  const q = new THREE.Quaternion();
+  const e = new THREE.Euler();
+  const cardGeos: THREE.BufferGeometry[] = [];
+  const anchors = high
+    ? [
+        { x: 0.56, y: 10.1, z: 0.28, w: 2.35, h: 2.85, pitch: -0.35 },
+        { x: 0.72, y: 11.0, z: 0.36, w: 2.55, h: 3.10, pitch: -0.28 },
+        { x: 0.92, y: 12.0, z: 0.44, w: 2.65, h: 3.15, pitch: -0.22 },
+        { x: 1.12, y: 12.9, z: 0.54, w: 2.75, h: 3.25, pitch: -0.15 },
+        { x: 1.28, y: 13.7, z: 0.60, w: 2.55, h: 3.05, pitch: -0.08 },
+        { x: 1.40, y: 14.3, z: 0.65, w: 2.35, h: 2.85, pitch: 0.08 },
+      ]
+    : [
+        { x: 0.66, y: 10.7, z: 0.32, w: 2.85, h: 3.40, pitch: -0.28 },
+        { x: 0.96, y: 12.1, z: 0.46, w: 3.05, h: 3.55, pitch: -0.18 },
+        { x: 1.22, y: 13.2, z: 0.58, w: 3.05, h: 3.55, pitch: -0.08 },
+        { x: 1.40, y: 14.2, z: 0.65, w: 2.85, h: 3.25, pitch: 0.08 },
+      ];
+
+  for (let i = 0; i < anchors.length; i++) {
+    const a = anchors[i];
+    const yaw = i * 2.15 + (rng() - 0.5) * 0.5;
+    const ox = Math.cos(yaw) * 0.55;
+    const oz = Math.sin(yaw) * 0.55;
+    subCenter.set(a.x + ox, a.y, a.z + oz);
+    q.setFromUnitVectors(new THREE.Vector3(0, 0, 1), new THREE.Vector3(Math.cos(yaw), 0.25, Math.sin(yaw)).normalize());
+    e.set(a.pitch + (rng() - 0.5) * 0.28, (rng() - 0.5) * 0.32, (rng() - 0.5) * 0.24);
+    q.multiply(new THREE.Quaternion().setFromEuler(e));
+    cardGeos.push(
+      buildCurvedFoliageCard(
+        a.x + ox, a.y, a.z + oz,
+        a.w, a.h, 0.58 + rng() * 0.16,
+        q, subCenter, crownCenter, 9.5, 15.2,
+        0.72 + rng() * 0.28, 0.48, false,
+        2, high ? 2 : 1,
+      ),
+    );
+  }
+  return mergeGeos(cardGeos);
+}
+
+/** Prototype C trunk: tall slender birch trunk with 5 crooked exterior roots & 2-level ascending forks. */
+function buildBirchTrunkGeo(detail: 0 | 1): THREE.BufferGeometry {
+  const high = detail === 0;
+  const parts: THREE.BufferGeometry[] = [];
+  parts.push(buildTaperedBranchTube([
+    new THREE.Vector3(0, -1.10, 0),
+    new THREE.Vector3(0.14, 1.85, 0.06),
+    new THREE.Vector3(-0.12, 4.15, -0.05),
+    new THREE.Vector3(0.06, 6.75, 0.04),
+  ], 0.30, 0.09, high ? 8 : 4, high ? 6 : 4, 0.46, 0.16, 0.22, true, 5));
+
+  // LOD0 only: 5 closed watertight roots anchored inside trunk core (r ≈ 0.10)
+  if (high) {
+    const rootCount = 5;
+    for (let i = 0; i < rootCount; i++) {
+      const a = (i / rootCount) * Math.PI * 2 + 0.32 + (i % 2) * 0.16;
+      const reach = 1.08 + (i % 3) * 0.18;
+      const crook = ((i % 2) * 2 - 1) * 0.16;
+      const startY = 0.62 + (i % 2) * 0.22;
+      const plungeY = -1.10 - (i % 2) * 0.32;
+      parts.push(buildTaperedBranchTube([
+        new THREE.Vector3(Math.cos(a) * 0.10, startY, Math.sin(a) * 0.10),
+        new THREE.Vector3(Math.cos(a + crook * 0.45) * reach * 0.46, 0.24, Math.sin(a + crook * 0.45) * reach * 0.46),
+        new THREE.Vector3(Math.cos(a - crook * 0.28) * reach * 0.80, -0.20, Math.sin(a - crook * 0.28) * reach * 0.80),
+        new THREE.Vector3(Math.cos(a) * reach, plungeY, Math.sin(a) * reach),
+      ], 0.145, 0.06, 4, 6, 0.5, 0.02, 0.0, true));
+    }
+  }
+  const forks: [THREE.Vector3[], number, number][] = [
+    [[new THREE.Vector3(-0.04, 3.8, -0.02), new THREE.Vector3(-0.68, 5.1, 0.34), new THREE.Vector3(-1.08, 6.1, 0.56)], 0.12, 0.045],
+    [[new THREE.Vector3(0.02, 4.15, 0.02), new THREE.Vector3(0.66, 5.45, -0.32), new THREE.Vector3(1.02, 6.4, -0.52)], 0.11, 0.042],
+  ];
+  if (high) {
+    forks.push([[new THREE.Vector3(0.0, 4.55, 0.03), new THREE.Vector3(0.16, 5.85, 0.72)], 0.095, 0.04]);
+    forks.push([[new THREE.Vector3(-0.56, 4.92, 0.28), new THREE.Vector3(-0.92, 5.65, -0.28)], 0.065, 0.028]);
+    forks.push([[new THREE.Vector3(0.56, 5.25, -0.26), new THREE.Vector3(0.84, 5.95, 0.32)], 0.065, 0.028]);
+  }
+  for (let i = 0; i < forks.length; i++) {
+    parts.push(buildTaperedBranchTube(forks[i][0], forks[i][1], forks[i][2], 2, 3, 0.5, 0, 0, true));
+  }
+  return mergeGeos(parts);
+}
+
+/** Prototype C canopy: tall airy oval/columnar birch crown (LOD0: 38 domed cards / LOD1: 16 4-tri cards). */
+function buildBirchCanopyGeo(detail: 0 | 1): THREE.BufferGeometry {
+  const high = detail === 0;
+  const rng = createSeededRng(DAWN_TREE_SEED + (high ? 6401 : 6402));
+  const subCrowns = [
+    { x: 0.0, y: 7.35, z: 0.0, rx: 1.48, ry: 1.72, rz: 1.44, cards: high ? 11 : 5 },
+    { x: -0.96, y: 5.75, z: 0.44, rx: 1.24, ry: 1.24, rz: 1.18, cards: high ? 9 : 4 },
+    { x: 0.94, y: 6.02, z: -0.40, rx: 1.24, ry: 1.28, rz: 1.18, cards: high ? 9 : 4 },
+    { x: 0.16, y: 5.32, z: 0.68, rx: 1.18, ry: 1.14, rz: 1.14, cards: high ? 9 : 3 },
+  ];
+  const crownCenter = new THREE.Vector3(0.0, 6.22, 0.0);
+  const subCenter = new THREE.Vector3();
+  const q = new THREE.Quaternion();
+  const e = new THREE.Euler();
+  const cardGeos: THREE.BufferGeometry[] = [];
+  const scaleBoost = high ? 1.0 : 1.34;
+
+  for (let si = 0; si < subCrowns.length; si++) {
+    const sc = subCrowns[si];
+    subCenter.set(sc.x, sc.y, sc.z);
+    for (let ci = 0; ci < sc.cards; ci++) {
+      const u = (ci + 0.5) / sc.cards;
+      const phi = Math.acos(clamp(1.0 - u * 1.56, -0.78, 0.96));
+      const theta = ci * 2.39996 + si * 1.4 + (rng() - 0.5) * 0.45;
+      const rMul = 0.44 + rng() * 0.52;
+      const lx = Math.sin(phi) * Math.cos(theta) * sc.rx * rMul;
+      const ly = Math.cos(phi) * sc.ry * rMul;
+      const lz = Math.sin(phi) * Math.sin(theta) * sc.rz * rMul;
+
+      const outDir = new THREE.Vector3(lx, ly * 0.7 + 0.44, lz).normalize();
+      q.setFromUnitVectors(new THREE.Vector3(0, 0, 1), outDir);
+      e.set((rng() - 0.5) * 0.64, (rng() - 0.5) * 0.66, rng() * Math.PI * 2);
+      q.multiply(new THREE.Quaternion().setFromEuler(e));
+
+      cardGeos.push(
+        buildCurvedFoliageCard(
+          sc.x + lx, sc.y + ly, sc.z + lz,
+          (1.94 + rng() * 0.64) * scaleBoost,
+          (2.10 + rng() * 0.68) * scaleBoost,
+          0.60 + rng() * 0.28,
+          q, subCenter, crownCenter, 4.0, 9.4,
+          0.64 + rng() * 0.36, 0.34, false,
+          2, high ? 2 : 1,
+        ),
+      );
+    }
+  }
+  return mergeGeos(cardGeos);
+}
+
+/** Prototype D trunk: graceful ornamental umbrella tree with 6 gnarled exterior roots & 2-level spreading boughs. */
+function buildUmbrellaTrunkGeo(detail: 0 | 1): THREE.BufferGeometry {
+  const high = detail === 0;
+  const parts: THREE.BufferGeometry[] = [];
+  parts.push(buildTaperedBranchTube([
+    new THREE.Vector3(0, -1.15, 0),
+    new THREE.Vector3(0.24, 1.32, -0.11),
+    new THREE.Vector3(-0.20, 2.75, 0.09),
+    new THREE.Vector3(0.05, 3.88, 0.0),
+  ], 0.42, 0.14, high ? 8 : 4, high ? 7 : 4, 0.46, 0.24, 0.26, true, 5));
+
+  // LOD0 only: 5 closed watertight roots anchored inside trunk core (r ≈ 0.14)
+  if (high) {
+    const rootCount = 5;
+    for (let i = 0; i < rootCount; i++) {
+      const a = (i / rootCount) * Math.PI * 2 + 0.26 + (i % 2) * 0.18;
+      const reach = 1.28 + (i % 3) * 0.22;
+      const crook = ((i % 2) * 2 - 1) * 0.18;
+      const startY = 0.68 + (i % 3) * 0.20;
+      const plungeY = -1.15 - (i % 2) * 0.36;
+      parts.push(buildTaperedBranchTube([
+        new THREE.Vector3(Math.cos(a) * 0.14, startY, Math.sin(a) * 0.14),
+        new THREE.Vector3(Math.cos(a + crook * 0.45) * reach * 0.44, 0.28, Math.sin(a + crook * 0.45) * reach * 0.44),
+        new THREE.Vector3(Math.cos(a - crook * 0.32) * reach * 0.78, -0.20, Math.sin(a - crook * 0.32) * reach * 0.78),
+        new THREE.Vector3(Math.cos(a) * reach, plungeY, Math.sin(a) * reach),
+      ], 0.20, 0.08, 4, 6, 0.5, 0.03, 0.0, true));
+    }
+  }
+  for (let i = 0; i < 4; i++) {
+    const a = (i / 4) * Math.PI * 2 + 0.5;
+    const reach = 2.25 + (i % 2) * 0.35;
+    parts.push(buildTaperedBranchTube([
+      new THREE.Vector3(-0.08, 2.75, 0.04),
+      new THREE.Vector3(Math.cos(a + 0.14) * reach * 0.56, 3.52, Math.sin(a + 0.14) * reach * 0.56),
+      new THREE.Vector3(Math.cos(a) * reach, 4.18, Math.sin(a) * reach),
+    ], 0.17, 0.065, high ? 3 : 2, 4, 0.5, 0, 0, true));
+    if (high) {
+      const sa = a + ((i % 2) * 2 - 1) * 0.45;
+      parts.push(buildTaperedBranchTube([
+        new THREE.Vector3(Math.cos(a + 0.12) * reach * 0.56, 3.52, Math.sin(a + 0.12) * reach * 0.56),
+        new THREE.Vector3(Math.cos(sa) * (reach * 0.88), 4.48, Math.sin(sa) * (reach * 0.88)),
+      ], 0.085, 0.036, 2, 3, 0.5, 0, 0, true));
+    }
+  }
+  return mergeGeos(parts);
+}
+
+/** Prototype D canopy: wide layered gentle umbrella parasol crown (LOD0: 42 domed cards / LOD1: 16 4-tri cards). */
+function buildUmbrellaCanopyGeo(detail: 0 | 1): THREE.BufferGeometry {
+  const high = detail === 0;
+  const rng = createSeededRng(DAWN_TREE_SEED + (high ? 6501 : 6502));
+  const subCrowns = [
+    { x: 0.0, y: 4.98, z: 0.0, rx: 2.65, ry: 0.88, rz: 2.55, cards: high ? 12 : 5 },
+    { x: -1.92, y: 4.28, z: 0.82, rx: 1.82, ry: 0.72, rz: 1.75, cards: high ? 8 : 3 },
+    { x: 1.98, y: 4.34, z: -0.76, rx: 1.84, ry: 0.74, rz: 1.78, cards: high ? 8 : 3 },
+    { x: 0.78, y: 4.42, z: 1.82, rx: 1.76, ry: 0.70, rz: 1.68, cards: high ? 7 : 3 },
+    { x: -0.82, y: 4.48, z: -1.78, rx: 1.78, ry: 0.72, rz: 1.70, cards: high ? 7 : 2 },
+  ];
+  const crownCenter = new THREE.Vector3(0.0, 4.55, 0.0);
+  const subCenter = new THREE.Vector3();
+  const q = new THREE.Quaternion();
+  const e = new THREE.Euler();
+  const cardGeos: THREE.BufferGeometry[] = [];
+  const scaleBoost = high ? 1.0 : 1.35;
+
+  for (let si = 0; si < subCrowns.length; si++) {
+    const sc = subCrowns[si];
+    subCenter.set(sc.x, sc.y, sc.z);
+    for (let ci = 0; ci < sc.cards; ci++) {
+      const u = (ci + 0.5) / sc.cards;
+      const phi = Math.acos(clamp(1.0 - u * 1.24, -0.42, 0.98));
+      const theta = ci * 2.39996 + si * 1.05 + (rng() - 0.5) * 0.44;
+      const rMul = 0.42 + rng() * 0.54;
+      const lx = Math.sin(phi) * Math.cos(theta) * sc.rx * rMul;
+      const ly = Math.cos(phi) * sc.ry * rMul;
+      const lz = Math.sin(phi) * Math.sin(theta) * sc.rz * rMul;
+
+      const outDir = new THREE.Vector3(lx * 0.75, Math.abs(ly) + 0.80, lz * 0.75).normalize();
+      q.setFromUnitVectors(new THREE.Vector3(0, 0, 1), outDir);
+      e.set((rng() - 0.5) * 0.48, (rng() - 0.5) * 0.48, rng() * Math.PI * 2);
+      q.multiply(new THREE.Quaternion().setFromEuler(e));
+
+      cardGeos.push(
+        buildCurvedFoliageCard(
+          sc.x + lx, sc.y + ly, sc.z + lz,
+          (2.26 + rng() * 0.74) * scaleBoost,
+          (2.18 + rng() * 0.72) * scaleBoost,
+          0.66 + rng() * 0.28,
+          q, subCenter, crownCenter, 3.4, 6.2,
+          0.54 + rng() * 0.40, 0.48, false,
+          2, high ? 2 : 1,
+        ),
+      );
+    }
+  }
+  return mergeGeos(cardGeos);
+}
+
+/**
+ * Prototype E trunk (tallOval — temperate cypress/poplar-oak hybrid replacing pine silhouette on Dawn hills):
+ * Upright trunk with 5 closed watertight buttress roots (LOD0 only) and ascending forks.
+ */
+function buildTallOvalTrunkGeo(detail: 0 | 1): THREE.BufferGeometry {
+  const high = detail === 0;
+  const parts: THREE.BufferGeometry[] = [];
+  parts.push(buildTaperedBranchTube([
+    new THREE.Vector3(0, -1.15, 0),
+    new THREE.Vector3(0.08, 1.85, 0.04),
+    new THREE.Vector3(-0.07, 4.35, -0.05),
+    new THREE.Vector3(0.03, 7.25, 0.02),
+  ], 0.40, 0.09, high ? 8 : 4, high ? 7 : 5, 0.46, 0.24, 0.14, true, 5));
+
+  if (high) {
+    const rootCount = 5;
+    for (let i = 0; i < rootCount; i++) {
+      const a = (i / rootCount) * Math.PI * 2 + 0.24 + (i % 2) * 0.18;
+      const reach = 1.18 + (i % 3) * 0.18;
+      const crook = ((i % 2) * 2 - 1) * 0.15;
+      const startY = 0.72 + (i % 2) * 0.22;
+      const plungeY = -1.14 - (i % 2) * 0.34;
+      parts.push(buildTaperedBranchTube([
+        new THREE.Vector3(Math.cos(a) * 0.14, startY, Math.sin(a) * 0.14),
+        new THREE.Vector3(Math.cos(a + crook * 0.45) * reach * 0.46, 0.28, Math.sin(a + crook * 0.45) * reach * 0.46),
+        new THREE.Vector3(Math.cos(a - crook * 0.28) * reach * 0.80, -0.20, Math.sin(a - crook * 0.28) * reach * 0.80),
+        new THREE.Vector3(Math.cos(a) * reach, plungeY, Math.sin(a) * reach),
+      ], 0.185, 0.075, 4, 6, 0.50, 0.03, 0.0, true));
+    }
+  }
+  const forks: [THREE.Vector3[], number, number][] = [
+    [[new THREE.Vector3(-0.02, 3.6, 0.0), new THREE.Vector3(-0.85, 5.2, 0.42), new THREE.Vector3(-1.12, 6.4, 0.58)], 0.14, 0.05],
+    [[new THREE.Vector3(0.03, 4.1, -0.02), new THREE.Vector3(0.82, 5.7, -0.38), new THREE.Vector3(1.06, 6.85, -0.52)], 0.13, 0.048],
+  ];
+  if (high) {
+    forks.push([[new THREE.Vector3(0.0, 4.65, 0.02), new THREE.Vector3(0.18, 6.25, 0.78)], 0.11, 0.042]);
+    forks.push([[new THREE.Vector3(0.0, 4.95, -0.04), new THREE.Vector3(-0.22, 6.55, -0.76)], 0.105, 0.04]);
+  }
+  for (let i = 0; i < forks.length; i++) {
+    parts.push(buildTaperedBranchTube(forks[i][0], forks[i][1], forks[i][2], 2, 3, 0.48, 0, 0, true));
+  }
+  return mergeGeos(parts);
+}
+
+/**
+ * Prototype E canopy (tallOval): tall lush ovoid/soft-pyramidal temperate crown using overlapping
+ * curved leafClusterTex cards (ZERO flat horizontal discs, ZERO floating apex!).
+ */
+function buildTallOvalCanopyGeo(detail: 0 | 1): THREE.BufferGeometry {
+  const high = detail === 0;
+  const rng = createSeededRng(DAWN_TREE_SEED + (high ? 6601 : 6602));
+  const subCrowns = [
+    { x: 0.0, y: 8.65, z: 0.0, rx: 1.55, ry: 1.85, rz: 1.52, cards: high ? 12 : 5 },
+    { x: 0.0, y: 6.45, z: 0.0, rx: 2.32, ry: 1.95, rz: 2.28, cards: high ? 14 : 6 },
+    { x: -0.92, y: 5.15, z: 0.56, rx: 1.62, ry: 1.52, rz: 1.56, cards: high ? 9 : 3 },
+    { x: 0.94, y: 5.28, z: -0.52, rx: 1.62, ry: 1.52, rz: 1.56, cards: high ? 9 : 3 },
+    { x: 0.14, y: 4.55, z: 0.42, rx: 1.98, ry: 1.24, rz: 1.92, cards: high ? 8 : 3 },
+  ];
+  const crownCenter = new THREE.Vector3(0.0, 6.40, 0.0);
+  const subCenter = new THREE.Vector3();
+  const q = new THREE.Quaternion();
+  const e = new THREE.Euler();
+  const cardGeos: THREE.BufferGeometry[] = [];
+  const scaleBoost = high ? 1.0 : 1.36;
+
+  for (let si = 0; si < subCrowns.length; si++) {
+    const sc = subCrowns[si];
+    subCenter.set(sc.x, sc.y, sc.z);
+    for (let ci = 0; ci < sc.cards; ci++) {
+      const u = (ci + 0.5) / sc.cards;
+      const phi = Math.acos(clamp(1.0 - u * 1.52, -0.76, 0.96));
+      const theta = ci * 2.39996 + si * 1.27 + (rng() - 0.5) * 0.44;
+      const rMul = 0.42 + rng() * 0.54;
+      const lx = Math.sin(phi) * Math.cos(theta) * sc.rx * rMul;
+      const ly = Math.cos(phi) * sc.ry * rMul;
+      const lz = Math.sin(phi) * Math.sin(theta) * sc.rz * rMul;
+
+      const outDir = new THREE.Vector3(lx, ly * 0.72 + 0.42, lz).normalize();
+      q.setFromUnitVectors(new THREE.Vector3(0, 0, 1), outDir);
+      e.set((rng() - 0.5) * 0.62, (rng() - 0.5) * 0.62, rng() * Math.PI * 2);
+      q.multiply(new THREE.Quaternion().setFromEuler(e));
+
+      cardGeos.push(
+        buildCurvedFoliageCard(
+          sc.x + lx, sc.y + ly, sc.z + lz,
+          (2.12 + rng() * 0.64) * scaleBoost,
+          (2.26 + rng() * 0.68) * scaleBoost,
+          0.62 + rng() * 0.28,
+          q, subCenter, crownCenter, 3.1, 10.6,
+          0.56 + rng() * 0.36, 0.38, false,
+          2, high ? 2 : 1,
+        ),
+      );
+    }
+  }
+  return mergeGeos(cardGeos);
+}
+
+/** Shared anchor linking curved palm trunk top directly to every frond base (zero floating!). */
+const PALM_CROWN_CENTER = new THREE.Vector3(1.36, 8.22, 0.28);
+
+/**
+ * Prototype F trunk (palm — coastal East Blue sandy shoreline only):
+ * Slender curved trunk (7–8 rings LOD0 / 5 rings LOD1) with flared base buried below y = 0.
+ */
+function buildPalmTrunkGeo(detail: 0 | 1): THREE.BufferGeometry {
+  const high = detail === 0;
+  return buildTaperedBranchTube([
+    new THREE.Vector3(0, -1.15, 0),
+    new THREE.Vector3(0.24, 1.40, 0.08),
+    new THREE.Vector3(0.68, 4.15, 0.19),
+    new THREE.Vector3(1.12, 6.45, 0.26),
+    PALM_CROWN_CENTER.clone(),
+  ], 0.38, 0.18, high ? 8 : 5, high ? 7 : 5, 0.55, 0.34, 0.06, true, 5);
+}
+
+/**
+ * Prototype F canopy (palm): 9 (LOD0) / 7 (LOD1) long arched fan fronds originating at
+ * exact PALM_CROWN_CENTER node using 2x4 (LOD0) / 1x3 (LOD1) curved strips.
+ */
+function buildPalmCanopyGeo(detail: 0 | 1): THREE.BufferGeometry {
+  const high = detail === 0;
+  const rng = createSeededRng(DAWN_TREE_SEED + (high ? 6701 : 6702));
+  const cardGeos: THREE.BufferGeometry[] = [];
+  const frondSpecs: { count: number; pitchUp: number; droop: number; len: number; wid: number; phase: number }[] = high
+    ? [
+        { count: 4, pitchUp: 0.62, droop: 1.38, len: 3.65, wid: 1.38, phase: 0.32 },
+        { count: 5, pitchUp: 0.24, droop: 1.62, len: 4.15, wid: 1.48, phase: 0.94 },
+      ]
+    : [
+        { count: 3, pitchUp: 0.56, droop: 1.36, len: 3.72, wid: 1.46, phase: 0.32 },
+        { count: 4, pitchUp: 0.20, droop: 1.60, len: 4.18, wid: 1.54, phase: 0.98 },
+      ];
+
+  const segX = high ? 2 : 1;
+  const segY = high ? 4 : 3;
+
+  for (let ti = 0; ti < frondSpecs.length; ti++) {
+    const spec = frondSpecs[ti];
+    for (let fi = 0; fi < spec.count; fi++) {
+      const yaw = spec.phase + (fi / spec.count) * Math.PI * 2 + (rng() - 0.5) * 0.24;
+      const len = spec.len * (0.92 + rng() * 0.16);
+      const wid = spec.wid * (0.92 + rng() * 0.16);
+      const pitchUp = spec.pitchUp + (rng() - 0.5) * 0.14;
+      const droop = spec.droop + (rng() - 0.5) * 0.20;
+      const cosY = Math.cos(yaw);
+      const sinY = Math.sin(yaw);
+
+      const verts = (segX + 1) * (segY + 1);
+      const pos = new Float32Array(verts * 3);
+      const norm = new Float32Array(verts * 3);
+      const uv = new Float32Array(verts * 2);
+      const crownData = new Float32Array(verts * 3);
+      const indices: number[] = [];
+
+      let vi = 0;
+      for (let iy = 0; iy <= segY; iy++) {
+        const t = iy / segY; // 0 = anchored at crown center, 1 = drooping frond tip
+        const outR = t * len;
+        const arcY = Math.sin(t * Math.PI * 0.72) * len * 0.34 * pitchUp - t * t * len * 0.48 * droop + t * 0.18;
+        for (let ix = 0; ix <= segX; ix++) {
+          const u = ix / segX;
+          const vCenter = (u - 0.5) * 2.0; // -1..1
+          const widthEnv = 0.28 + Math.sin(Math.pow(t, 0.75) * Math.PI) * 0.72;
+          const lx = vCenter * wid * 0.5 * widthEnv;
+          // V-folded chevron cross section so fronds look plump from every angle
+          const foldY = -Math.abs(vCenter) * 0.16 * widthEnv;
+
+          const wx = PALM_CROWN_CENTER.x + lx * cosY + outR * sinY;
+          const wy = PALM_CROWN_CENTER.y + arcY + foldY;
+          const wz = PALM_CROWN_CENTER.z - lx * sinY + outR * cosY;
+
+          pos[vi * 3] = wx;
+          pos[vi * 3 + 1] = wy;
+          pos[vi * 3 + 2] = wz;
+          uv[vi * 2] = u;
+          uv[vi * 2 + 1] = t;
+
+          const nx = sinY * (0.45 + t * 0.35) + vCenter * cosY * 0.28;
+          const ny = 0.85 - t * 0.55;
+          const nz = cosY * (0.45 + t * 0.35) - vCenter * sinY * 0.28;
+          const nLen = Math.hypot(nx, ny, nz) || 1.0;
+          norm[vi * 3] = nx / nLen;
+          norm[vi * 3 + 1] = ny / nLen;
+          norm[vi * 3 + 2] = nz / nLen;
+
+          crownData[vi * 3] = clamp(0.62 + t * 0.36, 0.56, 1.0);
+          crownData[vi * 3 + 1] = clamp(0.45 + (1.0 - t) * 0.50, 0.25, 1.0);
+          crownData[vi * 3 + 2] = clamp(0.10 + t * 0.90, 0.08, 1.0);
+          vi++;
+        }
+      }
+      const row = segX + 1;
+      for (let iy = 0; iy < segY; iy++) {
+        for (let ix = 0; ix < segX; ix++) {
+          const a = iy * row + ix;
+          const b = a + 1;
+          const c = a + row;
+          const d = c + 1;
+          indices.push(a, b, c, b, d, c);
+        }
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      geo.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
+      geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+      geo.setAttribute('aCrownData', new THREE.BufferAttribute(crownData, 3));
+      geo.setIndex(indices);
+      cardGeos.push(geo);
+    }
+  }
+  return mergeGeos(cardGeos);
+}
+
+/**
+ * Prototype G (deadTree — EXCLUSIVE to Gray Terminal):
+ * Gnarled leafless bare trunk with 5 closed roots (LOD0 only) & multi-level crooked closed branches.
+ */
+function buildDeadTreeTrunkGeo(detail: 0 | 1): THREE.BufferGeometry {
+  const high = detail === 0;
+  const parts: THREE.BufferGeometry[] = [];
+  parts.push(buildTaperedBranchTube([
+    new THREE.Vector3(0, -1.15, 0),
+    new THREE.Vector3(0.28, 1.15, -0.18),
+    new THREE.Vector3(-0.34, 2.95, 0.22),
+    new THREE.Vector3(0.18, 4.95, -0.12),
+    new THREE.Vector3(-0.12, 6.25, 0.14),
+  ], 0.44, 0.075, high ? 8 : 5, high ? 7 : 5, 0.48, 0.30, 0.42, true, 5));
+
+  if (high) {
+    const rootCount = 5;
+    for (let i = 0; i < rootCount; i++) {
+      const a = (i / rootCount) * Math.PI * 2 + 0.28 + (i % 2) * 0.22;
+      const reach = 1.42 + (i % 3) * 0.28;
+      const crook = ((i % 2) * 2 - 1) * 0.26;
+      const startY = 0.72 + (i % 2) * 0.26;
+      const plungeY = -1.18 - (i % 2) * 0.32;
+      parts.push(buildTaperedBranchTube([
+        new THREE.Vector3(Math.cos(a) * 0.15, startY, Math.sin(a) * 0.15),
+        new THREE.Vector3(Math.cos(a + crook * 0.5) * reach * 0.48, 0.30, Math.sin(a + crook * 0.5) * reach * 0.48),
+        new THREE.Vector3(Math.cos(a - crook * 0.35) * reach * 0.80, -0.18, Math.sin(a - crook * 0.35) * reach * 0.80),
+        new THREE.Vector3(Math.cos(a) * reach, plungeY, Math.sin(a) * reach),
+      ], 0.21, 0.075, 4, 6, 0.50, 0.03, 0.0, true));
+    }
+  }
+
+  const limbs: [THREE.Vector3[], number, number][] = [
+    [[new THREE.Vector3(-0.22, 2.75, 0.14), new THREE.Vector3(-1.18, 3.65, 0.72), new THREE.Vector3(-2.12, 4.95, 1.08)], 0.17, 0.038],
+    [[new THREE.Vector3(-0.08, 3.35, -0.06), new THREE.Vector3(1.12, 4.18, -0.68), new THREE.Vector3(2.04, 5.42, -0.98)], 0.155, 0.035],
+    [[new THREE.Vector3(0.08, 4.15, 0.04), new THREE.Vector3(0.68, 5.18, 1.18), new THREE.Vector3(1.18, 6.28, 1.68)], 0.135, 0.032],
+    [[new THREE.Vector3(-0.06, 4.55, -0.06), new THREE.Vector3(-0.88, 5.55, -1.04), new THREE.Vector3(-1.38, 6.62, -1.42)], 0.125, 0.028],
+  ];
+  if (high) {
+    limbs.push([[new THREE.Vector3(-1.18, 3.65, 0.72), new THREE.Vector3(-1.82, 4.25, -0.08), new THREE.Vector3(-2.18, 5.12, -0.44)], 0.082, 0.024]);
+    limbs.push([[new THREE.Vector3(1.12, 4.18, -0.68), new THREE.Vector3(1.66, 4.92, 0.18), new THREE.Vector3(1.94, 5.65, 0.56)], 0.078, 0.022]);
+    limbs.push([[new THREE.Vector3(0.68, 5.18, 1.18), new THREE.Vector3(0.18, 5.95, 1.56)], 0.065, 0.020]);
+    limbs.push([[new THREE.Vector3(-0.88, 5.55, -1.04), new THREE.Vector3(-0.34, 6.38, -1.52)], 0.062, 0.018]);
+    limbs.push([[new THREE.Vector3(0.10, 5.45, -0.04), new THREE.Vector3(0.64, 6.65, -0.32)], 0.075, 0.022]);
+  }
+  for (let i = 0; i < limbs.length; i++) {
+    parts.push(buildTaperedBranchTube(limbs[i][0], limbs[i][1], limbs[i][2], high ? 4 : 3, high ? 5 : 4, 0.46, 0, 0.16, true));
+  }
+  return mergeGeos(parts);
+}
+
+/**
+ * Prototype H (stump — Gray Terminal + rare forest edges):
+ * Wide flared rooted stump (6 closed roots LOD0 only / 0 tubes LOD1) with flat closed top cap
+ * shaded as concentric wood rings (#A48460 / #7C5E3E) via createTreeTrunkMaterial(..., woodRingTop=true).
+ */
+function buildStumpGeo(detail: 0 | 1): THREE.BufferGeometry {
+  const high = detail === 0;
+  const parts: THREE.BufferGeometry[] = [];
+  parts.push(buildTaperedBranchTube([
+    new THREE.Vector3(0, -0.95, 0),
+    new THREE.Vector3(0.02, 0.12, 0.01),
+    new THREE.Vector3(0.0, 1.02, 0.0),
+  ], 0.62, 0.46, high ? 5 : 3, high ? 10 : 7, 0.50, 0.46, 0.04, true, 6));
+
+  if (high) {
+    const rootCount = 6;
+    for (let i = 0; i < rootCount; i++) {
+      const a = (i / rootCount) * Math.PI * 2 + 0.16 + (i % 2) * 0.14;
+      const reach = 1.24 + (i % 3) * 0.22;
+      const crook = ((i % 2) * 2 - 1) * 0.14;
+      const startY = 0.54 + (i % 2) * 0.14;
+      const plungeY = -0.95 - (i % 2) * 0.24;
+      parts.push(buildTaperedBranchTube([
+        new THREE.Vector3(Math.cos(a) * 0.22, startY, Math.sin(a) * 0.22),
+        new THREE.Vector3(Math.cos(a + crook * 0.4) * reach * 0.50, 0.20, Math.sin(a + crook * 0.4) * reach * 0.50),
+        new THREE.Vector3(Math.cos(a) * reach, plungeY, Math.sin(a) * reach),
+      ], 0.21, 0.085, 3, 5, 0.52, 0.03, 0.0, true));
+    }
+  }
+  return mergeGeos(parts);
+}
+
+/**
+ * Dedicated Fontaine spruce/fir canopy shader:
+ * - Unified dark-bottom -> sunlit-top shading via aCrownData.y/.x
+ * - Faithful 2-tone pine instanceColor (#1E6352/#287358 deep blue-green, #4E8F36 sunlit olive)
+ * - Calm cool-teal night shading (NO pale fluorescent mint glow or excessive moon rim/SSS)
+ * - Gentle mipmap alpha preservation (alphaTest 0.30 matching customDepthMaterial & LOD2 bake)
+ */
+function createPineCanopyMaterial(
+  sunDir: THREE.Vector3,
+  pineTex: THREE.Texture,
+  fadeMaxDist: number,
+  fadeMinDist: number,
+  alphaTestVal = 0.34,
+  mipBoost = 0.28,
+  enableWind = true,
+  windFadeStart = 58.0,
+  windFadeEnd = 78.0,
+  fadeInBand = LOD_CROSSFADE_BAND,
+  fadeOutBand = LOD_CROSSFADE_BAND,
+): THREE.ShaderMaterial {
+  const windDefine = enableWind ? '' : '#define NO_WIND\n';
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uSunDir: { value: sunDir.clone().normalize() },
+      uFoliageMap: { value: pineTex },
+      uFadeMin: { value: fadeMinDist },
+      uFadeMax: { value: fadeMaxDist },
+      uFadeInBand: { value: fadeInBand },
+      uFadeOutBand: { value: fadeOutBand },
+      uAlphaTest: { value: alphaTestVal },
+      uMipBoost: { value: mipBoost },
+      uWindFadeStart: { value: windFadeStart },
+      uWindFadeEnd: { value: windFadeEnd },
+    },
+    side: THREE.DoubleSide,
+    alphaTest: alphaTestVal,
+    transparent: false,
+    depthWrite: true,
+    vertexShader: /* glsl */ `
+      ${windDefine}
+      uniform float uTime;
+      uniform float uWindFadeStart;
+      uniform float uWindFadeEnd;
+      attribute vec3 aCrownData;
+      varying vec3 vNormalW;
+      varying vec3 vWorldPos;
+      varying vec2 vUv;
+      varying vec3 vCrownData;
+      varying float vCamDist;
+      varying float vTreeSeed;
+      varying vec3 vInstColor;
+
+      void main() {
+        vUv = uv;
+        vCrownData = aCrownData;
+        #ifdef USE_INSTANCING_COLOR
+          vInstColor = instanceColor;
+        #else
+          vInstColor = vec3(0.02, 0.14, 0.09);
+        #endif
+        vec4 baseW = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+        vTreeSeed = fract(sin(dot(baseW.xz, vec2(12.9898, 78.233))) * 43758.5453);
+
+        vec3 p = position;
+        #ifndef NO_WIND
+          float windWeight = aCrownData.z;
+          if (windWeight > 0.001) {
+            float baseDist = length(baseW.xyz - cameraPosition);
+            float windDistFade = 1.0 - smoothstep(uWindFadeStart, uWindFadeEnd, baseDist);
+            if (windDistFade > 0.001) {
+              float topMask = clamp(aCrownData.y, 0.0, 1.0);
+              float crownSway = sin(uTime * 1.05 + baseW.x * 0.13 + baseW.z * 0.11) * 0.11 * topMask * windDistFade;
+              float tipFlutter = sin(uTime * 3.1 + baseW.x * 0.33 + windWeight * 6.28318 + position.y * 0.9) * 0.042 * windWeight * windDistFade;
+              p.x += crownSway + tipFlutter;
+              p.z += crownSway * 0.52 + tipFlutter * 0.45;
+              p.y += tipFlutter * 0.20;
+            }
+          }
+        #endif
+
+        vec4 worldPos = modelMatrix * instanceMatrix * vec4(p, 1.0);
+        vWorldPos = worldPos.xyz;
+        vCamDist = length(worldPos.xyz - cameraPosition);
+        vNormalW = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * normal);
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uSunDir;
+      uniform sampler2D uFoliageMap;
+      uniform float uFadeMin;
+      uniform float uFadeMax;
+      uniform float uFadeInBand;
+      uniform float uFadeOutBand;
+      uniform float uAlphaTest;
+      uniform float uMipBoost;
+
+      varying vec3 vNormalW;
+      varying vec3 vWorldPos;
+      varying vec2 vUv;
+      varying vec3 vCrownData;
+      varying float vCamDist;
+      varying float vTreeSeed;
+      varying vec3 vInstColor;
+
+      ${SHARED_ANIME_GLSL}
+
+      void main() {
+        vec4 tex = texture2D(uFoliageMap, vUv);
+        // Gentle mipmap alpha preservation so distant pines stay lush without turning solid
+        float distBoost = mix(1.0, 1.0 + uMipBoost, smoothstep(22.0, 150.0, vCamDist));
+        if (clamp(tex.a * distBoost, 0.0, 1.0) < uAlphaTest) discard;
+
+        // Complementary Bayer 4x4 crossfade (zero sky gaps at LOD0<->LOD1<->LOD2 seams)
+        float dIn = uFadeMin <= 0.0 ? 1.0 : smoothstep(uFadeMin - uFadeInBand * 0.5, uFadeMin + uFadeInBand * 0.5, vCamDist);
+        float dOut = 1.0 - smoothstep(uFadeMax - uFadeOutBand * 0.5, uFadeMax + uFadeOutBand * 0.5, vCamDist);
+        if (dIn < 0.01 || dOut < 0.01) discard;
+        float bayer = bayer4x4Shared(gl_FragCoord.xy);
+        if (dIn < 0.99 && bayer >= dIn) discard;
+        if (dOut < 0.99 && bayer < 1.0 - dOut) discard;
+
+        // SRGBColorSpace atlas decoded by GPU: texLum encodes 3 depth layers (0.34..1.00)
+        float texLum = clamp(dot(tex.rgb, vec3(0.299, 0.587, 0.114)), 0.12, 1.05);
+        float texDepth = clamp((texLum - 0.12) / 0.86, 0.0, 1.0);
+        // Detect subtle woody stem near top-center origin so twig stays grounded
+        float woodMask = smoothstep(0.03, 0.09, tex.r - tex.g);
+
+        vec3 n = normalize(vNormalW);
+        vec3 sun = normalize(uSunDir);
+        vec3 viewDir = normalize(vWorldPos - cameraPosition);
+
+        float crownAo = clamp(vCrownData.x, 0.34, 1.0);
+        float relH = clamp(vCrownData.y, 0.0, 1.0);
+        // Unified vertical Fontaine gradient: deeper darker skirt -> rich lit upper cone
+        float verticalShade = mix(0.56, 1.02, smoothstep(0.05, 0.94, relH));
+        float ndl = clamp(dot(n, sun) * 0.5 + 0.5, 0.0, 1.0);
+        float litAmt = smoothstep(0.32, 0.72, ndl * mix(0.76, 1.10, crownAo) + (texDepth - 0.52) * 0.28);
+
+        // Distinguish cool conifer greens (blue-green/emerald/olive) from golden/amber larch pines!
+        float warmMask = smoothstep(0.04, 0.22, vInstColor.r - vInstColor.g * 0.72);
+        vec3 baseCol = mix(vInstColor, vec3(0.14, 0.09, 0.06), woodMask * 0.75);
+        // Strong internal velvety needle depth from 3 painted layers (zero flat cutout look)
+        baseCol *= mix(0.48, 1.08, texDepth);
+        baseCol *= verticalShade * mix(0.68, 1.04, crownAo);
+        baseCol *= mix(vec3(0.94, 0.98, 0.99), vec3(1.05, 1.02, 0.94), vTreeSeed);
+
+        // Chromatic shadow contrast: cool teal-slate for green pines vs warm amber-rust for golden larch
+        float dayPop = smoothstep(-0.04, 0.28, uCycleSunY);
+        vec3 coolDayShade = mix(vec3(0.26, 0.44, 0.54), vec3(0.36, 0.56, 0.64), relH * 0.6);
+        vec3 warmDayShade = mix(vec3(0.58, 0.30, 0.18), vec3(0.74, 0.44, 0.26), relH * 0.6);
+        vec3 dayShade = mix(coolDayShade, warmDayShade, warmMask);
+        vec3 nightShade = uCycleShadowTint * 0.76;
+        vec3 cShade = mix(nightShade, dayShade, dayPop);
+
+        vec3 dayLit = mix(uCycleKeyCol * 0.98, vec3(1.02, 1.00, 0.84), 0.30);
+        vec3 nightLit = mix(uCycleKeyCol * 0.68, vec3(0.42, 0.56, 0.72), 0.48);
+        vec3 cLit = mix(nightLit, dayLit, dayPop);
+
+        vec3 shadowCol = max(baseCol * cShade, baseCol * mix(0.22, 0.34, dayPop));
+        vec3 col = mix(shadowCol, baseCol * cLit, litAmt * mix(0.68, 1.0, dayPop));
+        col *= mix(0.58, 1.00, clamp(uCycleLightScale, 0.0, 1.0));
+
+        // Restrained daytime SSS & edge rim (zero pastel blowout, warm glow on golden larch!)
+        float outerMask = smoothstep(0.58, 0.94, crownAo);
+        float backSun = pow(max(dot(viewDir, sun), 0.0), 3.4);
+        float rim = pow(1.0 - max(dot(n, -viewDir), 0.0), 2.8);
+        vec3 sssCol = mix(vec3(0.30, 0.54, 0.20), vec3(0.84, 0.52, 0.20), warmMask);
+        col += sssCol * backSun * (0.04 + 0.10 * outerMask) * dayPop * (1.0 - woodMask);
+        col += mix(vec3(0.38, 0.52, 0.64), uCycleKeyCol, dayPop * 0.60) * rim * mix(0.02, 0.08, dayPop) * outerMask;
+
+        col = applyAerialPerspective(col, vWorldPos, viewDir, sun);
+        col = applyAnimeColorGrade(col);
+        gl_FragColor = vec4(col, 1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }
+    `,
+  });
 }
 
 /** Volumetric stylized shrub (cluster of 4 overlapping spheres with bent normals). */
@@ -4633,7 +6680,17 @@ function createTreeCanopyMaterial(
   lightHex: number,
   fadeMaxDist: number,
   fadeMinDist: number,
+  alphaTestVal = 0.40,
+  mipBoost = 0.24,
+  enableWind = true,
+  windFadeStart = 58.0,
+  windFadeEnd = 78.0,
+  fadeInBand = LOD_CROSSFADE_BAND,
+  fadeOutBand = LOD_CROSSFADE_BAND,
+  heroGradient = false,
 ): THREE.ShaderMaterial {
+  const windDefine = enableWind ? '' : '#define NO_WIND\n';
+  const heroGradDefine = heroGradient ? '#define HERO_GRADIENT\n' : '';
   return new THREE.ShaderMaterial({
     uniforms: {
       uTime: { value: 0 },
@@ -4644,13 +6701,22 @@ function createTreeCanopyMaterial(
       uColLight: { value: new THREE.Color(lightHex) },
       uFadeMin: { value: fadeMinDist },
       uFadeMax: { value: fadeMaxDist },
+      uFadeInBand: { value: fadeInBand },
+      uFadeOutBand: { value: fadeOutBand },
+      uAlphaTest: { value: alphaTestVal },
+      uMipBoost: { value: mipBoost },
+      uWindFadeStart: { value: windFadeStart },
+      uWindFadeEnd: { value: windFadeEnd },
     },
     side: THREE.DoubleSide,
-    alphaTest: 0.44,
+    alphaTest: alphaTestVal,
     transparent: false,
     depthWrite: true,
     vertexShader: /* glsl */ `
+      ${windDefine}
       uniform float uTime;
+      uniform float uWindFadeStart;
+      uniform float uWindFadeEnd;
       attribute vec3 aCrownData;
       varying vec3 vNormalW;
       varying vec3 vWorldPos;
@@ -4671,15 +6737,23 @@ function createTreeCanopyMaterial(
         vec4 baseW = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
         vTreeSeed = fract(sin(dot(baseW.xz, vec2(12.9898, 78.233))) * 43758.5453);
 
-        // 2-layer organic wind (slow crown sway + fine fluttering tip motion scaled by aCrownData.z)
-        float crownSway = sin(uTime * 1.1 + baseW.x * 0.14 + baseW.z * 0.11) * 0.18;
-        float topMask = clamp(aCrownData.y, 0.0, 1.0);
-        float tipFlutter = sin(uTime * 3.6 + baseW.x * 0.37 + aCrownData.z * 6.28318 + position.y * 1.15) * 0.085 * aCrownData.z;
-
         vec3 p = position;
-        p.x += crownSway * (0.35 + topMask * 0.65) + tipFlutter;
-        p.z += crownSway * 0.48 * (0.35 + topMask * 0.65) + tipFlutter * 0.55;
-        p.y += tipFlutter * 0.35;
+        #ifndef NO_WIND
+          float windWeight = aCrownData.z;
+          if (windWeight > 0.001) {
+            float baseDist = length(baseW.xyz - cameraPosition);
+            float windDistFade = 1.0 - smoothstep(uWindFadeStart, uWindFadeEnd, baseDist);
+            if (windDistFade > 0.001) {
+              // 2-layer organic wind (slow crown sway + fine fluttering tip motion scaled by aCrownData.z)
+              float crownSway = sin(uTime * 1.1 + baseW.x * 0.14 + baseW.z * 0.11) * 0.18 * windDistFade;
+              float topMask = clamp(aCrownData.y, 0.0, 1.0);
+              float tipFlutter = sin(uTime * 3.6 + baseW.x * 0.37 + windWeight * 6.28318 + position.y * 1.15) * 0.085 * windWeight * windDistFade;
+              p.x += crownSway * (0.35 + topMask * 0.65) + tipFlutter;
+              p.z += crownSway * 0.48 * (0.35 + topMask * 0.65) + tipFlutter * 0.55;
+              p.y += tipFlutter * 0.35;
+            }
+          }
+        #endif
 
         vec4 worldPos = modelMatrix * instanceMatrix * vec4(p, 1.0);
         vWorldPos = worldPos.xyz;
@@ -4690,6 +6764,7 @@ function createTreeCanopyMaterial(
       }
     `,
     fragmentShader: /* glsl */ `
+      ${heroGradDefine}
       uniform vec3 uSunDir;
       uniform sampler2D uFoliageMap;
       uniform vec3 uColDark;
@@ -4697,6 +6772,10 @@ function createTreeCanopyMaterial(
       uniform vec3 uColLight;
       uniform float uFadeMin;
       uniform float uFadeMax;
+      uniform float uFadeInBand;
+      uniform float uFadeOutBand;
+      uniform float uAlphaTest;
+      uniform float uMipBoost;
 
       varying vec3 vNormalW;
       varying vec3 vWorldPos;
@@ -4710,64 +6789,87 @@ function createTreeCanopyMaterial(
 
       void main() {
         vec4 tex = texture2D(uFoliageMap, vUv);
-        if (tex.a < 0.44) discard;
+        // Distance alpha coverage boost preserves lush canopies against hardware mipmap erosion
+        float distBoost = mix(1.0, 1.0 + uMipBoost, smoothstep(18.0, 125.0, vCamDist));
+        if (clamp(tex.a * distBoost, 0.0, 1.0) < uAlphaTest) discard;
 
         // Complementary Bayer 4x4 crossfade (zero sky holes at LOD0<->LOD1<->LOD2 seams!)
-        float dIn = uFadeMin <= 0.0 ? 1.0 : smoothstep(uFadeMin - ${ (LOD_CROSSFADE_BAND * 0.5).toFixed(1) }, uFadeMin + ${ (LOD_CROSSFADE_BAND * 0.5).toFixed(1) }, vCamDist);
-        float dOut = 1.0 - smoothstep(uFadeMax - ${ (LOD_CROSSFADE_BAND * 0.5).toFixed(1) }, uFadeMax + ${ (LOD_CROSSFADE_BAND * 0.5).toFixed(1) }, vCamDist);
+        float dIn = uFadeMin <= 0.0 ? 1.0 : smoothstep(uFadeMin - uFadeInBand * 0.5, uFadeMin + uFadeInBand * 0.5, vCamDist);
+        float dOut = 1.0 - smoothstep(uFadeMax - uFadeOutBand * 0.5, uFadeMax + uFadeOutBand * 0.5, vCamDist);
         if (dIn < 0.01 || dOut < 0.01) discard;
         float bayer = bayer4x4Shared(gl_FragCoord.xy);
         if (dIn < 0.99 && bayer >= dIn) discard;
         if (dOut < 0.99 && bayer < 1.0 - dOut) discard;
 
-        // Decode painted sRGB atlas to linear for exact light/tint response
-        vec3 leafTex = pow(max(tex.rgb, vec3(0.0)), vec3(2.2));
-        float texLum = clamp(dot(leafTex, vec3(0.299, 0.587, 0.114)), 0.42, 1.15);
+        // Atlas uses THREE.SRGBColorSpace -> GPU already decodes sRGB to linear!
+        // 3 painted depth layers span roughly linear ~0.11 (deep core) -> ~0.98 (outer tips)
+        vec3 leafTex = tex.rgb;
+        float texLum = clamp(dot(leafTex, vec3(0.299, 0.587, 0.114)), 0.10, 1.08);
+        float texDepth = clamp((texLum - 0.10) / 0.88, 0.0, 1.0);
 
         vec3 n = normalize(vNormalW);
         vec3 sun = normalize(uSunDir);
         vec3 viewDir = normalize(vWorldPos - cameraPosition);
 
-        float crownAo = clamp(vCrownData.x, 0.30, 1.0);
+        float crownAo = clamp(vCrownData.x, 0.42, 1.0);
         float relH = clamp(vCrownData.y, 0.0, 1.0);
-        float ndl = dot(n, sun) * 0.5 + 0.5 + (texLum - 0.72) * 0.24;
+        float ndl = dot(n, sun) * 0.5 + 0.5 + (texDepth - 0.52) * 0.30;
 
-        float band1 = smoothstep(0.30, 0.48, ndl * mix(0.76, 1.08, crownAo));
-        float band2 = smoothstep(0.58, 0.76, ndl * mix(0.84, 1.10, crownAo));
+        float band1 = smoothstep(0.28, 0.48, ndl * mix(0.80, 1.08, crownAo));
+        float band2 = smoothstep(0.56, 0.78, ndl * mix(0.86, 1.08, crownAo));
 
-        vec3 col = mix(uColDark, uColMid, band1 * mix(0.46, 1.0, crownAo));
-        col = mix(col, uColLight, band2 * clamp(relH * 0.58 + crownAo * 0.48, 0.15, 0.96));
+        vec3 col = mix(uColDark, uColMid, band1 * mix(0.56, 1.0, crownAo));
+        col = mix(col, uColLight, band2 * clamp(relH * 0.52 + crownAo * 0.44, 0.16, 0.90));
 
+        float warmMask = 0.0;
         #ifdef USE_INSTANCING_COLOR
-          // Luminance-preserving zone tint so emerald, meadow, lime, pine-blue & golden amber stay cohesive
+          warmMask = smoothstep(0.04, 0.22, vInstColor.r - vInstColor.g * 0.72);
           float lum = dot(col, vec3(0.299, 0.587, 0.114));
           float instLum = max(dot(vInstColor, vec3(0.299, 0.587, 0.114)), 0.001);
-          float depthBias = mix(0.84, 1.14, clamp(instLum / 0.45, 0.0, 1.0));
+          // Balanced tint transfer keeps emerald deep & gold/amber/crimson rich (no pastel wash!)
+          float depthBias = mix(0.84, 1.04, clamp(instLum / 0.48, 0.0, 1.0));
           vec3 tinted = vInstColor * (lum / instLum) * depthBias;
-          col = mix(col, tinted, 0.80);
+          col = mix(col, tinted, 0.94);
+          #ifdef HERO_GRADIENT
+            // Liyue ancient golden-amber vertical crown gradient (#FFD35C top -> #E08A30 underside)
+            if (warmMask > 0.18) {
+              vec3 topGold = vec3(1.0, 0.648, 0.107);   // #FFD35C linear
+              vec3 lowAmber = vec3(0.745, 0.254, 0.030); // #E08A30 linear
+              vec3 heroGradCol = mix(lowAmber, topGold, smoothstep(0.16, 0.88, relH * 0.72 + crownAo * 0.28));
+              col = mix(col, heroGradCol * mix(0.76, 1.12, texDepth), 0.78);
+            }
+          #endif
         #endif
 
-        // Preserve delicate painterly leaf-vein & back-layer depth variation from atlas
-        col *= mix(0.80, 1.14, clamp((texLum - 0.42) / 0.62, 0.0, 1.0));
-        col *= mix(vec3(0.95, 0.99, 0.97), vec3(1.04, 1.02, 0.94), vTreeSeed);
+        // Strong internal 3-layer cluster depth (kills flat paper-sticker look!)
+        col *= mix(0.50, 1.08, texDepth);
+        col *= mix(0.76, 1.04, crownAo);
+        col *= mix(vec3(0.95, 0.99, 0.98), vec3(1.04, 1.02, 0.95), vTreeSeed);
 
-        // Deep blue-green heart (~shadowTint * 0.58-0.72) vs warm sunlit outer crown
+        // Chromatic shadow contrast: cool teal-slate for greens vs rich warm amber-rust for gold/orange/crimson/sakura
         float dayPop = smoothstep(-0.04, 0.28, uCycleSunY);
-        vec3 deepHeart = mix(uCycleShadowTint * 0.58, vec3(0.20, 0.46, 0.58), dayPop * 0.28);
-        vec3 outerShade = mix(uCycleShadowTint * 0.72, vec3(0.34, 0.60, 0.76), dayPop * 0.34);
-        vec3 cShade = mix(deepHeart, outerShade, smoothstep(0.32, 0.85, crownAo));
-        vec3 cLit = mix(uCycleKeyCol * 1.12, vec3(1.16, 1.14, 0.88), dayPop * 0.44);
-        cLit = mix(cLit, vec3(0.62, 0.86, 1.18), uCycleMoonFactor * 0.72);
-        col = mix(col * cShade, col * cLit, mix(band1, band2, 0.52));
-        col *= mix(0.56, 1.08, clamp(uCycleLightScale, 0.0, 1.0));
+        vec3 coolHeart = mix(uCycleShadowTint * 0.80, vec3(0.22, 0.44, 0.56), dayPop * 0.42);
+        vec3 coolOuter = mix(uCycleShadowTint * 0.92, vec3(0.32, 0.56, 0.68), dayPop * 0.42);
+        vec3 warmHeart = mix(uCycleShadowTint * 0.80, vec3(0.62, 0.34, 0.22), dayPop * 0.76);
+        vec3 warmOuter = mix(uCycleShadowTint * 0.90, vec3(0.78, 0.46, 0.30), dayPop * 0.76);
+        vec3 cShade = mix(mix(coolHeart, coolOuter, smoothstep(0.42, 0.90, crownAo)), mix(warmHeart, warmOuter, smoothstep(0.42, 0.90, crownAo)), warmMask);
 
-        // Backlit SSS translucency on outer sunlit foliage edges (viewDir = camera -> frag)
-        float outerMask = smoothstep(0.55, 0.95, crownAo);
-        float backSun = pow(max(dot(viewDir, sun), 0.0), 3.0);
-        float rim = pow(1.0 - max(dot(n, -viewDir), 0.0), 2.5);
-        vec3 sssCol = mix(vec3(0.58, 0.86, 0.18), uCycleKeyCol * 0.70, uCycleMoonFactor);
-        col += sssCol * backSun * (0.20 + 0.34 * outerMask) * mix(0.36, 1.0, dayPop);
-        col += mix(uCycleKeyCol, vec3(1.0, 0.95, 0.74), 0.35) * rim * mix(0.12, 0.22, outerMask);
+        vec3 cLit = mix(uCycleKeyCol * 0.98, vec3(1.04, 1.02, 0.86), dayPop * 0.32);
+        cLit = mix(cLit, vec3(0.62, 0.82, 1.12), uCycleMoonFactor * 0.65);
+        vec3 shadowCol = max(col * cShade, col * mix(0.28, 0.42, dayPop));
+        col = mix(shadowCol, col * cLit, mix(band1, band2, 0.50));
+        col *= mix(0.62, 1.00, clamp(uCycleLightScale, 0.0, 1.0));
+
+        // Subtle backlit-only translucency & edge rim (zero sunlit pastel blowout!)
+        float outerMask = smoothstep(0.60, 0.96, crownAo);
+        float backSun = pow(max(dot(viewDir, sun), 0.0), 3.6);
+        float rim = pow(1.0 - max(dot(n, -viewDir), 0.0), 2.8);
+        vec3 sssBase = mix(vec3(0.46, 0.74, 0.20), vec3(0.88, 0.56, 0.26), warmMask);
+        vec3 sssCol = mix(sssBase, uCycleKeyCol * 0.60, uCycleMoonFactor);
+        col += sssCol * backSun * (0.08 + 0.16 * outerMask) * mix(0.28, 1.0, dayPop);
+        col += mix(uCycleKeyCol, vec3(0.98, 0.92, 0.76), 0.28) * rim * mix(0.05, 0.11, outerMask);
+        // Gentle highlight shoulder prevents bleached white-pastel patches on sunlit crowns
+        col = col / (1.0 + max(col - 0.82, vec3(0.0)) * 0.55);
 
         col = applyAerialPerspective(col, vWorldPos, viewDir, sun);
         col = applyAnimeColorGrade(col);
@@ -4782,27 +6884,49 @@ function createTreeCanopyMaterial(
 function createTreeTrunkMaterial(
   sunDir: THREE.Vector3,
   barkTex: THREE.Texture,
+  barkNormalTex: THREE.Texture,
   fadeMaxDist: number,
   fadeMinDist: number,
+  useNormalMap = true,
+  fadeInBand = LOD_CROSSFADE_BAND,
+  fadeOutBand = LOD_CROSSFADE_BAND,
+  woodRingTop = false,
+  barkRefHex = 0x856a54,
+  disableRootMoss = false,
 ): THREE.ShaderMaterial {
+  const normalDefine = useNormalMap ? '' : '#define NO_NORMAL_MAP\n';
+  const woodTopDefine = woodRingTop ? '#define STUMP_WOOD_TOP\n' : '';
+  const noMossDefine = disableRootMoss ? '#define NO_ROOT_MOSS\n' : '';
   return new THREE.ShaderMaterial({
     uniforms: {
       uSunDir: { value: sunDir.clone().normalize() },
       uBarkMap: { value: barkTex },
-      uBarkTint: { value: new THREE.Color(0xdad2cc) },
+      uBarkNormalMap: { value: barkNormalTex },
+      uBarkRef: { value: new THREE.Color(barkRefHex) },
+      uCycleHemiSky: { value: new THREE.Color(0x6ec1ff) },
       uFadeMin: { value: fadeMinDist },
       uFadeMax: { value: fadeMaxDist },
+      uFadeInBand: { value: fadeInBand },
+      uFadeOutBand: { value: fadeOutBand },
     },
     side: THREE.FrontSide,
     vertexShader: /* glsl */ `
       varying vec3 vNormalW;
       varying vec3 vWorldPos;
       varying vec2 vUv;
+      varying vec3 vLocalPos;
       varying float vLocalY;
       varying float vCamDist;
+      varying vec3 vInstColor;
       void main() {
         vUv = uv;
+        vLocalPos = position;
         vLocalY = position.y;
+        #ifdef USE_INSTANCING_COLOR
+          vInstColor = instanceColor;
+        #else
+          vInstColor = vec3(1.0);
+        #endif
         vec4 worldPos = modelMatrix * instanceMatrix * vec4(position, 1.0);
         vWorldPos = worldPos.xyz;
         vCamDist = length(worldPos.xyz - cameraPosition);
@@ -4811,37 +6935,107 @@ function createTreeTrunkMaterial(
       }
     `,
     fragmentShader: /* glsl */ `
+      ${normalDefine}
+      ${woodTopDefine}
+      ${noMossDefine}
       uniform vec3 uSunDir;
       uniform sampler2D uBarkMap;
-      uniform vec3 uBarkTint;
+      uniform sampler2D uBarkNormalMap;
+      uniform vec3 uBarkRef;
+      uniform vec3 uCycleHemiSky;
       uniform float uFadeMin;
       uniform float uFadeMax;
+      uniform float uFadeInBand;
+      uniform float uFadeOutBand;
       varying vec3 vNormalW;
       varying vec3 vWorldPos;
       varying vec2 vUv;
+      varying vec3 vLocalPos;
       varying float vLocalY;
       varying float vCamDist;
+      varying vec3 vInstColor;
 
       ${SHARED_ANIME_GLSL}
 
       void main() {
-        float dIn = uFadeMin <= 0.0 ? 1.0 : smoothstep(uFadeMin - ${ (LOD_CROSSFADE_BAND * 0.5).toFixed(1) }, uFadeMin + ${ (LOD_CROSSFADE_BAND * 0.5).toFixed(1) }, vCamDist);
-        float dOut = 1.0 - smoothstep(uFadeMax - ${ (LOD_CROSSFADE_BAND * 0.5).toFixed(1) }, uFadeMax + ${ (LOD_CROSSFADE_BAND * 0.5).toFixed(1) }, vCamDist);
+        float dIn = uFadeMin <= 0.0 ? 1.0 : smoothstep(uFadeMin - uFadeInBand * 0.5, uFadeMin + uFadeInBand * 0.5, vCamDist);
+        float dOut = 1.0 - smoothstep(uFadeMax - uFadeOutBand * 0.5, uFadeMax + uFadeOutBand * 0.5, vCamDist);
         if (dIn < 0.01 || dOut < 0.01) discard;
         float bayer = bayer4x4Shared(gl_FragCoord.xy);
         if (dIn < 0.99 && bayer >= dIn) discard;
         if (dOut < 0.99 && bayer < 1.0 - dOut) discard;
 
-        vec3 barkLinear = pow(max(texture2D(uBarkMap, vUv * vec2(1.0, 1.35)).rgb, vec3(0.0)), vec3(2.2)) * uBarkTint;
-        vec3 n = normalize(vNormalW);
+        // UVs already scaled by real arc length & local circumference inside buildTaperedBranchTube
+        vec2 barkUv = vUv;
+        // barkMap uses THREE.SRGBColorSpace -> GPU already decodes sRGB to linear (NO double pow!)
+        vec3 barkLinear = texture2D(uBarkMap, barkUv).rgb;
+        #ifdef USE_INSTANCING_COLOR
+          vec3 ratio = vInstColor / max(uBarkRef, vec3(0.06));
+          barkLinear = clamp(barkLinear * mix(vec3(1.0), ratio, 0.88), vec3(0.0), vec3(1.08));
+        #endif
+
+        vec3 nBase = normalize(vNormalW);
+        #ifdef STUMP_WOOD_TOP
+          if (nBase.y > 0.78 && vLocalY > 0.88) {
+            float rad = length(vLocalPos.xz);
+            float warp = sin(atan(vLocalPos.z, vLocalPos.x) * 5.0 + rad * 4.0) * 0.018;
+            float ring = 0.5 + 0.5 * sin((rad + warp) * 56.0);
+            float ringBand = smoothstep(0.25, 0.85, ring);
+            // Warm cut-wood linear colors matching #A48460 / #7C5E3E
+            vec3 heart = vec3(0.21, 0.125, 0.055);
+            vec3 sap = vec3(0.41, 0.255, 0.13);
+            barkLinear = mix(heart, sap, ringBand * 0.82 + smoothstep(0.02, 0.40, rad) * 0.18);
+          }
+        #endif
+        #ifdef NO_NORMAL_MAP
+          // LOD1 cheap path: skip barkNormalTex sample & dFdx/dFdy cotangent math completely
+          vec3 n = nBase;
+        #else
+          // Screen-space cotangent normal mapping from barkNormalTex (real bark plate relief under side light!)
+          vec3 nMap = texture2D(uBarkNormalMap, barkUv).rgb * 2.0 - 1.0;
+          vec3 dPdx = dFdx(vWorldPos);
+          vec3 dPdy = dFdy(vWorldPos);
+          vec2 dUdx = dFdx(barkUv);
+          vec2 dUdy = dFdy(barkUv);
+          vec3 dp2perp = cross(dPdy, nBase);
+          vec3 dp1perp = cross(nBase, dPdx);
+          vec3 T = dp2perp * dUdx.x + dp1perp * dUdy.x;
+          vec3 B = dp2perp * dUdx.y + dp1perp * dUdy.y;
+          float invMax = inversesqrt(max(dot(T, T), dot(B, B)) + 1e-6);
+          float normalFade = 1.0 - smoothstep(42.0, 95.0, vCamDist);
+          vec3 n = normalize(nBase + (T * nMap.x + B * nMap.y) * invMax * (0.95 * normalFade));
+        #endif
+
+        vec3 sun = normalize(uSunDir);
         vec3 viewDir = normalize(vWorldPos - cameraPosition);
-        float ndl = smoothstep(0.02, 0.28, dot(n, normalize(uSunDir)));
-        float rootAo = smoothstep(-0.25, 0.95, vLocalY);
-        float crownAo = 1.0 - smoothstep(3.0, 5.2, vLocalY) * 0.36;
-        vec3 litBark = barkLinear * 1.32 * mix(uCycleKeyCol, vec3(1.0), 0.48);
-        vec3 shadeBark = barkLinear * mix(vec3(0.22, 0.26, 0.34), uCycleShadowTint * 0.68, 0.58);
-        vec3 col = mix(shadeBark, litBark, ndl) * mix(0.58, 1.0, rootAo) * crownAo * mix(0.56, 1.06, clamp(uCycleLightScale, 0.0, 1.0));
-        col = applyAerialPerspective(col, vWorldPos, viewDir, uSunDir);
+
+        #ifndef NO_ROOT_MOSS
+          // Soft mossy blend on low roots & upturned root shoulders where localY < 0.9 u
+          float mossNoise = fract(sin(dot(floor(vWorldPos.xz * 1.8) + vLocalY * 0.7, vec2(12.9898, 78.233))) * 43758.5453);
+          float rootMossHeight = 1.0 - smoothstep(0.05, 0.92, vLocalY);
+          float rootMossAmt = rootMossHeight * (0.28 + 0.34 * max(nBase.y, 0.0)) * (0.65 + mossNoise * 0.35);
+          vec3 mossCol = vec3(0.09, 0.19, 0.06);
+          barkLinear = mix(barkLinear, mossCol, clamp(rootMossAmt * 0.52, 0.0, 0.42));
+        #endif
+
+        // Soft Half-Lambert lighting so trunks always show carved bark relief & round volume
+        float ndl = clamp((dot(n, sun) + 0.42) / 1.42, 0.0, 1.0);
+        float dayPop = smoothstep(-0.04, 0.28, uCycleSunY);
+        float rootAo = smoothstep(-0.28, 0.72, vLocalY);
+        float baseGroundAo = smoothstep(-0.05, 0.35, vLocalY);
+        float crownAo = 1.0 - smoothstep(3.2, 6.2, vLocalY) * 0.24;
+
+        vec3 litBark = barkLinear * 1.18 * mix(uCycleKeyCol, vec3(1.0), 0.42);
+        vec3 shadowFill = max(uCycleHemiSky * 0.60, uCycleShadowTint * 0.80);
+        vec3 shadeMul = max(shadowFill, vec3(mix(0.24, 0.32, dayPop)));
+        vec3 shadeBark = barkLinear * mix(shadeMul, vec3(0.30, 0.36, 0.48), uCycleMoonFactor * 0.45);
+
+        float rim = pow(1.0 - max(dot(n, -viewDir), 0.0), 2.8);
+        vec3 col = mix(shadeBark, litBark, ndl);
+        col += barkLinear * mix(uCycleHemiSky, uCycleKeyCol, 0.32) * rim * mix(0.18, 0.26, uCycleMoonFactor);
+        col *= mix(0.62, 1.0, rootAo) * mix(0.80, 1.0, baseGroundAo) * crownAo * mix(0.66, 1.04, clamp(uCycleLightScale, 0.0, 1.0));
+
+        col = applyAerialPerspective(col, vWorldPos, viewDir, sun);
         col = applyAnimeColorGrade(col);
         gl_FragColor = vec4(col, 1.0);
         #include <tonemapping_fragment>
@@ -5237,6 +7431,62 @@ function buildCairnGeo(): THREE.BufferGeometry {
   return mergeGeos(parts);
 }
 
+/** Rustic curved aged-wood roadside lantern post (bottom sunk to anchor cleanly on slopes). */
+function buildRoadLanternPostGeo(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const base = new THREE.CylinderGeometry(0.14, 0.19, 0.55, 7);
+  base.translate(0, 0.12, 0);
+  parts.push(base);
+
+  // Main gently leaning post
+  const lower = new THREE.CylinderGeometry(0.085, 0.115, 2.05, 7);
+  lower.rotateZ(-0.04);
+  lower.translate(0.03, 1.32, 0);
+  parts.push(lower);
+
+  const upper = new THREE.CylinderGeometry(0.068, 0.085, 1.35, 7);
+  upper.rotateZ(-0.18);
+  upper.translate(0.19, 2.88, 0);
+  parts.push(upper);
+
+  // Short curved overhang arm + tiny brace
+  const arm = new THREE.BoxGeometry(0.95, 0.10, 0.09);
+  arm.rotateZ(-0.06);
+  arm.translate(0.72, 3.38, 0);
+  parts.push(arm);
+
+  const brace = new THREE.BoxGeometry(0.62, 0.07, 0.07);
+  brace.rotateZ(0.68);
+  brace.translate(0.45, 3.12, 0);
+  parts.push(brace);
+
+  // Hanging wire + tiny wooden roof cap over lantern lamp
+  const chain = new THREE.CylinderGeometry(0.018, 0.018, 0.30, 5);
+  chain.translate(1.06, 3.20, 0);
+  parts.push(chain);
+
+  const cap = new THREE.ConeGeometry(0.24, 0.16, 4);
+  cap.rotateY(Math.PI * 0.25);
+  cap.translate(1.06, 3.04, 0);
+  parts.push(cap);
+
+  return mergeGeos(parts);
+}
+
+/** Tiny hanging lamp glass core (offset to match buildRoadLanternPostGeo overhang tip). */
+function buildRoadLanternGlassGeo(): THREE.BufferGeometry {
+  const glass = new THREE.BoxGeometry(0.22, 0.30, 0.22);
+  glass.translate(1.06, 2.84, 0);
+  return glass;
+}
+
+/** Soft low-poly additive glow halo shell around hanging lamp (ZERO PointLight!). */
+function buildRoadLanternHaloGeo(): THREE.BufferGeometry {
+  const halo = new THREE.OctahedronGeometry(0.78, 1);
+  halo.translate(1.06, 2.84, 0);
+  return halo;
+}
+
 // ============================================================================
 // ZERO-GC EXACT LOCAL-SPACE TRIANGLE ROCK COLLIDERS + 2D SPATIAL HASH GRID
 // (Covers rockMeshes0/1, cliffWall, meadowCurb, diagonalSlab, meadowBoulder, cairn)
@@ -5454,9 +7704,12 @@ interface TreeEntry {
   scaleY: number;
   rotY: number;
   radius: number;
-  kind: 0 | 1; // 0 = broadleaf lush, 1 = gnarled mountain/coastal pine
+  kind: 0 | 1; // 0 = temperate broadleaf/biome slot, 1 = legacy alpine pine slot
+  species: TreeSpeciesId;
   tintHex: number;
+  trunkTintHex: number;
   isHero?: boolean;
+  lodTier?: 0 | 1 | 2 | 3;
 }
 
 interface RockEntry {
@@ -5487,39 +7740,172 @@ interface SpatialSector {
   shrubs: ShrubEntry[];
 }
 
-function pickGroupedTreeTintHex(x: number, z: number, kind: 0 | 1, isHero: boolean): number {
-  if (isHero) return 0x49a844; // Iconic Windrise lush meadow-emerald crown
+const BARK_CHESTNUT_HEX = 0x9e7856;
+const BARK_CINNAMON_HEX = 0x8e5e43;
+const BARK_BIRCH_HEX = 0xeceae2;
+const BARK_PALM_HEX = 0x9e8d76;
+const BARK_DEAD_HEX = 0x6e6359;
+const BARK_STUMP_HEX = 0x7a634d;
 
-  // 4 golden-amber valley & river accent clusters (~8% of all trees)
-  const goldenSpots: [number, number, number][] = [
-    [680, -280, 132],
-    [-120, -200, 124],
-    [280, -360, 120],
-    [440, -40, 116],
-  ];
-  const n1 = Math.sin(x * 0.017 + z * 0.013) * 0.5 + Math.cos(x * 0.011 - z * 0.019) * 0.5;
+/** Deterministic ±7% brightness and subtle per-channel hue jitter (zero Math.random()). */
+function jitterTreeHex(baseHex: number, seedA: number, seedB: number): number {
+  const r0 = (baseHex >> 16) & 255;
+  const g0 = (baseHex >> 8) & 255;
+  const b0 = baseHex & 255;
+  const lumJ = 1.0 + (hash2d(seedA * 1.7 + 13.1, seedB * 1.3 - 5.9) * 2.0 - 1.0) * 0.07;
+  const warmJ = (hash2d(seedA * 0.9 - 21.7, seedB * 1.9 + 9.3) * 2.0 - 1.0) * 0.045;
+  const r = clamp(Math.round(r0 * (lumJ + warmJ)), 0, 255);
+  const g = clamp(Math.round(g0 * lumJ), 0, 255);
+  const b = clamp(Math.round(b0 * (lumJ - warmJ)), 0, 255);
+  return (r << 16) | (g << 8) | b;
+}
+
+function pickGroupedTreeStyle(
+  x: number,
+  y: number,
+  z: number,
+  kind: 0 | 1,
+  isHero: boolean,
+  speciesHint?: TreeSpeciesId,
+): { species: TreeSpeciesId; tintHex: number; trunkTintHex: number } {
+  const activeBiome = ISLAND_TREE_BIOMES[ACTIVE_ISLAND_BIOME];
+  const jitter = (hex: number) => jitterTreeHex(hex, x, z);
   const n2 = hash2d(x * 0.13 + 7.1, z * 0.11 - 3.7);
+  const n3 = hash2d(x * 0.07 - 11.3, z * 0.09 + 5.4);
+  const uRoll = hash2d(x * 0.097 + z * 0.063 + 17.3, z * 0.089 - x * 0.053 - 9.1);
 
-  if (kind === 0) {
-    for (let i = 0; i < goldenSpots.length; i++) {
-      const [gx, gz, gr] = goldenSpots[i];
-      const d = Math.hypot(x - gx, z - gz);
-      if (d < gr * (0.76 + n2 * 0.34)) {
-        return n2 > 0.45 ? 0xe5b832 : 0xf0cb46;
-      }
-    }
-    // Broadleaf organic patch palette: deep emerald / vibrant meadow / warm sunlit lime
-    const patch = n1 * 0.72 + (n2 - 0.5) * 0.48;
-    if (patch < -0.34) return n2 > 0.5 ? 0x226f4a : 0x2b7e4f;
-    if (patch < 0.10) return n2 > 0.48 ? 0x49a844 : 0x55b848;
-    return 0x7ac740;
+  if (isHero) {
+    return { species: 'oak', tintHex: 0x267d47, trunkTintHex: BARK_CHESTNUT_HEX };
   }
 
-  // Conifer / Pine organic grouping: cool bluish pine + deep emerald + occasional sunlit meadow
-  const pinePatch = n1 * 0.65 + (n2 - 0.5) * 0.55;
-  if (pinePatch < -0.22) return n2 > 0.5 ? 0x245f57 : 0x2d6f5a;
-  if (pinePatch < 0.28) return n2 > 0.5 ? 0x226f4a : 0x2b7e4f;
-  return 0x49a844;
+  // Honor explicit terrain-pass biome hints (coastal beach palms, Gray Terminal dead trees & stumps)
+  if (speciesHint === 'palm' && activeBiome.weights.palm > 0) {
+    return {
+      species: 'palm',
+      tintHex: jitter(n2 < 0.55 ? 0x3d9e42 : 0x5cb342),
+      trunkTintHex: jitter(BARK_PALM_HEX),
+    };
+  }
+  if (speciesHint === 'deadTree' && activeBiome.weights.deadTree > 0) {
+    return {
+      species: 'deadTree',
+      tintHex: BARK_DEAD_HEX,
+      trunkTintHex: jitter(BARK_DEAD_HEX),
+    };
+  }
+  if (speciesHint === 'stump' && activeBiome.weights.stump > 0) {
+    return {
+      species: 'stump',
+      tintHex: BARK_STUMP_HEX,
+      trunkTintHex: jitter(BARK_STUMP_HEX),
+    };
+  }
+
+  // Alpine pines ONLY when explicitly enabled in active biome (0 in Isla Dawn!)
+  if (activeBiome.weights.pine > 0 && kind === 1) {
+    const pHex = uRoll < 0.45 ? 0x1e6352 : uRoll < 0.72 ? 0x2d7c49 : uRoll < 0.90 ? 0x629d32 : 0xcc9f2d;
+    return {
+      species: 'pine',
+      tintHex: jitter(pHex),
+      trunkTintHex: BARK_CINNAMON_HEX,
+    };
+  }
+
+  const mask = getDawnTerrainMask(x, z);
+  const riverClr = mask.riverDist - mask.riverHalfWidth;
+  const nearRiver = riverClr < 46;
+  const nearGoaEdge = Math.hypot(x - DAWN_ZONE_ANCHORS.goaRoyalPeak.x, z - DAWN_ZONE_ANCHORS.goaRoyalPeak.z) < 275;
+  const isHillOrRidge = y > 28;
+  const isWarmAccent = (Math.sin(x * 0.015 - z * 0.017) * 0.5 + 0.5) > 0.86;
+
+  // River bends & scenic clearings: wide shade weeping/umbrella trees + luminous lime-yellow & golden birch groves
+  if (nearRiver) {
+    if (uRoll < 0.28 && activeBiome.weights.birch > 0) {
+      return {
+        species: 'birch',
+        tintHex: jitter(n2 < 0.42 ? 0xb8db36 : n2 < 0.78 ? 0xcee642 : 0xefc432),
+        trunkTintHex: BARK_BIRCH_HEX,
+      };
+    }
+    if (uRoll < 0.50 && activeBiome.weights.weepingOrUmbrella > 0) {
+      return {
+        species: 'weepingOrUmbrella',
+        tintHex: jitter(n2 < 0.55 ? 0x35964e : 0x68b645),
+        trunkTintHex: BARK_CHESTNUT_HEX,
+      };
+    }
+  }
+
+  // Goa edges & high cool-slate slopes: bright lime-yellow & golden birch groves
+  if (nearGoaEdge && uRoll < 0.38 && activeBiome.weights.birch > 0) {
+    return {
+      species: 'birch',
+      tintHex: jitter(n2 < 0.44 ? 0xb8db36 : n2 < 0.78 ? 0xcee642 : 0xefc432),
+      trunkTintHex: BARK_BIRCH_HEX,
+    };
+  }
+
+  // Hills, upper slopes & ridge crests: tall ovoid/soft-pyramidal trees replacing alpine pine silhouette
+  if (isHillOrRidge) {
+    if (uRoll < 0.22 && activeBiome.weights.tallOval > 0) {
+      return {
+        species: 'tallOval',
+        tintHex: jitter(n2 < 0.40 ? 0x3b8a49 : n2 < 0.74 ? 0x5aa33c : 0x7fa638),
+        trunkTintHex: BARK_CHESTNUT_HEX,
+      };
+    }
+    if (uRoll < 0.30 && activeBiome.weights.birch > 0) {
+      return {
+        species: 'birch',
+        tintHex: jitter(n2 < 0.50 ? 0xb8db36 : n2 < 0.80 ? 0xcee642 : 0xefc432),
+        trunkTintHex: BARK_BIRCH_HEX,
+      };
+    }
+  }
+
+  // Meadows, valleys & Mt. Corvo lower forest: coherent East Blue temperate mix
+  if (uRoll < 0.56) {
+    // Oak core (~35–42% total) with small ~8% warm amber/crimson maple pockets
+    if (isWarmAccent && n3 > 0.55) {
+      return {
+        species: 'oak',
+        tintHex: jitter(n2 < 0.60 ? 0xdf9b30 : 0xc9553b),
+        trunkTintHex: BARK_CHESTNUT_HEX,
+      };
+    }
+    const oHex = n2 < 0.34 ? 0x267d47 : n2 < 0.74 ? 0x3fa441 : 0x74bf3a;
+    return {
+      species: 'oak',
+      tintHex: jitter(oHex),
+      trunkTintHex: BARK_CHESTNUT_HEX,
+    };
+  }
+  if (uRoll < 0.76 && activeBiome.weights.tallOval > 0) {
+    return {
+      species: 'tallOval',
+      tintHex: jitter(n2 < 0.42 ? 0x3b8a49 : n2 < 0.78 ? 0x5aa33c : 0x7fa638),
+      trunkTintHex: BARK_CHESTNUT_HEX,
+    };
+  }
+  if (uRoll < 0.91 && activeBiome.weights.birch > 0) {
+    return {
+      species: 'birch',
+      tintHex: jitter(n2 < 0.46 ? 0xb8db36 : n2 < 0.80 ? 0xcee642 : 0xefc432),
+      trunkTintHex: BARK_BIRCH_HEX,
+    };
+  }
+  if (activeBiome.weights.weepingOrUmbrella > 0 && n3 < 0.60) {
+    return {
+      species: 'weepingOrUmbrella',
+      tintHex: jitter(n2 < 0.54 ? 0x35964e : 0x68b645),
+      trunkTintHex: BARK_CHESTNUT_HEX,
+    };
+  }
+  return {
+    species: 'oak',
+    tintHex: jitter(n2 < 0.48 ? 0x3fa441 : 0x74bf3a),
+    trunkTintHex: BARK_CHESTNUT_HEX,
+  };
 }
 
 function buildSpatialPropCatalog(): {
@@ -5590,6 +7976,7 @@ function buildSpatialPropCatalog(): {
       }
     }
 
+    const style = pickGroupedTreeStyle(tx, ty, tz, tp.kind, Boolean(tp.isHero), tp.speciesHint);
     const entry: TreeEntry = {
       x: tx,
       y: ty,
@@ -5600,7 +7987,9 @@ function buildSpatialPropCatalog(): {
       rotY: tp.rotY,
       radius: tp.radius,
       kind: tp.kind,
-      tintHex: pickGroupedTreeTintHex(tx, tz, tp.kind, Boolean(tp.isHero)),
+      species: style.species,
+      tintHex: style.tintHex,
+      trunkTintHex: style.trunkTintHex,
       isHero: tp.isHero,
     };
     // Keep hero trees inside sec.trees so exact trunk collision continues seamlessly
@@ -5745,15 +8134,15 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
   // Shared dynamic weather state (autonomous cloud cycle; ready for future rain/storm hooks)
   const weatherRef = useRef({
     autoClouds: true,
-    cloudCoverage: 0.55,
-    highCloudCoverage: 0.48,
+    cloudCoverage: 0.52,
+    highCloudCoverage: 0.34,
     cloudMorph: 0.2,
     overrideCoverage: null as number | null,
     overcastFactor: 0.0,
     stormDarkness: 0.0,
     // Internal smooth transition trackers (zero allocations, zero setState)
-    targetCloudCoverage: 0.55,
-    targetHighCloudCoverage: 0.48,
+    targetCloudCoverage: 0.52,
+    targetHighCloudCoverage: 0.34,
     nextChangeSec: 52.0,
     morphPhase: 0.2,
     offsetAx: 0.0,
@@ -6293,173 +8682,446 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     scene.add(riverMesh);
     disposables.push(riverGeo, riverMat);
 
-    // 8) Bake 3 CPU painted foliage/bark atlases ONCE at init (mipmaps + anisotropy + RGB bleed!)
+    // 8) Bake foliage/bark atlases ONCE at init — SKIP any species with weight === 0 in ACTIVE_ISLAND_BIOME!
+    const activeTreeBiome = ISLAND_TREE_BIOMES[ACTIVE_ISLAND_BIOME];
+    const pineEnabled = activeTreeBiome.weights.pine > 0;
+    const palmEnabled = activeTreeBiome.weights.palm > 0;
+    const tallOvalEnabled = activeTreeBiome.weights.tallOval > 0;
+    const birchEnabled = activeTreeBiome.weights.birch > 0;
+    const umbrellaEnabled = activeTreeBiome.weights.weepingOrUmbrella > 0;
+    const deadTreeEnabled = activeTreeBiome.weights.deadTree > 0;
+    const stumpEnabled = activeTreeBiome.weights.stump > 0;
+
     const leafClusterTex = buildLeafClusterTexture(renderer);
-    const pineFrondTex = buildPineFrondTexture(renderer);
-    const barkTex = buildBarkTexture(renderer);
+    const { barkTex, barkNormalTex } = buildBarkTextures(renderer);
+    const birchBarkTex = birchEnabled ? buildBirchBarkTexture(renderer) : null;
+    const bambooBarkTex = buildBambooBarkTexture(renderer);
+    const bambooLeafTex = buildBambooLeafTexture(renderer);
+    const palmFrondTex = palmEnabled ? buildPalmFrondTexture(renderer) : null;
+    const pineFrondTex = pineEnabled ? buildPineFrondTexture(renderer) : null;
 
     const broadTrunk0 = buildBroadleafTrunkGeo(0);
     const broadCanopy0 = buildBroadleafCanopyGeo(0);
     const broadTrunk1 = buildBroadleafTrunkGeo(1);
     const broadCanopy1 = buildBroadleafCanopyGeo(1);
 
-    const pineTrunk0 = buildPineTrunkGeo(0);
-    const pineCanopy0 = buildPineCanopyGeo(0);
-    const pineTrunk1 = buildPineTrunkGeo(1);
-    const pineCanopy1 = buildPineCanopyGeo(1);
+    const tallOvalTrunk0 = tallOvalEnabled ? buildTallOvalTrunkGeo(0) : null;
+    const tallOvalCanopy0 = tallOvalEnabled ? buildTallOvalCanopyGeo(0) : null;
+    const tallOvalTrunk1 = tallOvalEnabled ? buildTallOvalTrunkGeo(1) : null;
+    const tallOvalCanopy1 = tallOvalEnabled ? buildTallOvalCanopyGeo(1) : null;
+
+    const pineTrunk0 = pineEnabled ? buildPineTrunkGeo(0) : null;
+    const pineCanopy0 = pineEnabled ? buildPineCanopyGeo(0) : null;
+    const pineTrunk1 = pineEnabled ? buildPineTrunkGeo(1) : null;
+    const pineCanopy1 = pineEnabled ? buildPineCanopyGeo(1) : null;
+
+    const birchTrunk0 = birchEnabled ? buildBirchTrunkGeo(0) : null;
+    const birchCanopy0 = birchEnabled ? buildBirchCanopyGeo(0) : null;
+    const birchTrunk1 = birchEnabled ? buildBirchTrunkGeo(1) : null;
+    const birchCanopy1 = birchEnabled ? buildBirchCanopyGeo(1) : null;
+
+    const umbrellaTrunk0 = umbrellaEnabled ? buildUmbrellaTrunkGeo(0) : null;
+    const umbrellaCanopy0 = umbrellaEnabled ? buildUmbrellaCanopyGeo(0) : null;
+    const umbrellaTrunk1 = umbrellaEnabled ? buildUmbrellaTrunkGeo(1) : null;
+    const umbrellaCanopy1 = umbrellaEnabled ? buildUmbrellaCanopyGeo(1) : null;
+
+    const palmTrunk0 = palmEnabled ? buildPalmTrunkGeo(0) : null;
+    const palmCanopy0 = palmEnabled ? buildPalmCanopyGeo(0) : null;
+    const palmTrunk1 = palmEnabled ? buildPalmTrunkGeo(1) : null;
+    const palmCanopy1 = palmEnabled ? buildPalmCanopyGeo(1) : null;
+
+    const deadTreeTrunk0 = deadTreeEnabled ? buildDeadTreeTrunkGeo(0) : null;
+    const deadTreeTrunk1 = deadTreeEnabled ? buildDeadTreeTrunkGeo(1) : null;
+
+    const stumpGeo0 = stumpEnabled ? buildStumpGeo(0) : null;
+    const stumpGeo1 = stumpEnabled ? buildStumpGeo(1) : null;
 
     const heroTrunkGeo = buildHeroBroadleafTrunkGeo();
     const heroCanopyGeo = buildHeroBroadleafCanopyGeo();
 
-    // Sync LOD 2 Hemi-Octahedral Impostor atlases with alphaTest cutout foliage cards!
+    // Sync LOD 2 Hemi-Octahedral Impostor atlases strictly for active biome species (pine skipped in Dawn!)
     const impostorRes = isMobile ? 1024 : 1536;
+    const secondaryImpostorRes = isMobile ? 768 : 1024;
     const broadAtlas = bakeHemiOctahedralImpostor(
       renderer,
       [
-        { geometry: broadTrunk0, albedoHex: 0xc2b8b0, shadeBottom: 0.62, map: barkTex },
+        { geometry: broadTrunk0, albedoHex: BARK_CHESTNUT_HEX, shadeBottom: 0.68, map: barkTex, isSrgb: true },
         {
           geometry: broadCanopy0,
-          albedoHex: 0x6cb85c,
+          albedoHex: 0x5ec258,
           shadeBottom: 0.56,
           map: leafClusterTex,
-          alphaTest: 0.44,
+          isSrgb: true,
+          alphaTest: 0.40,
           doubleSide: true,
           useCrownAo: true,
         },
       ],
-      { gridSize: 6, atlasRes: impostorRes },
+      { gridSize: 6, atlasRes: impostorRes, clearHex: 0x2e643a },
     );
-    const pineAtlas = bakeHemiOctahedralImpostor(
-      renderer,
-      [
-        { geometry: pineTrunk0, albedoHex: 0xbab0a8, shadeBottom: 0.60, map: barkTex },
-        {
-          geometry: pineCanopy0,
-          albedoHex: 0x4ea064,
-          shadeBottom: 0.54,
-          map: pineFrondTex,
-          alphaTest: 0.44,
-          doubleSide: true,
-          useCrownAo: true,
-        },
-      ],
-      { gridSize: 6, atlasRes: impostorRes },
-    );
-    disposables.push(leafClusterTex, pineFrondTex, barkTex, broadAtlas, pineAtlas);
+    const tallOvalAtlas = tallOvalTrunk0 && tallOvalCanopy0
+      ? bakeHemiOctahedralImpostor(
+          renderer,
+          [
+            { geometry: tallOvalTrunk0, albedoHex: BARK_CHESTNUT_HEX, shadeBottom: 0.68, map: barkTex, isSrgb: true },
+            {
+              geometry: tallOvalCanopy0,
+              albedoHex: 0x5aa33c,
+              shadeBottom: 0.56,
+              map: leafClusterTex,
+              isSrgb: true,
+              alphaTest: 0.40,
+              doubleSide: true,
+              useCrownAo: true,
+            },
+          ],
+          { gridSize: 6, atlasRes: secondaryImpostorRes, clearHex: 0x2e643a },
+        )
+      : null;
+    const pineAtlas = pineEnabled && pineTrunk0 && pineCanopy0 && pineFrondTex
+      ? bakeHemiOctahedralImpostor(
+          renderer,
+          [
+            { geometry: pineTrunk0, albedoHex: BARK_CINNAMON_HEX, shadeBottom: 0.68, map: barkTex, isSrgb: true },
+            {
+              geometry: pineCanopy0,
+              albedoHex: 0x459f68,
+              shadeBottom: 0.56,
+              map: pineFrondTex,
+              isSrgb: true,
+              alphaTest: 0.34,
+              doubleSide: true,
+              useCrownAo: true,
+            },
+          ],
+          { gridSize: 6, atlasRes: impostorRes, clearHex: 0x1a483c },
+        )
+      : null;
+    const birchAtlas = birchTrunk0 && birchCanopy0 && birchBarkTex
+      ? bakeHemiOctahedralImpostor(
+          renderer,
+          [
+            { geometry: birchTrunk0, albedoHex: 0xffffff, shadeBottom: 0.78, map: birchBarkTex, isSrgb: true },
+            {
+              geometry: birchCanopy0,
+              albedoHex: 0xb8db36,
+              shadeBottom: 0.62,
+              map: leafClusterTex,
+              isSrgb: true,
+              alphaTest: 0.40,
+              doubleSide: true,
+              useCrownAo: true,
+            },
+          ],
+          { gridSize: 6, atlasRes: secondaryImpostorRes, clearHex: 0x5c7d2c },
+        )
+      : null;
+    const umbrellaAtlas = umbrellaTrunk0 && umbrellaCanopy0
+      ? bakeHemiOctahedralImpostor(
+          renderer,
+          [
+            { geometry: umbrellaTrunk0, albedoHex: BARK_CHESTNUT_HEX, shadeBottom: 0.68, map: barkTex, isSrgb: true },
+            {
+              geometry: umbrellaCanopy0,
+              albedoHex: 0x60c25a,
+              shadeBottom: 0.56,
+              map: leafClusterTex,
+              isSrgb: true,
+              alphaTest: 0.40,
+              doubleSide: true,
+              useCrownAo: true,
+            },
+          ],
+          { gridSize: 6, atlasRes: secondaryImpostorRes, clearHex: 0x2e643a },
+        )
+      : null;
+    const palmAtlas = palmTrunk0 && palmCanopy0 && palmFrondTex
+      ? bakeHemiOctahedralImpostor(
+          renderer,
+          [
+            { geometry: palmTrunk0, albedoHex: BARK_PALM_HEX, shadeBottom: 0.70, map: barkTex, isSrgb: true },
+            {
+              geometry: palmCanopy0,
+              albedoHex: 0x4dae42,
+              shadeBottom: 0.56,
+              map: palmFrondTex,
+              isSrgb: true,
+              alphaTest: 0.34,
+              doubleSide: true,
+              useCrownAo: true,
+            },
+          ],
+          { gridSize: 6, atlasRes: secondaryImpostorRes, clearHex: 0x2f6838 },
+        )
+      : null;
+    const deadTreeAtlas = deadTreeTrunk0
+      ? bakeHemiOctahedralImpostor(
+          renderer,
+          [
+            { geometry: deadTreeTrunk0, albedoHex: BARK_DEAD_HEX, shadeBottom: 0.66, map: barkTex, isSrgb: true },
+          ],
+          { gridSize: 6, atlasRes: isMobile ? 512 : 768, clearHex: 0x4a433d },
+        )
+      : null;
+
+    disposables.push(leafClusterTex, barkTex, barkNormalTex, bambooBarkTex, bambooLeafTex, broadAtlas);
+    if (birchBarkTex) disposables.push(birchBarkTex);
+    if (palmFrondTex) disposables.push(palmFrondTex);
+    if (pineFrondTex) disposables.push(pineFrondTex);
+    if (tallOvalAtlas) disposables.push(tallOvalAtlas);
+    if (pineAtlas) disposables.push(pineAtlas);
+    if (birchAtlas) disposables.push(birchAtlas);
+    if (umbrellaAtlas) disposables.push(umbrellaAtlas);
+    if (palmAtlas) disposables.push(palmAtlas);
+    if (deadTreeAtlas) disposables.push(deadTreeAtlas);
+
+    // Device-adaptive LOD 0/1/2 thresholds & wind distance cutoff with hysteresis
+    const isLowTierTreeLod = isMobile || maxDpr <= 1.5;
+    const treeLod0Reenter = isLowTierTreeLod ? 43.0 : 72.0;
+    const treeLod0Dist = isLowTierTreeLod ? 50.0 : 80.0;
+    const treeLod1Reenter = isLowTierTreeLod ? 106.0 : 165.0;
+    const treeLod1Dist = isLowTierTreeLod ? 115.0 : 175.0;
+    const treeLod0Mid = (treeLod0Reenter + treeLod0Dist) * 0.5;
+    const treeLod0Band = treeLod0Dist - treeLod0Reenter;
+    const treeLod1Mid = (treeLod1Reenter + treeLod1Dist) * 0.5;
+    const treeLod1Band = treeLod1Dist - treeLod1Reenter;
+    const treeWindFadeStart = isLowTierTreeLod ? 32.0 : 58.0;
+    const treeWindFadeEnd = isLowTierTreeLod ? 48.0 : 78.0;
 
     const impostorQuadGeo = new THREE.PlaneGeometry(2, 2);
-    const broadImpostorMat = createHemiOctImpostorMaterial({
-      atlas: broadAtlas,
-      sunDir: SUN_DIR,
-      sharedAnimeGlsl: SHARED_ANIME_GLSL,
-      fadeStart: TREE_LOD1_DIST,
-      fadeBand: LOD_CROSSFADE_BAND,
-      maxDist: TREE_LOD2_DIST,
-      shadowTintHex: 0x4e8dc2,
-      outerShadowHex: 0x3f78a8,
-    });
-    const pineImpostorMat = createHemiOctImpostorMaterial({
-      atlas: pineAtlas,
-      sunDir: SUN_DIR,
-      sharedAnimeGlsl: SHARED_ANIME_GLSL,
-      fadeStart: TREE_LOD1_DIST,
-      fadeBand: LOD_CROSSFADE_BAND,
-      maxDist: TREE_LOD2_DIST,
-      shadowTintHex: 0x4e8dc2,
-      outerShadowHex: 0x3f78a8,
-    });
+    const makeImpMat = (atlas: ReturnType<typeof bakeHemiOctahedralImpostor>, alphaTest = 0.40, mipBoost = 0.16, isConifer = false) =>
+      createHemiOctImpostorMaterial({
+        atlas,
+        sunDir: SUN_DIR,
+        sharedAnimeGlsl: SHARED_ANIME_GLSL,
+        fadeStart: treeLod1Mid,
+        fadeBand: treeLod1Band,
+        maxDist: TREE_LOD2_DIST,
+        shadowTintHex: 0x457cae,
+        outerShadowHex: 0x356996,
+        alphaTest,
+        mipBoost,
+        isConifer,
+      });
 
-    const trunkMat0 = createTreeTrunkMaterial(SUN_DIR, barkTex, TREE_LOD0_DIST, 0);
-    const trunkMat1 = createTreeTrunkMaterial(SUN_DIR, barkTex, TREE_LOD1_DIST, TREE_LOD0_DIST);
-    const heroTrunkMat = createTreeTrunkMaterial(SUN_DIR, barkTex, 1800, 0);
+    const broadImpostorMat = makeImpMat(broadAtlas);
+    const tallOvalImpostorMat = tallOvalAtlas ? makeImpMat(tallOvalAtlas) : null;
+    const pineImpostorMat = pineAtlas ? makeImpMat(pineAtlas, 0.34, 0.26, true) : null;
+    const birchImpostorMat = birchAtlas ? makeImpMat(birchAtlas) : null;
+    const umbrellaImpostorMat = umbrellaAtlas ? makeImpMat(umbrellaAtlas) : null;
+    const palmImpostorMat = palmAtlas ? makeImpMat(palmAtlas, 0.34, 0.20) : null;
+    const deadTreeImpostorMat = deadTreeAtlas ? makeImpMat(deadTreeAtlas, 0.30, 0.22) : null;
 
-    const broadCanopyMat0 = createTreeCanopyMaterial(SUN_DIR, leafClusterTex, 0x164a3b, 0x3ea240, 0x92df4b, TREE_LOD0_DIST, 0);
-    const broadCanopyMat1 = createTreeCanopyMaterial(SUN_DIR, leafClusterTex, 0x164a3b, 0x3ea240, 0x92df4b, TREE_LOD1_DIST, TREE_LOD0_DIST);
-    const heroCanopyMat = createTreeCanopyMaterial(SUN_DIR, leafClusterTex, 0x164a3b, 0x44aa44, 0x9ee654, 1800, 0);
-    const pineCanopyMat0 = createTreeCanopyMaterial(SUN_DIR, pineFrondTex, 0x113a36, 0x266c4c, 0x5eaf57, TREE_LOD0_DIST, 0);
-    const pineCanopyMat1 = createTreeCanopyMaterial(SUN_DIR, pineFrondTex, 0x113a36, 0x266c4c, 0x5eaf57, TREE_LOD1_DIST, TREE_LOD0_DIST);
+    const trunkMat0 = createTreeTrunkMaterial(SUN_DIR, barkTex, barkNormalTex, treeLod0Mid, 0, true, 0, treeLod0Band);
+    const trunkMat1 = createTreeTrunkMaterial(SUN_DIR, barkTex, barkNormalTex, treeLod1Mid, treeLod0Mid, false, treeLod0Band, treeLod1Band);
+    const birchTrunkMat0 = birchBarkTex
+      ? createTreeTrunkMaterial(SUN_DIR, birchBarkTex, barkNormalTex, treeLod0Mid, 0, true, 0, treeLod0Band, false, BARK_BIRCH_HEX, true)
+      : null;
+    const birchTrunkMat1 = birchBarkTex
+      ? createTreeTrunkMaterial(SUN_DIR, birchBarkTex, barkNormalTex, treeLod1Mid, treeLod0Mid, false, treeLod0Band, treeLod1Band, false, BARK_BIRCH_HEX, true)
+      : null;
+    const heroTrunkMat = createTreeTrunkMaterial(SUN_DIR, barkTex, barkNormalTex, 1800, 0, true, 0, LOD_CROSSFADE_BAND, false, 0x9b826d);
+    const stumpMat0 = stumpEnabled ? createTreeTrunkMaterial(SUN_DIR, barkTex, barkNormalTex, treeLod0Mid, 0, true, 0, treeLod0Band, true) : null;
+    const stumpMat1 = stumpEnabled ? createTreeTrunkMaterial(SUN_DIR, barkTex, barkNormalTex, treeLod1Mid, treeLod0Mid, false, treeLod0Band, treeLod1Band, true) : null;
+    const bambooCulmMat0 = createTreeTrunkMaterial(SUN_DIR, bambooBarkTex, barkNormalTex, treeLod0Mid + 12, 0, false, 0, treeLod0Band, false, 0xffffff, true);
+    const bambooCulmMat1 = createTreeTrunkMaterial(SUN_DIR, bambooBarkTex, barkNormalTex, 260, treeLod0Mid + 12, false, treeLod0Band, 28, false, 0xffffff, true);
 
-    // Real leaf-shaped dappled shadow maps (RGBADepthPacking + alphaTest cutout)
+    const broadCanopyMat0 = createTreeCanopyMaterial(SUN_DIR, leafClusterTex, 0x1e5c42, 0x3fa349, 0x82cf4c, treeLod0Mid, 0, 0.40, 0.24, true, treeWindFadeStart, treeWindFadeEnd, 0, treeLod0Band);
+    const broadCanopyMat1 = createTreeCanopyMaterial(SUN_DIR, leafClusterTex, 0x1e5c42, 0x3fa349, 0x82cf4c, treeLod1Mid, treeLod0Mid, 0.40, 0.30, false, treeWindFadeStart, treeWindFadeEnd, treeLod0Band, treeLod1Band);
+    const heroCanopyMat = createTreeCanopyMaterial(SUN_DIR, leafClusterTex, 0x1e5c42, 0x42a84c, 0x86d44e, 1800, 0, 0.40, 0.22, true, treeWindFadeStart, treeWindFadeEnd, LOD_CROSSFADE_BAND, LOD_CROSSFADE_BAND, true);
+    const bambooCanopyMat0 = createTreeCanopyMaterial(SUN_DIR, bambooLeafTex, 0x265d35, 0x3f8c4f, 0x72be62, treeLod0Mid + 12, 0, 0.36, 0.24, true, treeWindFadeStart, treeWindFadeEnd, 0, treeLod0Band);
+    const bambooCanopyMat1 = createTreeCanopyMaterial(SUN_DIR, bambooLeafTex, 0x265d35, 0x3f8c4f, 0x72be62, 260, treeLod0Mid + 12, 0.36, 0.30, false, treeWindFadeStart, treeWindFadeEnd, treeLod0Band, 28);
+    const palmCanopyMat0 = palmFrondTex
+      ? createTreeCanopyMaterial(SUN_DIR, palmFrondTex, 0x205d30, 0x3d9e42, 0x76c94c, treeLod0Mid, 0, 0.34, 0.24, true, treeWindFadeStart, treeWindFadeEnd, 0, treeLod0Band)
+      : null;
+    const palmCanopyMat1 = palmFrondTex
+      ? createTreeCanopyMaterial(SUN_DIR, palmFrondTex, 0x205d30, 0x3d9e42, 0x76c94c, treeLod1Mid, treeLod0Mid, 0.34, 0.30, false, treeWindFadeStart, treeWindFadeEnd, treeLod0Band, treeLod1Band)
+      : null;
+    const pineCanopyMat0 = pineFrondTex
+      ? createPineCanopyMaterial(SUN_DIR, pineFrondTex, treeLod0Mid, 0, 0.34, 0.26, true, treeWindFadeStart, treeWindFadeEnd, 0, treeLod0Band)
+      : null;
+    const pineCanopyMat1 = pineFrondTex
+      ? createPineCanopyMaterial(SUN_DIR, pineFrondTex, treeLod1Mid, treeLod0Mid, 0.34, 0.34, false, treeWindFadeStart, treeWindFadeEnd, treeLod0Band, treeLod1Band)
+      : null;
+
+    // Real leaf-shaped dappled shadow maps matching canopy alphaTest exactly
     const broadDepthMat = new THREE.MeshDepthMaterial({
       depthPacking: THREE.RGBADepthPacking,
       map: leafClusterTex,
-      alphaTest: 0.44,
+      alphaTest: 0.40,
       side: THREE.DoubleSide,
     });
-    const pineDepthMat = new THREE.MeshDepthMaterial({
-      depthPacking: THREE.RGBADepthPacking,
-      map: pineFrondTex,
-      alphaTest: 0.44,
-      side: THREE.DoubleSide,
-    });
+    const palmDepthMat = palmFrondTex
+      ? new THREE.MeshDepthMaterial({
+          depthPacking: THREE.RGBADepthPacking,
+          map: palmFrondTex,
+          alphaTest: 0.34,
+          side: THREE.DoubleSide,
+        })
+      : null;
+    const pineDepthMat = pineFrondTex
+      ? new THREE.MeshDepthMaterial({
+          depthPacking: THREE.RGBADepthPacking,
+          map: pineFrondTex,
+          alphaTest: 0.34,
+          side: THREE.DoubleSide,
+        })
+      : null;
 
     disposables.push(
       broadTrunk0, broadCanopy0, broadTrunk1, broadCanopy1,
-      pineTrunk0, pineCanopy0, pineTrunk1, pineCanopy1,
       heroTrunkGeo, heroCanopyGeo,
-      impostorQuadGeo, broadImpostorMat, pineImpostorMat,
+      impostorQuadGeo, broadImpostorMat,
       trunkMat0, trunkMat1, heroTrunkMat,
       broadCanopyMat0, broadCanopyMat1, heroCanopyMat,
-      pineCanopyMat0, pineCanopyMat1,
-      broadDepthMat, pineDepthMat,
+      broadDepthMat,
     );
+    const maybeDispose = (obj: { dispose: () => void } | null) => {
+      if (obj) disposables.push(obj);
+    };
+    maybeDispose(tallOvalTrunk0); maybeDispose(tallOvalCanopy0); maybeDispose(tallOvalTrunk1); maybeDispose(tallOvalCanopy1);
+    maybeDispose(pineTrunk0); maybeDispose(pineCanopy0); maybeDispose(pineTrunk1); maybeDispose(pineCanopy1);
+    maybeDispose(birchTrunk0); maybeDispose(birchCanopy0); maybeDispose(birchTrunk1); maybeDispose(birchCanopy1);
+    maybeDispose(umbrellaTrunk0); maybeDispose(umbrellaCanopy0); maybeDispose(umbrellaTrunk1); maybeDispose(umbrellaCanopy1);
+    maybeDispose(palmTrunk0); maybeDispose(palmCanopy0); maybeDispose(palmTrunk1); maybeDispose(palmCanopy1);
+    maybeDispose(deadTreeTrunk0); maybeDispose(deadTreeTrunk1);
+    maybeDispose(stumpGeo0); maybeDispose(stumpGeo1);
+    maybeDispose(tallOvalImpostorMat); maybeDispose(pineImpostorMat); maybeDispose(birchImpostorMat);
+    maybeDispose(umbrellaImpostorMat); maybeDispose(palmImpostorMat); maybeDispose(deadTreeImpostorMat);
+    maybeDispose(birchTrunkMat0); maybeDispose(birchTrunkMat1);
+    maybeDispose(bambooCulmMat0); maybeDispose(bambooCulmMat1);
+    maybeDispose(bambooCanopyMat0); maybeDispose(bambooCanopyMat1);
+    maybeDispose(stumpMat0); maybeDispose(stumpMat1);
+    maybeDispose(palmCanopyMat0); maybeDispose(palmCanopyMat1);
+    maybeDispose(pineCanopyMat0); maybeDispose(pineCanopyMat1);
+    maybeDispose(palmDepthMat); maybeDispose(pineDepthMat);
 
     const { sectors, sectorMap, heroTrees } = buildSpatialPropCatalog();
 
-    const MAX_T0 = 320;
-    const MAX_T1 = 820;
-    const MAX_T2 = 3400;
+    const MAX_T0 = 260;
+    const MAX_T1 = 680;
+    const MAX_T2 = 2400;
+    const MAX_SEC_T0 = 180;
+    const MAX_SEC_T1 = 480;
+    const MAX_SEC_T2 = 1400;
 
-    // Only SOLID trunks & branches enter OCCLUDER_LAYER (blackOccluderMat has NO alphaTest!)
-    const broadT0Trunk = new THREE.InstancedMesh(broadTrunk0, trunkMat0, MAX_T0);
-    const broadT0Canopy = new THREE.InstancedMesh(broadCanopy0, broadCanopyMat0, MAX_T0);
-    broadT0Trunk.castShadow = true;
-    broadT0Canopy.castShadow = true;
-    broadT0Canopy.customDepthMaterial = broadDepthMat;
-    broadT0Trunk.renderOrder = 1;
-    broadT0Canopy.renderOrder = 2;
-    broadT0Trunk.frustumCulled = false;
-    broadT0Canopy.frustumCulled = false;
-    broadT0Trunk.layers.enable(OCCLUDER_LAYER);
+    interface TreeMeshGroup {
+      t0Trunk: THREE.InstancedMesh;
+      t0Canopy: THREE.InstancedMesh | null;
+      t1Trunk: THREE.InstancedMesh;
+      t1Canopy: THREE.InstancedMesh | null;
+      t2Imp: THREE.InstancedMesh | null;
+      max0: number;
+      max1: number;
+      max2: number;
+      c0: number;
+      c1: number;
+      c2: number;
+    }
 
-    const broadT1Trunk = new THREE.InstancedMesh(broadTrunk1, trunkMat1, MAX_T1);
-    const broadT1Canopy = new THREE.InstancedMesh(broadCanopy1, broadCanopyMat1, MAX_T1);
-    broadT1Trunk.castShadow = false;
-    broadT1Canopy.castShadow = false;
-    broadT1Trunk.renderOrder = 1;
-    broadT1Canopy.renderOrder = 2;
-    broadT1Trunk.frustumCulled = false;
-    broadT1Canopy.frustumCulled = false;
+    const treeMeshesAll: THREE.InstancedMesh[] = [];
+    const initCanopyColor = new THREE.Color(0x3ba660);
+    const initBarkColor = new THREE.Color(BARK_CHESTNUT_HEX);
 
-    const broadT2Imp = new THREE.InstancedMesh(impostorQuadGeo, broadImpostorMat, MAX_T2);
-    broadT2Imp.castShadow = false;
-    broadT2Imp.renderOrder = 2;
-    broadT2Imp.frustumCulled = false;
+    const createTreeGroup = (
+      trunkGeo0: THREE.BufferGeometry,
+      canopyGeo0: THREE.BufferGeometry | null,
+      trunkGeo1: THREE.BufferGeometry,
+      canopyGeo1: THREE.BufferGeometry | null,
+      cMat0: THREE.ShaderMaterial | null,
+      cMat1: THREE.ShaderMaterial | null,
+      depthMat: THREE.MeshDepthMaterial | null,
+      impMat: THREE.ShaderMaterial | null,
+      tMat0: THREE.ShaderMaterial,
+      tMat1: THREE.ShaderMaterial,
+      max0: number,
+      max1: number,
+      max2: number,
+      barkHex: number,
+    ): TreeMeshGroup => {
+      const t0Trunk = new THREE.InstancedMesh(trunkGeo0, tMat0, max0);
+      t0Trunk.castShadow = true;
+      t0Trunk.renderOrder = 1;
+      t0Trunk.frustumCulled = false;
+      t0Trunk.layers.enable(OCCLUDER_LAYER);
+      t0Trunk.boundingSphere = new THREE.Sphere();
+      t0Trunk.setColorAt(0, new THREE.Color(barkHex));
+      scene.add(t0Trunk);
+      treeMeshesAll.push(t0Trunk);
 
-    const pineT0Trunk = new THREE.InstancedMesh(pineTrunk0, trunkMat0, MAX_T0);
-    const pineT0Canopy = new THREE.InstancedMesh(pineCanopy0, pineCanopyMat0, MAX_T0);
-    pineT0Trunk.castShadow = true;
-    pineT0Canopy.castShadow = true;
-    pineT0Canopy.customDepthMaterial = pineDepthMat;
-    pineT0Trunk.renderOrder = 1;
-    pineT0Canopy.renderOrder = 2;
-    pineT0Trunk.frustumCulled = false;
-    pineT0Canopy.frustumCulled = false;
-    pineT0Trunk.layers.enable(OCCLUDER_LAYER);
+      const t1Trunk = new THREE.InstancedMesh(trunkGeo1, tMat1, max1);
+      t1Trunk.castShadow = false;
+      t1Trunk.renderOrder = 1;
+      t1Trunk.frustumCulled = false;
+      t1Trunk.boundingSphere = new THREE.Sphere();
+      t1Trunk.setColorAt(0, new THREE.Color(barkHex));
+      scene.add(t1Trunk);
+      treeMeshesAll.push(t1Trunk);
 
-    const pineT1Trunk = new THREE.InstancedMesh(pineTrunk1, trunkMat1, MAX_T1);
-    const pineT1Canopy = new THREE.InstancedMesh(pineCanopy1, pineCanopyMat1, MAX_T1);
-    pineT1Trunk.castShadow = false;
-    pineT1Canopy.castShadow = false;
-    pineT1Trunk.renderOrder = 1;
-    pineT1Canopy.renderOrder = 2;
-    pineT1Trunk.frustumCulled = false;
-    pineT1Canopy.frustumCulled = false;
+      let t0Canopy: THREE.InstancedMesh | null = null;
+      let t1Canopy: THREE.InstancedMesh | null = null;
+      if (canopyGeo0 && canopyGeo1 && cMat0 && cMat1) {
+        t0Canopy = new THREE.InstancedMesh(canopyGeo0, cMat0, max0);
+        t0Canopy.castShadow = true;
+        if (depthMat) t0Canopy.customDepthMaterial = depthMat;
+        t0Canopy.renderOrder = 2;
+        t0Canopy.frustumCulled = false;
+        t0Canopy.boundingSphere = new THREE.Sphere();
+        t0Canopy.setColorAt(0, initCanopyColor);
+        scene.add(t0Canopy);
+        treeMeshesAll.push(t0Canopy);
 
-    const pineT2Imp = new THREE.InstancedMesh(impostorQuadGeo, pineImpostorMat, MAX_T2);
-    pineT2Imp.castShadow = false;
-    pineT2Imp.renderOrder = 2;
-    pineT2Imp.frustumCulled = false;
+        t1Canopy = new THREE.InstancedMesh(canopyGeo1, cMat1, max1);
+        t1Canopy.castShadow = false;
+        t1Canopy.renderOrder = 2;
+        t1Canopy.frustumCulled = false;
+        t1Canopy.boundingSphere = new THREE.Sphere();
+        t1Canopy.setColorAt(0, initCanopyColor);
+        scene.add(t1Canopy);
+        treeMeshesAll.push(t1Canopy);
+      }
+
+      let t2Imp: THREE.InstancedMesh | null = null;
+      if (impMat) {
+        t2Imp = new THREE.InstancedMesh(impostorQuadGeo, impMat, max2);
+        t2Imp.castShadow = false;
+        t2Imp.renderOrder = 2;
+        t2Imp.frustumCulled = false;
+        t2Imp.boundingSphere = new THREE.Sphere();
+        t2Imp.setColorAt(0, initCanopyColor);
+        scene.add(t2Imp);
+        treeMeshesAll.push(t2Imp);
+      }
+
+      return { t0Trunk, t0Canopy, t1Trunk, t1Canopy, t2Imp, max0, max1, max2, c0: 0, c1: 0, c2: 0 };
+    };
+
+    const speciesGroups: Partial<Record<TreeSpeciesId, TreeMeshGroup>> = {
+      oak: createTreeGroup(broadTrunk0, broadCanopy0, broadTrunk1, broadCanopy1, broadCanopyMat0, broadCanopyMat1, broadDepthMat, broadImpostorMat, trunkMat0, trunkMat1, MAX_T0, MAX_T1, MAX_T2, BARK_CHESTNUT_HEX),
+    };
+    if (tallOvalTrunk0 && tallOvalCanopy0 && tallOvalTrunk1 && tallOvalCanopy1 && tallOvalImpostorMat) {
+      speciesGroups.tallOval = createTreeGroup(tallOvalTrunk0, tallOvalCanopy0, tallOvalTrunk1, tallOvalCanopy1, broadCanopyMat0, broadCanopyMat1, broadDepthMat, tallOvalImpostorMat, trunkMat0, trunkMat1, MAX_SEC_T0, MAX_SEC_T1, MAX_SEC_T2, BARK_CHESTNUT_HEX);
+    }
+    if (pineEnabled && pineTrunk0 && pineCanopy0 && pineTrunk1 && pineCanopy1 && pineCanopyMat0 && pineCanopyMat1 && pineDepthMat && pineImpostorMat) {
+      speciesGroups.pine = createTreeGroup(pineTrunk0, pineCanopy0, pineTrunk1, pineCanopy1, pineCanopyMat0, pineCanopyMat1, pineDepthMat, pineImpostorMat, trunkMat0, trunkMat1, MAX_T0, MAX_T1, MAX_T2, BARK_CINNAMON_HEX);
+    }
+    if (birchTrunk0 && birchCanopy0 && birchTrunk1 && birchCanopy1 && birchImpostorMat && birchTrunkMat0 && birchTrunkMat1) {
+      speciesGroups.birch = createTreeGroup(birchTrunk0, birchCanopy0, birchTrunk1, birchCanopy1, broadCanopyMat0, broadCanopyMat1, broadDepthMat, birchImpostorMat, birchTrunkMat0, birchTrunkMat1, MAX_SEC_T0, MAX_SEC_T1, MAX_SEC_T2, BARK_BIRCH_HEX);
+    }
+    if (umbrellaTrunk0 && umbrellaCanopy0 && umbrellaTrunk1 && umbrellaCanopy1 && umbrellaImpostorMat) {
+      speciesGroups.weepingOrUmbrella = createTreeGroup(umbrellaTrunk0, umbrellaCanopy0, umbrellaTrunk1, umbrellaCanopy1, broadCanopyMat0, broadCanopyMat1, broadDepthMat, umbrellaImpostorMat, trunkMat0, trunkMat1, MAX_SEC_T0, MAX_SEC_T1, MAX_SEC_T2, BARK_CHESTNUT_HEX);
+    }
+    if (palmTrunk0 && palmCanopy0 && palmTrunk1 && palmCanopy1 && palmCanopyMat0 && palmCanopyMat1 && palmDepthMat && palmImpostorMat) {
+      speciesGroups.palm = createTreeGroup(palmTrunk0, palmCanopy0, palmTrunk1, palmCanopy1, palmCanopyMat0, palmCanopyMat1, palmDepthMat, palmImpostorMat, trunkMat0, trunkMat1, MAX_SEC_T0, MAX_SEC_T1, MAX_SEC_T2, BARK_PALM_HEX);
+    }
+    if (deadTreeTrunk0 && deadTreeTrunk1 && deadTreeImpostorMat) {
+      speciesGroups.deadTree = createTreeGroup(deadTreeTrunk0, null, deadTreeTrunk1, null, null, null, null, deadTreeImpostorMat, trunkMat0, trunkMat1, 140, 260, 520, BARK_DEAD_HEX);
+    }
+    if (stumpGeo0 && stumpGeo1 && stumpMat0 && stumpMat1) {
+      speciesGroups.stump = createTreeGroup(stumpGeo0, null, stumpGeo1, null, null, null, null, null, stumpMat0, stumpMat1, 140, 260, 0, BARK_STUMP_HEX);
+    }
+    const speciesGroupList = Object.values(speciesGroups).filter((g): g is TreeMeshGroup => Boolean(g));
+    void initBarkColor;
 
     // Dedicated monumental Windrise-style hero trees (trunk on OCCLUDER_LAYER, canopy excluded!)
     const heroCount = Math.max(1, heroTrees.length);
@@ -6473,6 +9135,8 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     heroTrunkMesh.frustumCulled = false;
     heroCanopyMesh.frustumCulled = false;
     heroTrunkMesh.layers.enable(OCCLUDER_LAYER);
+    heroTrunkMesh.boundingSphere = new THREE.Sphere();
+    heroCanopyMesh.boundingSphere = new THREE.Sphere();
     {
       const hm = new THREE.Matrix4();
       const hp = new THREE.Vector3();
@@ -6480,6 +9144,7 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       const hs = new THREE.Vector3();
       const hUp = new THREE.Vector3(0, 1, 0);
       const hc = new THREE.Color();
+      const htc = new THREE.Color();
       for (let i = 0; i < heroTrees.length; i++) {
         const ht = heroTrees[i];
         hp.set(ht.x, ht.y, ht.z);
@@ -6489,37 +9154,117 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
         heroTrunkMesh.setMatrixAt(i, hm);
         heroCanopyMesh.setMatrixAt(i, hm);
         hc.setHex(ht.tintHex);
+        htc.setHex(ht.trunkTintHex);
         heroCanopyMesh.setColorAt(i, hc);
+        heroTrunkMesh.setColorAt(i, htc);
       }
       heroTrunkMesh.count = heroTrees.length;
       heroCanopyMesh.count = heroTrees.length;
       heroTrunkMesh.instanceMatrix.needsUpdate = true;
       heroCanopyMesh.instanceMatrix.needsUpdate = true;
       if (heroCanopyMesh.instanceColor) heroCanopyMesh.instanceColor.needsUpdate = true;
+      if (heroTrunkMesh.instanceColor) heroTrunkMesh.instanceColor.needsUpdate = true;
     }
+    treeMeshesAll.push(heroTrunkMesh, heroCanopyMesh);
+    scene.add(heroTrunkMesh, heroCanopyMesh);
 
-    // Pre-allocate boundingSpheres & instanceColor attributes so tick()/refreshPropLods allocate zero objects
-    const treeMeshesAll = [
-      broadT0Trunk, broadT0Canopy, broadT1Trunk, broadT1Canopy, broadT2Imp,
-      pineT0Trunk, pineT0Canopy, pineT1Trunk, pineT1Canopy, pineT2Imp,
-      heroTrunkMesh, heroCanopyMesh,
-    ];
-    for (let i = 0; i < treeMeshesAll.length; i++) {
-      treeMeshesAll[i].boundingSphere = new THREE.Sphere();
+    // ------------------------------------------------------------------------
+    // Single small scenic Bamboo grove (~62 tall culms) flanking Mt. Corvo shaded corridor
+    // Zero Math.random(), casts slender leaf/culm shadows across road in LOD0, zero wind far away.
+    // ------------------------------------------------------------------------
+    const bambooCulm0 = buildBambooCulmGeo(0);
+    const bambooCanopy0 = buildBambooCanopyGeo(0);
+    const bambooCulm1 = buildBambooCulmGeo(1);
+    const bambooCanopy1 = buildBambooCanopyGeo(1);
+    const bambooDepthMat = new THREE.MeshDepthMaterial({
+      depthPacking: THREE.RGBADepthPacking,
+      map: bambooLeafTex,
+      alphaTest: 0.36,
+      side: THREE.DoubleSide,
+    });
+    const bambooRng = createSeededRng(DAWN_TREE_SEED + 9941);
+    const bambooMats: THREE.Matrix4[] = [];
+    const bambooCols: THREE.Color[] = [];
+    const bambooCulmCols: THREE.Color[] = [];
+    const _bmLeafPal = [new THREE.Color(0x3f8c4f), new THREE.Color(0x5ca858), new THREE.Color(0x4c9a52)];
+    const _bmCulmPal = [new THREE.Color(0xeef5e2), new THREE.Color(0xdbe9cc), new THREE.Color(0xf6f9eb)];
+    const _bmPos = new THREE.Vector3();
+    const _bmEuler = new THREE.Euler();
+    const _bmQuat = new THREE.Quaternion();
+    const _bmScale = new THREE.Vector3();
+    const _bmMat = new THREE.Matrix4();
+    const _bmNorm = { x: 0, y: 1, z: 0 };
+    const placedBambooXZ: Array<[number, number]> = [];
+    for (let attempt = 0; attempt < 900 && bambooMats.length < DAWN_BAMBOO_GROVE_CENTER.targetCount; attempt++) {
+      const ang = bambooRng() * Math.PI * 2;
+      const rad = Math.sqrt(bambooRng()) * DAWN_BAMBOO_GROVE_CENTER.radius;
+      const bx = DAWN_BAMBOO_GROVE_CENTER.x + Math.cos(ang) * rad;
+      const bz = DAWN_BAMBOO_GROVE_CENTER.z + Math.sin(ang) * rad;
+      if (!isInsideDawnIsland(bx, bz)) continue;
+      if (Math.hypot(bx - DAWN_SPAWN_X, bz - DAWN_SPAWN_Z) < 18) continue;
+      const rDist = getDawnPathWorldDistance(bx, bz);
+      if (rDist < DAWN_ROAD_HALF_WIDTH + 1.85) continue;
+      const m = getDawnTerrainMask(bx, bz);
+      if (m.goa > 0.1 || m.gray > 0.1 || m.riverDist < m.riverHalfWidth + 3.0) continue;
+      let tooClose = false;
+      for (let k = 0; k < placedBambooXZ.length; k++) {
+        if (Math.hypot(bx - placedBambooXZ[k][0], bz - placedBambooXZ[k][1]) < 1.15) {
+          tooClose = true;
+          break;
+        }
+      }
+      if (tooClose) continue;
+      const by = getExactRenderSurfaceHeight(bx, bz);
+      if (by < 6.0) continue;
+      getExactRenderSurfaceNormal(bx, bz, _bmNorm);
+      if (_bmNorm.y < 0.80) continue;
+      placedBambooXZ.push([bx, bz]);
+      // Height 11..18 u (base culm = 14.3 u -> scaleY 0.77..1.25)
+      const hScale = 0.77 + bambooRng() * 0.48;
+      const wScale = 0.88 + bambooRng() * 0.34;
+      _bmPos.set(bx, by - 0.10, bz);
+      _bmEuler.set((bambooRng() - 0.5) * 0.08, bambooRng() * Math.PI * 2, (bambooRng() - 0.5) * 0.08);
+      _bmQuat.setFromEuler(_bmEuler);
+      _bmScale.set(wScale, hScale, wScale);
+      _bmMat.compose(_bmPos, _bmQuat, _bmScale);
+      bambooMats.push(_bmMat.clone());
+      bambooCols.push(_bmLeafPal[Math.floor(bambooRng() * _bmLeafPal.length)]);
+      bambooCulmCols.push(_bmCulmPal[Math.floor(bambooRng() * _bmCulmPal.length)]);
     }
-    const initCanopyWhite = new THREE.Color(0x49a844);
-    broadT0Canopy.setColorAt(0, initCanopyWhite);
-    broadT1Canopy.setColorAt(0, initCanopyWhite);
-    broadT2Imp.setColorAt(0, initCanopyWhite);
-    pineT0Canopy.setColorAt(0, initCanopyWhite);
-    pineT1Canopy.setColorAt(0, initCanopyWhite);
-    pineT2Imp.setColorAt(0, initCanopyWhite);
-
-    scene.add(
-      broadT0Trunk, broadT0Canopy, broadT1Trunk, broadT1Canopy, broadT2Imp,
-      pineT0Trunk, pineT0Canopy, pineT1Trunk, pineT1Canopy, pineT2Imp,
-      heroTrunkMesh, heroCanopyMesh,
-    );
+    if (bambooMats.length > 0) {
+      const bmC0 = new THREE.InstancedMesh(bambooCulm0, bambooCulmMat0, bambooMats.length);
+      const bmL0 = new THREE.InstancedMesh(bambooCanopy0, bambooCanopyMat0, bambooMats.length);
+      const bmC1 = new THREE.InstancedMesh(bambooCulm1, bambooCulmMat1, bambooMats.length);
+      const bmL1 = new THREE.InstancedMesh(bambooCanopy1, bambooCanopyMat1, bambooMats.length);
+      for (let i = 0; i < bambooMats.length; i++) {
+        bmC0.setMatrixAt(i, bambooMats[i]);
+        bmL0.setMatrixAt(i, bambooMats[i]);
+        bmC1.setMatrixAt(i, bambooMats[i]);
+        bmL1.setMatrixAt(i, bambooMats[i]);
+        bmC0.setColorAt(i, bambooCulmCols[i]);
+        bmC1.setColorAt(i, bambooCulmCols[i]);
+        bmL0.setColorAt(i, bambooCols[i]);
+        bmL1.setColorAt(i, bambooCols[i]);
+      }
+      for (const bm of [bmC0, bmL0, bmC1, bmL1]) {
+        bm.count = bambooMats.length;
+        bm.instanceMatrix.needsUpdate = true;
+        if (bm.instanceColor) bm.instanceColor.needsUpdate = true;
+        bm.computeBoundingSphere();
+        bm.frustumCulled = true;
+      }
+      bmC0.castShadow = true;
+      bmL0.castShadow = true;
+      bmL0.customDepthMaterial = bambooDepthMat;
+      bmC1.castShadow = false;
+      bmL1.castShadow = false;
+      bmC0.renderOrder = 1;
+      bmC1.renderOrder = 1;
+      bmL0.renderOrder = 2;
+      bmL1.renderOrder = 2;
+      scene.add(bmC0, bmL0, bmC1, bmL1);
+    }
+    disposables.push(bambooCulm0, bambooCanopy0, bambooCulm1, bambooCanopy1, bambooDepthMat);
 
     // 3 Large Rock Boulder variants (cool slate grey + grass cap, long-range visibility)
     const rockGeos0 = [buildLargeRockGeo(0, 1), buildLargeRockGeo(1, 1), buildLargeRockGeo(2, 1)];
@@ -6905,13 +9650,21 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     scene.add(contactAoMesh);
     disposables.push(contactAoTex, contactAoGeo, contactAoMat);
 
-    // Small flat cool-slate pebbles (0.08-0.28 u) scattered sparsely along eroded road borders
-    const roadPebbleGeo = new THREE.DodecahedronGeometry(0.14, 0);
-    roadPebbleGeo.scale(1.18, 0.42, 0.94);
+    // Flat 3D slate pebbles/slabs (0.03-0.08 u height above surface, 0.18-0.55 u width, NO collision)
+    // Density scales with the 3 road archetypes: sparse on meadow (A), moderate on forest (B), rich cobbles on slope (C)
+    const roadPebbleGeo = new THREE.DodecahedronGeometry(0.18, 0);
+    roadPebbleGeo.scale(1.0, 0.24, 0.86);
     roadPebbleGeo.computeVertexNormals();
-    const roadPebbleMat = new THREE.MeshLambertMaterial({ color: 0x8d97a5 });
+    const roadPebbleMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
     const pebRng = createSeededRng(DAWN_TREE_SEED + 7309);
     const pebMats: THREE.Matrix4[] = [];
+    const pebCols: THREE.Color[] = [];
+    const _pebPalette = [
+      new THREE.Color(0x8f96a1),
+      new THREE.Color(0xaca79b),
+      new THREE.Color(0x767f8c),
+      new THREE.Color(0x9ca3ad),
+    ];
     for (let si = 0; si < DAWN_PATH_SEGMENTS_WORLD.length; si++) {
       const seg = DAWN_PATH_SEGMENTS_WORLD[si];
       const dx = seg.bx - seg.ax;
@@ -6919,37 +9672,309 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       const segLen = Math.hypot(dx, dz) || 1;
       const nx = -dz / segLen;
       const nz = dx / segLen;
-      const count = Math.min(34, Math.max(8, Math.round(segLen * 0.36)));
-      for (let k = 0; k < count; k++) {
+      const baseCount = Math.min(82, Math.max(16, Math.round(segLen * 0.72)));
+      for (let k = 0; k < baseCount; k++) {
         const t = pebRng();
+        const cx = seg.ax + dx * t;
+        const cz = seg.az + dz * t;
+        const arch = getDawnRoadArchetype(cx, cz);
+        // Keep ~45% on meadow, ~65% on forest, 100% dense slabs on slope stretches
+        if (arch === 'meadow' && pebRng() > 0.45) continue;
+        if (arch === 'forest' && pebRng() > 0.65) continue;
         const side = pebRng() < 0.5 ? -1 : 1;
-        const off = DAWN_ROAD_HALF_WIDTH - 0.55 + pebRng() * 2.05;
-        const px = seg.ax + dx * t + nx * side * off;
-        const pz = seg.az + dz * t + nz * side * off;
+        // On slope stretches scatter embedded cobbles slightly further into track; otherwise hug eroded border
+        const off =
+          arch === 'slope'
+            ? (pebRng() < 0.48 ? pebRng() * (DAWN_ROAD_HALF_WIDTH + 0.5) : DAWN_ROAD_HALF_WIDTH - 0.8 + pebRng() * 2.15)
+            : DAWN_ROAD_HALF_WIDTH - 0.72 + pebRng() * 2.15;
+        const px = cx + nx * side * off;
+        const pz = cz + nz * side * off;
         if (!isInsideDawnIsland(px, pz)) continue;
         const py = getExactRenderSurfaceHeight(px, pz);
         if (py < 2.2) continue;
         getExactRenderSurfaceNormal(px, pz, aoN);
-        if (aoN.y < 0.82) continue;
-        const sc = 0.62 + pebRng() * 1.38; // ~0.08..0.28 u
-        _pPos.set(px, py - sc * 0.02, pz);
-        _pEuler.set((pebRng() - 0.5) * 0.18, pebRng() * Math.PI * 2, (pebRng() - 0.5) * 0.18);
+        if (aoN.y < 0.78) continue;
+        // Desired width 0.18..0.55 u (base diameter ~0.36 u) & low height 0.03..0.08 u above surface
+        const targetW = arch === 'slope' ? 0.24 + pebRng() * 0.31 : 0.18 + pebRng() * 0.26;
+        const sx = targetW / 0.36;
+        const sz = sx * (0.76 + pebRng() * 0.44);
+        const targetAboveY = 0.03 + pebRng() * 0.05; // strictly 0.03..0.08 u height above surface
+        const sy = Math.max(0.55, Math.min(1.65, targetAboveY / 0.043));
+        _pPos.set(px, py - 0.015 * sy, pz);
+        _pEuler.set((pebRng() - 0.5) * 0.14, pebRng() * Math.PI * 2, (pebRng() - 0.5) * 0.14);
         _pQuat.setFromEuler(_pEuler);
-        _pScale.set(sc * (0.85 + pebRng() * 0.35), sc, sc * (0.85 + pebRng() * 0.35));
+        _pScale.set(sx, sy, sz);
         _pMat.compose(_pPos, _pQuat, _pScale);
         pebMats.push(_pMat.clone());
+        pebCols.push(_pebPalette[Math.floor(pebRng() * _pebPalette.length)]);
       }
     }
     const roadPebbleMesh = new THREE.InstancedMesh(roadPebbleGeo, roadPebbleMat, Math.max(1, pebMats.length));
-    for (let i = 0; i < pebMats.length; i++) roadPebbleMesh.setMatrixAt(i, pebMats[i]);
+    for (let i = 0; i < pebMats.length; i++) {
+      roadPebbleMesh.setMatrixAt(i, pebMats[i]);
+      roadPebbleMesh.setColorAt(i, pebCols[i]);
+    }
     roadPebbleMesh.count = pebMats.length;
     roadPebbleMesh.instanceMatrix.needsUpdate = true;
+    if (roadPebbleMesh.instanceColor) roadPebbleMesh.instanceColor.needsUpdate = true;
     roadPebbleMesh.computeBoundingSphere();
     roadPebbleMesh.receiveShadow = true;
     roadPebbleMesh.renderOrder = 1;
     roadPebbleMesh.frustumCulled = true;
     scene.add(roadPebbleMesh);
     disposables.push(roadPebbleGeo, roadPebbleMat);
+
+    // ------------------------------------------------------------------------
+    // Deterministic 3-Archetype Roadside Dressing (A: Meadow, B: Forest+Lanterns, C: Slope Retaining Rocks)
+    // Strictly clear of walkable center (roadDist > DAWN_ROAD_HALF_WIDTH + 1.55) and spawn!
+    // ------------------------------------------------------------------------
+    const roadArchRng = createSeededRng(DAWN_TREE_SEED + 8821);
+    const roadArchBoulderMats: THREE.Matrix4[] = [];
+    const roadShrubMats: THREE.Matrix4[] = [];
+    const roadShrubCols: THREE.Color[] = [];
+    const roadLanternMats: THREE.Matrix4[] = [];
+    const roadLanternPositions: Array<{ x: number; z: number; arch: string }> = [];
+    const roadFenceExtraMats: THREE.Matrix4[] = [];
+    const _roadShrubPal = [
+      new THREE.Color(0x3a7f62), // low blue-green forest shrub
+      new THREE.Color(0x2e6856), // deep cool mossy shrub
+      new THREE.Color(0x468d68), // soft teal-green highlight shrub
+    ];
+    const _upAxis = new THREE.Vector3(0, 1, 0);
+
+    // Build candidate Archetype B lantern spots spaced nicely across forest road curves (target 12-16 total)
+    const lanternMinDist = 36.0;
+    const maxLanterns = 16;
+    for (let si = 0; si < DAWN_PATH_SEGMENTS_WORLD.length; si++) {
+      const seg = DAWN_PATH_SEGMENTS_WORLD[si];
+      const dx = seg.bx - seg.ax;
+      const dz = seg.bz - seg.az;
+      const segLen = Math.hypot(dx, dz) || 1;
+      const dirX = dx / segLen;
+      const dirZ = dz / segLen;
+      const nx = -dirZ;
+      const nz = dirX;
+      const nSteps = Math.max(3, Math.floor(segLen / 11));
+
+      for (let st = 1; st < nSteps; st++) {
+        const t = (st + (roadArchRng() - 0.5) * 0.45) / nSteps;
+        if (t <= 0.04 || t >= 0.96) continue;
+        const cx = seg.ax + dx * t;
+        const cz = seg.az + dz * t;
+        if (!isInsideDawnIsland(cx, cz)) continue;
+        if (Math.hypot(cx - DAWN_SPAWN_X, cz - DAWN_SPAWN_Z) < 16) continue;
+        const arch = getDawnRoadArchetype(cx, cz);
+        const side = roadArchRng() < 0.5 ? -1 : 1;
+        const off = DAWN_ROAD_HALF_WIDTH + 1.85 + roadArchRng() * 1.95;
+        const px = cx + nx * side * off;
+        const pz = cz + nz * side * off;
+        if (!isInsideDawnIsland(px, pz)) continue;
+        if (getDawnPathWorldDistance(px, pz) < DAWN_ROAD_HALF_WIDTH + 1.55) continue;
+        const mask = getDawnTerrainMask(px, pz);
+        if (mask.goa > 0.25 || mask.riverDist < mask.riverHalfWidth + 3.2) continue;
+        const py = getExactRenderSurfaceHeight(px, pz);
+        if (py < 2.6) continue;
+        getExactRenderSurfaceNormal(px, pz, aoN);
+        if (aoN.y < 0.78) continue;
+
+        if (arch === 'forest') {
+          // Place wooden curved lantern (~12-16 total) facing inward across the shaded road
+          let farEnough = true;
+          for (let li = 0; li < roadLanternPositions.length; li++) {
+            if (Math.hypot(px - roadLanternPositions[li].x, pz - roadLanternPositions[li].z) < lanternMinDist) {
+              farEnough = false;
+              break;
+            }
+          }
+          if (farEnough && roadLanternMats.length < maxLanterns && Math.hypot(px - DAWN_SPAWN_X, pz - DAWN_SPAWN_Z) >= 22) {
+            const yawInward = Math.atan2(-nz * side, nx * side) + (roadArchRng() - 0.5) * 0.25;
+            const sc = 0.94 + roadArchRng() * 0.14;
+            _pPos.set(px, py - 0.08, pz);
+            _pEuler.set(0, yawInward, 0);
+            _pQuat.setFromEuler(_pEuler);
+            _pScale.set(sc, sc, sc);
+            _pMat.compose(_pPos, _pQuat, _pScale);
+            roadLanternMats.push(_pMat.clone());
+            roadLanternPositions.push({ x: px, z: pz, arch });
+          }
+
+          // Flanking blue-grey rock cluster + hugging low blue-green shrubs
+          if (roadArchRng() < 0.52) {
+            const bScale = 0.62 + roadArchRng() * 0.78;
+            _pPos.set(px + nx * side * 0.9, getExactRenderSurfaceHeight(px + nx * side * 0.9, pz + nz * side * 0.9) - 0.14 * bScale, pz + nz * side * 0.9);
+            _pEuler.set((roadArchRng() - 0.5) * 0.18, roadArchRng() * Math.PI * 2, (roadArchRng() - 0.5) * 0.18);
+            _pQuat.setFromEuler(_pEuler);
+            _pScale.set(bScale * (0.95 + roadArchRng() * 0.45), bScale * (0.68 + roadArchRng() * 0.32), bScale * (0.85 + roadArchRng() * 0.40));
+            _pMat.compose(_pPos, _pQuat, _pScale);
+            roadArchBoulderMats.push(_pMat.clone());
+          }
+          if (roadArchRng() < 0.68) {
+            const shOff = DAWN_ROAD_HALF_WIDTH + 1.95 + roadArchRng() * 2.55;
+            const shx = cx + nx * (-side) * shOff;
+            const shz = cz + nz * (-side) * shOff;
+            if (isInsideDawnIsland(shx, shz) && getDawnPathWorldDistance(shx, shz) > DAWN_ROAD_HALF_WIDTH + 1.65) {
+              const shy = getExactRenderSurfaceHeight(shx, shz);
+              if (shy > 2.6) {
+                const ss = 0.68 + roadArchRng() * 0.48;
+                _pPos.set(shx, shy - 0.08, shz);
+                _pQuat.setFromAxisAngle(_upAxis, roadArchRng() * Math.PI * 2);
+                _pScale.set(ss * 1.12, ss * 0.72, ss * 1.08);
+                _pMat.compose(_pPos, _pQuat, _pScale);
+                roadShrubMats.push(_pMat.clone());
+                roadShrubCols.push(_roadShrubPal[Math.floor(roadArchRng() * _roadShrubPal.length)]);
+              }
+            }
+          }
+          if (roadArchRng() < 0.22 && roadFenceExtraMats.length < 14) {
+            const roadYaw = Math.atan2(dirX, dirZ) + Math.PI * 0.5 + (roadArchRng() - 0.5) * 0.16;
+            _pPos.set(px + nx * side * 0.4, py - 0.08, pz + nz * side * 0.4);
+            _pEuler.set(0, roadYaw, 0);
+            _pQuat.setFromEuler(_pEuler);
+            const fs = 0.90 + roadArchRng() * 0.18;
+            _pScale.set(fs, fs, fs);
+            _pMat.compose(_pPos, _pQuat, _pScale);
+            roadFenceExtraMats.push(_pMat.clone());
+          }
+        } else if (arch === 'slope') {
+          // Stepped grey rock clusters retaining the uphill slope side
+          const upH1 = getExactRenderSurfaceHeight(cx + nx * (DAWN_ROAD_HALF_WIDTH + 2.5), cz + nz * (DAWN_ROAD_HALF_WIDTH + 2.5));
+          const upH2 = getExactRenderSurfaceHeight(cx - nx * (DAWN_ROAD_HALF_WIDTH + 2.5), cz - nz * (DAWN_ROAD_HALF_WIDTH + 2.5));
+          const uphillSide = upH1 >= upH2 ? 1 : -1;
+          const rx = cx + nx * uphillSide * (DAWN_ROAD_HALF_WIDTH + 1.85 + roadArchRng() * 1.8);
+          const rz = cz + nz * uphillSide * (DAWN_ROAD_HALF_WIDTH + 1.85 + roadArchRng() * 1.8);
+          if (isInsideDawnIsland(rx, rz) && getDawnPathWorldDistance(rx, rz) > DAWN_ROAD_HALF_WIDTH + 1.55 && roadArchRng() < 0.72) {
+            const ry = getExactRenderSurfaceHeight(rx, rz);
+            const bScale = 0.75 + roadArchRng() * 0.85;
+            _pPos.set(rx, ry - 0.18 * bScale, rz);
+            _pEuler.set((roadArchRng() - 0.5) * 0.22, Math.atan2(dirX, dirZ) + (roadArchRng() - 0.5) * 0.45, (roadArchRng() - 0.5) * 0.22);
+            _pQuat.setFromEuler(_pEuler);
+            _pScale.set(bScale * (1.05 + roadArchRng() * 0.45), bScale * (0.65 + roadArchRng() * 0.35), bScale * (0.85 + roadArchRng() * 0.35));
+            _pMat.compose(_pPos, _pQuat, _pScale);
+            roadArchBoulderMats.push(_pMat.clone());
+          }
+          // Small shrub on the downhill valley rim
+          if (roadArchRng() < 0.42) {
+            const sx = cx + nx * (-uphillSide) * (DAWN_ROAD_HALF_WIDTH + 2.0 + roadArchRng() * 1.8);
+            const sz = cz + nz * (-uphillSide) * (DAWN_ROAD_HALF_WIDTH + 2.0 + roadArchRng() * 1.8);
+            if (isInsideDawnIsland(sx, sz) && getDawnPathWorldDistance(sx, sz) > DAWN_ROAD_HALF_WIDTH + 1.65) {
+              const sy = getExactRenderSurfaceHeight(sx, sz);
+              const ss = 0.58 + roadArchRng() * 0.36;
+              _pPos.set(sx, sy - 0.08, sz);
+              _pQuat.setFromAxisAngle(_upAxis, roadArchRng() * Math.PI * 2);
+              _pScale.set(ss * 1.08, ss * 0.70, ss * 1.08);
+              _pMat.compose(_pPos, _pQuat, _pScale);
+              roadShrubMats.push(_pMat.clone());
+              roadShrubCols.push(_roadShrubPal[Math.floor(roadArchRng() * _roadShrubPal.length)]);
+            }
+          }
+        } else {
+          // Archetype A ('meadow'): open sightlines, only occasional lone boulder
+          if (roadArchRng() < 0.16) {
+            const bScale = 0.52 + roadArchRng() * 0.45;
+            _pPos.set(px + nx * side * 1.1, getExactRenderSurfaceHeight(px + nx * side * 1.1, pz + nz * side * 1.1) - 0.12 * bScale, pz + nz * side * 1.1);
+            _pEuler.set(0, roadArchRng() * Math.PI * 2, 0);
+            _pQuat.setFromEuler(_pEuler);
+            _pScale.set(bScale, bScale * 0.68, bScale * 0.92);
+            _pMat.compose(_pPos, _pQuat, _pScale);
+            roadArchBoulderMats.push(_pMat.clone());
+          }
+        }
+      }
+    }
+
+    // Archetype B/C roadside boulders (share rockMat, collisions registered in rockColliders below!)
+    if (roadArchBoulderMats.length > 0) {
+      const roadArchBoulderMesh = new THREE.InstancedMesh(meadowBoulderGeo, rockMat, roadArchBoulderMats.length);
+      for (let i = 0; i < roadArchBoulderMats.length; i++) roadArchBoulderMesh.setMatrixAt(i, roadArchBoulderMats[i]);
+      roadArchBoulderMesh.count = roadArchBoulderMats.length;
+      roadArchBoulderMesh.instanceMatrix.needsUpdate = true;
+      roadArchBoulderMesh.computeBoundingSphere();
+      roadArchBoulderMesh.castShadow = true;
+      roadArchBoulderMesh.receiveShadow = true;
+      roadArchBoulderMesh.renderOrder = 1;
+      scene.add(roadArchBoulderMesh);
+    }
+
+    // Archetype B/C rustic wooden hanging lanterns (ZERO PointLight! Emissive + cheap additive glow halo)
+    const lanternPostGeo = buildRoadLanternPostGeo();
+    const lanternGlassGeo = buildRoadLanternGlassGeo();
+    const lanternHaloGeo = buildRoadLanternHaloGeo();
+    const lanternWoodMat = new THREE.MeshLambertMaterial({ color: 0x5c4332 });
+    const lanternGlassMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uLanternGlow: { value: 0.0 },
+      },
+      vertexShader: /* glsl */ `
+        void main() {
+          gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uLanternGlow;
+        void main() {
+          vec3 offCol = vec3(0.32, 0.29, 0.24);
+          vec3 onCol = vec3(1.55, 0.98, 0.42);
+          gl_FragColor = vec4(mix(offCol, onCol, uLanternGlow), 1.0);
+        }
+      `,
+    });
+    const lanternHaloMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uLanternGlow: { value: 0.0 },
+      },
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.FrontSide,
+      vertexShader: /* glsl */ `
+        varying vec3 vNormalV;
+        varying vec3 vViewPos;
+        void main() {
+          vec4 mvPos = modelViewMatrix * instanceMatrix * vec4(position, 1.0);
+          vNormalV = normalize(normalMatrix * mat3(instanceMatrix) * normal);
+          vViewPos = -mvPos.xyz;
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uLanternGlow;
+        varying vec3 vNormalV;
+        varying vec3 vViewPos;
+        void main() {
+          if (uLanternGlow < 0.01) discard;
+          float ndv = max(dot(normalize(vNormalV), normalize(vViewPos)), 0.0);
+          float falloff = pow(ndv, 2.6);
+          vec3 glowCol = vec3(1.0, 0.68, 0.24) * falloff * uLanternGlow * 0.72;
+          gl_FragColor = vec4(glowCol, falloff * uLanternGlow * 0.65);
+        }
+      `,
+    });
+    if (roadLanternMats.length > 0) {
+      const lpMesh = new THREE.InstancedMesh(lanternPostGeo, lanternWoodMat, roadLanternMats.length);
+      const lgMesh = new THREE.InstancedMesh(lanternGlassGeo, lanternGlassMat, roadLanternMats.length);
+      const lhMesh = new THREE.InstancedMesh(lanternHaloGeo, lanternHaloMat, roadLanternMats.length);
+      for (let i = 0; i < roadLanternMats.length; i++) {
+        lpMesh.setMatrixAt(i, roadLanternMats[i]);
+        lgMesh.setMatrixAt(i, roadLanternMats[i]);
+        lhMesh.setMatrixAt(i, roadLanternMats[i]);
+      }
+      lpMesh.count = roadLanternMats.length;
+      lgMesh.count = roadLanternMats.length;
+      lhMesh.count = roadLanternMats.length;
+      lpMesh.instanceMatrix.needsUpdate = true;
+      lgMesh.instanceMatrix.needsUpdate = true;
+      lhMesh.instanceMatrix.needsUpdate = true;
+      lpMesh.computeBoundingSphere();
+      lgMesh.computeBoundingSphere();
+      lhMesh.computeBoundingSphere();
+      lpMesh.castShadow = true;
+      lpMesh.receiveShadow = true;
+      lpMesh.renderOrder = 1;
+      lgMesh.renderOrder = 2;
+      lhMesh.renderOrder = 3;
+      scene.add(lpMesh, lgMesh, lhMesh);
+    }
+    disposables.push(lanternPostGeo, lanternGlassGeo, lanternHaloGeo, lanternWoodMat, lanternGlassMat, lanternHaloMat);
 
     // ~58 Rustic One Piece / Windrise micro-scenes (fences, crates/wheel, logs/stumps, signposts, cairns)
     const rusticWoodMat = new THREE.MeshLambertMaterial({ color: 0x5c4332 });
@@ -7034,6 +10059,7 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       scene.add(m);
       return m;
     };
+    for (let i = 0; i < roadFenceExtraMats.length; i++) fenceMats.push(roadFenceExtraMats[i]);
     addVigMesh(fenceGeo, rusticWoodMat, fenceMats);
     addVigMesh(cartCrateGeo, rusticWoodMat, cartCrateMats);
     addVigMesh(logStumpGeo, rusticWoodMat, logStumpMats);
@@ -7124,6 +10150,7 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     for (let i = 0; i < meadowCurbMats.length; i++) addRockCollider(rockProtoCurb, meadowCurbMats[i]);
     for (let i = 0; i < diagonalSlabMats.length; i++) addRockCollider(rockProtoSlab, diagonalSlabMats[i]);
     for (let i = 0; i < meadowBoulderMats.length; i++) addRockCollider(rockProtoBoulder, meadowBoulderMats[i]);
+    for (let i = 0; i < roadArchBoulderMats.length; i++) addRockCollider(rockProtoBoulder, roadArchBoulderMats[i]);
     for (let i = 0; i < cairnMats.length; i++) addRockCollider(rockProtoCairn, cairnMats[i]);
 
     // 2) All streamed rockMeshes0/1 (s.rocks) using identical compose(pos, yawQuat, scale)
@@ -7561,9 +10588,26 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     lowGrassGeo.setAttribute('aGroundNorm', lowGroundNormAttr);
     lowGrassGeo.setAttribute('aFoosha', lowFooshaAttr);
 
+    // Archetype B & C low blue-green roadside shrubs hugging boulders & valley edges
+    if (roadShrubMats.length > 0) {
+      const roadShrubMesh = new THREE.InstancedMesh(shrubGeo, shrubMat, roadShrubMats.length);
+      for (let i = 0; i < roadShrubMats.length; i++) {
+        roadShrubMesh.setMatrixAt(i, roadShrubMats[i]);
+        roadShrubMesh.setColorAt(i, roadShrubCols[i]);
+      }
+      roadShrubMesh.count = roadShrubMats.length;
+      roadShrubMesh.instanceMatrix.needsUpdate = true;
+      if (roadShrubMesh.instanceColor) roadShrubMesh.instanceColor.needsUpdate = true;
+      roadShrubMesh.computeBoundingSphere();
+      roadShrubMesh.castShadow = false;
+      roadShrubMesh.renderOrder = 1;
+      scene.add(roadShrubMesh);
+    }
+
     const lowGrassMat = createGrassMaterial(SUN_DIR, 0x9fee4a, 62.0, LOW_GRASS_RADIUS_DEFAULT, 0.14, 0.42);
     const lowGrassMesh = new THREE.InstancedMesh(lowGrassGeo, lowGrassMat, maxL);
     lowGrassMesh.castShadow = false;
+    lowGrassMesh.receiveShadow = true;
     lowGrassMesh.renderOrder = 2;
     lowGrassMesh.frustumCulled = false;
 
@@ -7576,6 +10620,7 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     const tallGrassMat = createGrassMaterial(SUN_DIR, 0x9ae848, TALL_GRASS_RADIUS_DEFAULT - 55.0, TALL_GRASS_RADIUS_DEFAULT, 0.22, 0.52);
     const tallGrassMesh = new THREE.InstancedMesh(tallGrassGeo, tallGrassMat, maxT);
     tallGrassMesh.castShadow = false;
+    tallGrassMesh.receiveShadow = true;
     tallGrassMesh.renderOrder = 2;
     tallGrassMesh.frustumCulled = false;
 
@@ -7607,15 +10652,12 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       riverMat,
       terrainMat,
       broadImpostorMat,
-      pineImpostorMat,
       trunkMat0,
       trunkMat1,
       heroTrunkMat,
       broadCanopyMat0,
       broadCanopyMat1,
       heroCanopyMat,
-      pineCanopyMat0,
-      pineCanopyMat1,
       rockMat,
       seaStackMat,
       shrubMat,
@@ -7623,6 +10665,27 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       tallGrassMat,
       flowerMat,
     ];
+    const maybeBindCycle = (m: THREE.ShaderMaterial | null) => {
+      if (m) cycleBoundMaterials.push(m);
+    };
+    maybeBindCycle(tallOvalImpostorMat);
+    maybeBindCycle(pineImpostorMat);
+    maybeBindCycle(birchImpostorMat);
+    maybeBindCycle(birchTrunkMat0);
+    maybeBindCycle(birchTrunkMat1);
+    maybeBindCycle(bambooCulmMat0);
+    maybeBindCycle(bambooCulmMat1);
+    maybeBindCycle(bambooCanopyMat0);
+    maybeBindCycle(bambooCanopyMat1);
+    maybeBindCycle(umbrellaImpostorMat);
+    maybeBindCycle(palmImpostorMat);
+    maybeBindCycle(deadTreeImpostorMat);
+    maybeBindCycle(stumpMat0);
+    maybeBindCycle(stumpMat1);
+    maybeBindCycle(palmCanopyMat0);
+    maybeBindCycle(palmCanopyMat1);
+    maybeBindCycle(pineCanopyMat0);
+    maybeBindCycle(pineCanopyMat1);
     for (let i = 0; i < cycleBoundMaterials.length; i++) {
       Object.assign(cycleBoundMaterials[i].uniforms, cycleUniforms);
     }
@@ -7646,9 +10709,9 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     const _projScreenMat = new THREE.Matrix4();
     const _frustum = new THREE.Frustum();
     const _flowerPalette = [
-      new THREE.Color(0xfffdf4), // white daisy
-      new THREE.Color(0x75c9ff), // sky-blue flax
-      new THREE.Color(0xffe148), // golden buttercup
+      new THREE.Color(0xfffdf0), // delicate cream-white daisy
+      new THREE.Color(0x8ad1ff), // sky-blue tiny flax
+      new THREE.Color(0xffe46b), // soft yellow buttercup
     ];
     const _shrubLushColors = [
       new THREE.Color(0x3a9a36),
@@ -7660,6 +10723,7 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       new THREE.Color(0x6b6749),
     ];
     const _treeTintColor = new THREE.Color();
+    const _trunkTintColor = new THREE.Color();
 
     const lowSlotByKey = new Map<string, number>();
     const lowFreeSlots: number[] = [];
@@ -7714,8 +10778,13 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
         getDawnTerrainSmoothNormal(gx, gz, _triNormal);
         if (_triNormal.y < 0.78) continue;
 
-        const hScale = 0.68 + hash2d(gx * 2.9, gz * 3.7) * 0.88; // 0.28..0.92 u rich Windrise height mix
-        const wScale = 0.92 + hash2d(gz * 3.1, gx * 1.9) * 0.52;
+        const edgeBlend = Math.max(0, 1.0 - Math.max(0, rDist - DAWN_ROAD_HALF_WIDTH) / 4.2);
+        const archW = rDist < DAWN_ROAD_HALF_WIDTH + 6.0 ? getDawnRoadArchetypeWeights(gx, gz) : null;
+        const shadeEdgeBoost = edgeBlend * (archW ? 0.45 + archW.forest * 0.55 : 0.45);
+        // 0.24..0.58 u in open meadow, rising to 0.35..0.95 u along shaded borders/rocks/forest edges
+        const hBase = 0.46 + hash2d(gx * 2.9, gz * 3.7) * 0.62;
+        const hScale = hBase + shadeEdgeBoost * (0.28 + hash2d(gz * 5.3, gx * 2.1) * 0.32);
+        const wScale = 0.88 + hash2d(gz * 3.1, gx * 1.9) * 0.42;
         _dummyPos.set(gx, gy - 0.03, gz);
         _yawQuat.setFromAxisAngle(_upVec, hash2d(gx, gz) * Math.PI * 2);
         _dummyScale.set(wScale, hScale, wScale);
@@ -7942,16 +11011,23 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       _projScreenMat.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
       _frustum.setFromProjectionMatrix(_projScreenMat);
 
-      let bt0 = 0, bt1 = 0, bt2 = 0;
-      let pt0 = 0, pt1 = 0, pt2 = 0;
+      for (let g = 0; g < speciesGroupList.length; g++) {
+        speciesGroupList[g].c0 = 0;
+        speciesGroupList[g].c1 = 0;
+        speciesGroupList[g].c2 = 0;
+      }
       const r0c = [0, 0, 0];
       const r1c = [0, 0, 0];
       let sc = 0;
 
-      const t0Sq = (TREE_LOD0_DIST + LOD_CROSSFADE_BAND) ** 2;
-      const t0MinSq = Math.max(0, TREE_LOD0_DIST - LOD_CROSSFADE_BAND) ** 2;
-      const t1Sq = (TREE_LOD1_DIST + LOD_CROSSFADE_BAND) ** 2;
-      const t1MinSq = Math.max(0, TREE_LOD1_DIST - LOD_CROSSFADE_BAND) ** 2;
+      const t0ExitSq = (treeLod0Dist + 2.0) ** 2;
+      const t0EnterSq = Math.max(0, treeLod0Reenter - 2.0) ** 2;
+      const t0HystExitSq = treeLod0Dist * treeLod0Dist;
+      const t0HystEnterSq = treeLod0Reenter * treeLod0Reenter;
+      const t1ExitSq = (treeLod1Dist + 2.0) ** 2;
+      const t1EnterSq = Math.max(0, treeLod1Reenter - 2.0) ** 2;
+      const t1HystExitSq = treeLod1Dist * treeLod1Dist;
+      const t1HystEnterSq = treeLod1Reenter * treeLod1Reenter;
       const t2Sq = TREE_LOD2_DIST * TREE_LOD2_DIST;
       const r0Sq = ROCK_LOD0_DIST * ROCK_LOD0_DIST;
       const r1Sq = ROCK_LOD1_DIST * ROCK_LOD1_DIST;
@@ -7968,51 +11044,55 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
         for (let i = 0; i < s.trees.length; i++) {
           const tr = s.trees[i];
           if (tr.isHero) continue; // Rendered via dedicated monumental Windrise hero InstancedMeshes
+          const grp = speciesGroups[tr.species];
+          if (!grp) continue;
           const dSq = (tr.x - px) ** 2 + (tr.z - pz) ** 2;
-          if (dSq > t2Sq) continue;
+          if (dSq > t2Sq) {
+            tr.lodTier = 3;
+            continue;
+          }
+
+          // Update hysteresis tier (prevents flip-flopping right on distance seams)
+          const prevTier = tr.lodTier ?? (dSq <= t0HystExitSq ? 0 : dSq <= t1HystExitSq ? 1 : 2);
+          let nextTier: 0 | 1 | 2;
+          if (prevTier === 0) nextTier = dSq > t0HystExitSq ? (dSq > t1HystExitSq ? 2 : 1) : 0;
+          else if (prevTier === 1) nextTier = dSq < t0HystEnterSq ? 0 : dSq > t1HystExitSq ? 2 : 1;
+          else nextTier = dSq < t1HystEnterSq ? (dSq < t0HystEnterSq ? 0 : 1) : 2;
+          tr.lodTier = nextTier;
+
+          const drawT0 = nextTier === 0 || dSq <= t0ExitSq;
+          const drawT1 = nextTier === 1 || (dSq >= t0EnterSq && dSq <= t1ExitSq);
+          const drawT2 = nextTier === 2 || dSq >= t1EnterSq;
 
           _dummyPos.set(tr.x, tr.y, tr.z);
           _yawQuat.setFromAxisAngle(_upVec, tr.rotY);
           _dummyScale.set(tr.scaleXZ, tr.scaleY, tr.scaleXZ);
           _dummyMat.compose(_dummyPos, _yawQuat, _dummyScale);
           _treeTintColor.setHex(tr.tintHex);
+          _trunkTintColor.setHex(tr.trunkTintHex);
 
-          if (tr.kind === 0) {
-            if (dSq <= t0Sq && bt0 < MAX_T0) {
-              broadT0Trunk.setMatrixAt(bt0, _dummyMat);
-              broadT0Canopy.setMatrixAt(bt0, _dummyMat);
-              broadT0Canopy.setColorAt(bt0, _treeTintColor);
-              bt0++;
+          if (drawT0 && grp.c0 < grp.max0) {
+            grp.t0Trunk.setMatrixAt(grp.c0, _dummyMat);
+            grp.t0Trunk.setColorAt(grp.c0, _trunkTintColor);
+            if (grp.t0Canopy) {
+              grp.t0Canopy.setMatrixAt(grp.c0, _dummyMat);
+              grp.t0Canopy.setColorAt(grp.c0, _treeTintColor);
             }
-            if (dSq >= t0MinSq && dSq <= t1Sq && bt1 < MAX_T1) {
-              broadT1Trunk.setMatrixAt(bt1, _dummyMat);
-              broadT1Canopy.setMatrixAt(bt1, _dummyMat);
-              broadT1Canopy.setColorAt(bt1, _treeTintColor);
-              bt1++;
+            grp.c0++;
+          }
+          if (drawT1 && grp.c1 < grp.max1) {
+            grp.t1Trunk.setMatrixAt(grp.c1, _dummyMat);
+            grp.t1Trunk.setColorAt(grp.c1, _trunkTintColor);
+            if (grp.t1Canopy) {
+              grp.t1Canopy.setMatrixAt(grp.c1, _dummyMat);
+              grp.t1Canopy.setColorAt(grp.c1, _treeTintColor);
             }
-            if (dSq >= t1MinSq && bt2 < MAX_T2) {
-              broadT2Imp.setMatrixAt(bt2, _dummyMat);
-              broadT2Imp.setColorAt(bt2, _treeTintColor);
-              bt2++;
-            }
-          } else {
-            if (dSq <= t0Sq && pt0 < MAX_T0) {
-              pineT0Trunk.setMatrixAt(pt0, _dummyMat);
-              pineT0Canopy.setMatrixAt(pt0, _dummyMat);
-              pineT0Canopy.setColorAt(pt0, _treeTintColor);
-              pt0++;
-            }
-            if (dSq >= t0MinSq && dSq <= t1Sq && pt1 < MAX_T1) {
-              pineT1Trunk.setMatrixAt(pt1, _dummyMat);
-              pineT1Canopy.setMatrixAt(pt1, _dummyMat);
-              pineT1Canopy.setColorAt(pt1, _treeTintColor);
-              pt1++;
-            }
-            if (dSq >= t1MinSq && pt2 < MAX_T2) {
-              pineT2Imp.setMatrixAt(pt2, _dummyMat);
-              pineT2Imp.setColorAt(pt2, _treeTintColor);
-              pt2++;
-            }
+            grp.c1++;
+          }
+          if (drawT2 && grp.t2Imp && grp.c2 < grp.max2) {
+            grp.t2Imp.setMatrixAt(grp.c2, _dummyMat);
+            grp.t2Imp.setColorAt(grp.c2, _treeTintColor);
+            grp.c2++;
           }
         }
 
@@ -8046,47 +11126,35 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
         }
       }
 
-      broadT0Trunk.count = bt0;
-      broadT0Canopy.count = bt0;
-      broadT0Trunk.instanceMatrix.needsUpdate = true;
-      broadT0Canopy.instanceMatrix.needsUpdate = true;
-      if (broadT0Canopy.instanceColor) broadT0Canopy.instanceColor.needsUpdate = true;
-      broadT0Trunk.computeBoundingSphere();
-      broadT0Canopy.computeBoundingSphere();
-
-      broadT1Trunk.count = bt1;
-      broadT1Canopy.count = bt1;
-      broadT1Trunk.instanceMatrix.needsUpdate = true;
-      broadT1Canopy.instanceMatrix.needsUpdate = true;
-      if (broadT1Canopy.instanceColor) broadT1Canopy.instanceColor.needsUpdate = true;
-      broadT1Trunk.computeBoundingSphere();
-      broadT1Canopy.computeBoundingSphere();
-
-      broadT2Imp.count = bt2;
-      broadT2Imp.instanceMatrix.needsUpdate = true;
-      if (broadT2Imp.instanceColor) broadT2Imp.instanceColor.needsUpdate = true;
-      broadT2Imp.computeBoundingSphere();
-
-      pineT0Trunk.count = pt0;
-      pineT0Canopy.count = pt0;
-      pineT0Trunk.instanceMatrix.needsUpdate = true;
-      pineT0Canopy.instanceMatrix.needsUpdate = true;
-      if (pineT0Canopy.instanceColor) pineT0Canopy.instanceColor.needsUpdate = true;
-      pineT0Trunk.computeBoundingSphere();
-      pineT0Canopy.computeBoundingSphere();
-
-      pineT1Trunk.count = pt1;
-      pineT1Canopy.count = pt1;
-      pineT1Trunk.instanceMatrix.needsUpdate = true;
-      pineT1Canopy.instanceMatrix.needsUpdate = true;
-      if (pineT1Canopy.instanceColor) pineT1Canopy.instanceColor.needsUpdate = true;
-      pineT1Trunk.computeBoundingSphere();
-      pineT1Canopy.computeBoundingSphere();
-
-      pineT2Imp.count = pt2;
-      pineT2Imp.instanceMatrix.needsUpdate = true;
-      if (pineT2Imp.instanceColor) pineT2Imp.instanceColor.needsUpdate = true;
-      pineT2Imp.computeBoundingSphere();
+      for (let g = 0; g < speciesGroupList.length; g++) {
+        const grp = speciesGroupList[g];
+        grp.t0Trunk.count = grp.c0;
+        grp.t0Trunk.instanceMatrix.needsUpdate = true;
+        if (grp.t0Trunk.instanceColor) grp.t0Trunk.instanceColor.needsUpdate = true;
+        grp.t0Trunk.computeBoundingSphere();
+        if (grp.t0Canopy) {
+          grp.t0Canopy.count = grp.c0;
+          grp.t0Canopy.instanceMatrix.needsUpdate = true;
+          if (grp.t0Canopy.instanceColor) grp.t0Canopy.instanceColor.needsUpdate = true;
+          grp.t0Canopy.computeBoundingSphere();
+        }
+        grp.t1Trunk.count = grp.c1;
+        grp.t1Trunk.instanceMatrix.needsUpdate = true;
+        if (grp.t1Trunk.instanceColor) grp.t1Trunk.instanceColor.needsUpdate = true;
+        grp.t1Trunk.computeBoundingSphere();
+        if (grp.t1Canopy) {
+          grp.t1Canopy.count = grp.c1;
+          grp.t1Canopy.instanceMatrix.needsUpdate = true;
+          if (grp.t1Canopy.instanceColor) grp.t1Canopy.instanceColor.needsUpdate = true;
+          grp.t1Canopy.computeBoundingSphere();
+        }
+        if (grp.t2Imp) {
+          grp.t2Imp.count = grp.c2;
+          grp.t2Imp.instanceMatrix.needsUpdate = true;
+          if (grp.t2Imp.instanceColor) grp.t2Imp.instanceColor.needsUpdate = true;
+          grp.t2Imp.computeBoundingSphere();
+        }
+      }
 
       for (let v = 0; v < 3; v++) {
         rockMeshes0[v].count = r0c[v];
@@ -8704,23 +11772,59 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       cycleUniforms.uCycleMoonFactor.value = dayNight.moonFactor;
       cycleUniforms.uCycleSunY.value = dayNight.sunDir.y;
 
-      // Keep sun/moon key direction synced across ALL foliage, rock, grass & impostor materials
+      // Keep sun/moon key direction & hemi fill synced across ALL foliage, rock, grass & impostor materials
       trunkMat0.uniforms.uSunDir.value.set(dayNight.keyLightDir.x, dayNight.keyLightDir.y, dayNight.keyLightDir.z);
+      trunkMat0.uniforms.uCycleHemiSky.value.setRGB(dayNight.hemiSky.r, dayNight.hemiSky.g, dayNight.hemiSky.b);
       trunkMat1.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+      trunkMat1.uniforms.uCycleHemiSky.value.copy(trunkMat0.uniforms.uCycleHemiSky.value);
       heroTrunkMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+      heroTrunkMat.uniforms.uCycleHemiSky.value.copy(trunkMat0.uniforms.uCycleHemiSky.value);
+      if (birchTrunkMat0) {
+        birchTrunkMat0.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+        birchTrunkMat0.uniforms.uCycleHemiSky.value.copy(trunkMat0.uniforms.uCycleHemiSky.value);
+      }
+      if (birchTrunkMat1) {
+        birchTrunkMat1.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+        birchTrunkMat1.uniforms.uCycleHemiSky.value.copy(trunkMat0.uniforms.uCycleHemiSky.value);
+      }
+      bambooCulmMat0.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+      bambooCulmMat0.uniforms.uCycleHemiSky.value.copy(trunkMat0.uniforms.uCycleHemiSky.value);
+      bambooCulmMat1.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+      bambooCulmMat1.uniforms.uCycleHemiSky.value.copy(trunkMat0.uniforms.uCycleHemiSky.value);
+      if (stumpMat0) {
+        stumpMat0.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+        stumpMat0.uniforms.uCycleHemiSky.value.copy(trunkMat0.uniforms.uCycleHemiSky.value);
+      }
+      if (stumpMat1) {
+        stumpMat1.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+        stumpMat1.uniforms.uCycleHemiSky.value.copy(trunkMat0.uniforms.uCycleHemiSky.value);
+      }
       broadCanopyMat0.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
       broadCanopyMat1.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
       heroCanopyMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
-      pineCanopyMat0.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
-      pineCanopyMat1.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+      bambooCanopyMat0.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+      bambooCanopyMat1.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+      if (palmCanopyMat0) palmCanopyMat0.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+      if (palmCanopyMat1) palmCanopyMat1.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+      if (pineCanopyMat0) pineCanopyMat0.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+      if (pineCanopyMat1) pineCanopyMat1.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
       broadImpostorMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
-      pineImpostorMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+      if (tallOvalImpostorMat) tallOvalImpostorMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+      if (pineImpostorMat) pineImpostorMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+      if (birchImpostorMat) birchImpostorMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+      if (umbrellaImpostorMat) umbrellaImpostorMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+      if (palmImpostorMat) palmImpostorMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+      if (deadTreeImpostorMat) deadTreeImpostorMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
       rockMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
       seaStackMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
       shrubMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
       lowGrassMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
       tallGrassMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
       flowerMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+      // Warm hanging wooden lanterns turn on smoothly at ATARDECER / NOCHE / MADRUGADA and off at DÍA (no PointLight!)
+      const lanternGlow = smoothStep01((0.20 - dayNight.sunDir.y) / 0.24);
+      lanternGlassMat.uniforms.uLanternGlow.value = lanternGlow;
+      lanternHaloMat.uniforms.uLanternGlow.value = lanternGlow;
 
       // Dynamic sky/water/cloud/terrain uniforms (zero allocations)
       skyMat.uniforms.uSunDir.value.copy(sunState.dir);
@@ -8811,8 +11915,30 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       terrainMat.uniforms.uOuterShadow.value.setRGB(dayNight.shadowTint.r * 0.62, dayNight.shadowTint.g * 0.66, dayNight.shadowTint.b * 0.74);
       broadImpostorMat.uniforms.uShadowTint.value.copy(terrainMat.uniforms.uShadowTint.value);
       broadImpostorMat.uniforms.uOuterShadow.value.copy(terrainMat.uniforms.uOuterShadow.value);
-      pineImpostorMat.uniforms.uShadowTint.value.copy(terrainMat.uniforms.uShadowTint.value);
-      pineImpostorMat.uniforms.uOuterShadow.value.copy(terrainMat.uniforms.uOuterShadow.value);
+      if (tallOvalImpostorMat) {
+        tallOvalImpostorMat.uniforms.uShadowTint.value.copy(terrainMat.uniforms.uShadowTint.value);
+        tallOvalImpostorMat.uniforms.uOuterShadow.value.copy(terrainMat.uniforms.uOuterShadow.value);
+      }
+      if (pineImpostorMat) {
+        pineImpostorMat.uniforms.uShadowTint.value.copy(terrainMat.uniforms.uShadowTint.value);
+        pineImpostorMat.uniforms.uOuterShadow.value.copy(terrainMat.uniforms.uOuterShadow.value);
+      }
+      if (birchImpostorMat) {
+        birchImpostorMat.uniforms.uShadowTint.value.copy(terrainMat.uniforms.uShadowTint.value);
+        birchImpostorMat.uniforms.uOuterShadow.value.copy(terrainMat.uniforms.uOuterShadow.value);
+      }
+      if (umbrellaImpostorMat) {
+        umbrellaImpostorMat.uniforms.uShadowTint.value.copy(terrainMat.uniforms.uShadowTint.value);
+        umbrellaImpostorMat.uniforms.uOuterShadow.value.copy(terrainMat.uniforms.uOuterShadow.value);
+      }
+      if (palmImpostorMat) {
+        palmImpostorMat.uniforms.uShadowTint.value.copy(terrainMat.uniforms.uShadowTint.value);
+        palmImpostorMat.uniforms.uOuterShadow.value.copy(terrainMat.uniforms.uOuterShadow.value);
+      }
+      if (deadTreeImpostorMat) {
+        deadTreeImpostorMat.uniforms.uShadowTint.value.copy(terrainMat.uniforms.uShadowTint.value);
+        deadTreeImpostorMat.uniforms.uOuterShadow.value.copy(terrainMat.uniforms.uOuterShadow.value);
+      }
 
       sunOcclMat.uniforms.uSunColor.value.copy(sunState.color);
       godRayMat.uniforms.uSunColor.value.copy(sunState.color);
@@ -9649,8 +12775,12 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
         broadCanopyMat0.uniforms.uTime.value = simTime;
         broadCanopyMat1.uniforms.uTime.value = simTime;
         heroCanopyMat.uniforms.uTime.value = simTime;
-        pineCanopyMat0.uniforms.uTime.value = simTime;
-        pineCanopyMat1.uniforms.uTime.value = simTime;
+        bambooCanopyMat0.uniforms.uTime.value = simTime;
+        bambooCanopyMat1.uniforms.uTime.value = simTime;
+        if (palmCanopyMat0) palmCanopyMat0.uniforms.uTime.value = simTime;
+        if (palmCanopyMat1) palmCanopyMat1.uniforms.uTime.value = simTime;
+        if (pineCanopyMat0) pineCanopyMat0.uniforms.uTime.value = simTime;
+        if (pineCanopyMat1) pineCanopyMat1.uniforms.uTime.value = simTime;
         shrubMat.uniforms.uTime.value = simTime;
 
         if (!isSoftwareGl) {
