@@ -2142,77 +2142,135 @@ export function generateDawnTreePlacements(
     }
   }
 
-  // 4) Dedicated coastal palm pass — STRICTLY low sandy beach & shoreline strip ONLY (0 on mountains/Goa!)
+  // 4) Dedicated coastal palm pass — organic clusters (2–4) + lone palms leaning toward the sea
+  // Strictly dry sandy beach belt (waterLevel + 0.6 .. + 6.5 u, normal.y >= 0.78, 0 on cliffs/Goa/Gray)
   if (allowPalm) {
-    const palmStep = 21;
-    for (let z = DAWN_HEIGHTFIELD_MIN_Z + 90; z <= DAWN_HEIGHTFIELD_MAX_Z - 90; z += palmStep) {
-      for (let x = DAWN_HEIGHTFIELD_MIN_X + 90; x <= DAWN_HEIGHTFIELD_MAX_X - 90; x += palmStep) {
-        const px = x + (rng() - 0.5) * palmStep * 0.82;
-        const pz = z + (rng() - 0.5) * palmStep * 0.82;
-        if (!isInsideDawnIsland(px, pz)) continue;
-        if (Math.hypot(px - spawnX, pz - spawnZ) < 18.0) continue;
-        if (getDawnPathWorldDistance(px, pz) < 9.5) continue;
+    const computeSeaYaw = (px: number, pz: number, jitterRad: number): number => {
+      // Finite-difference gradient of coastSdf points downhill directly toward the ocean (coastSdf -> 0)
+      const eps = 2.0;
+      const gx = getDawnTerrainMask(px + eps, pz).coastSdf - getDawnTerrainMask(px - eps, pz).coastSdf;
+      const gz = getDawnTerrainMask(px, pz + eps).coastSdf - getDawnTerrainMask(px, pz - eps).coastSdf;
+      const seaLen = Math.hypot(gx, gz);
+      const seaAng = seaLen > 1e-4 ? Math.atan2(gz / seaLen, gx / seaLen) : Math.atan2(pz, px);
+      // Local PALM_CROWN_CENTER leans toward (1.36, 0.28) -> local lean angle atan2(0.28, 1.36)
+      const localLeanAng = Math.atan2(0.28, 1.36);
+      // Three.js Y rotation transforms (x, z) by angle -rotY in the XZ plane
+      return localLeanAng - seaAng + jitterRad;
+    };
 
-        const mask = getDawnTerrainMask(px, pz);
-        if (mask.goa > 0.10 || mask.gray > 0.10 || mask.dadan > 0.20) continue;
-        // Strict low sandy coastal belt only (never inland mountains or high cliffs!)
-        if (mask.coastSdf < -52 || mask.coastSdf > -5.5) continue;
-        const riverClr = mask.riverDist - mask.riverHalfWidth;
-        if (riverClr < 12.0) continue;
+    const pickPalmTint = (): number => {
+      const r = rng();
+      if (r < 0.12) return 0x91ab3c; // ~12% warm olive-gold accent
+      if (r < 0.46) return 0x43a63b; // bright tropical green
+      if (r < 0.76) return 0x2e8c48; // lush wet emerald
+      return 0x6fb83a; // sunlit lime
+    };
 
-        const py = getExactRenderSurfaceHeight(px, pz);
-        if (py < 1.15 || py > 7.6) continue;
-        getExactRenderSurfaceNormal(px, pz, nTmp);
-        if (nTmp.y < 0.84) continue;
-        if (!canFit(px, pz, 7.6)) continue;
-        if (rng() > 0.56) continue;
+    const isValidPalmSpot = (px: number, pz: number): { y: number; coastSdf: number; foosha: number } | null => {
+      if (!isInsideDawnIsland(px, pz)) return null;
+      if (Math.hypot(px - spawnX, pz - spawnZ) < 18.0) return null;
+      if (getDawnPathWorldDistance(px, pz) < 8.5) return null;
+      const m = getDawnTerrainMask(px, pz);
+      if (m.goa > 0.08 || m.gray > 0.08 || m.dadan > 0.18) return null;
+      // Keep strictly on dry beach just behind surf line (never submerged or deep inland)
+      if (m.coastSdf < -38.0 || m.coastSdf > -5.0) return null;
+      if (m.riverDist - m.riverHalfWidth < 11.0) return null;
+      const y = getExactRenderSurfaceHeight(px, pz);
+      if (y < DAWN_SEA_LEVEL + 0.6 || y > DAWN_SEA_LEVEL + 6.5) return null;
+      getExactRenderSurfaceNormal(px, pz, nTmp);
+      if (nTmp.y < 0.78) return null;
+      return { y, coastSdf: m.coastSdf, foosha: m.foosha };
+    };
 
-        const base = 1.02 + rng() * 0.44;
-        const scaleXZ = base * (0.92 + rng() * 0.14);
-        const scaleY = base * (0.96 + rng() * 0.26);
-        pushTree({
+    // Collect valid sandy shoreline anchors, prioritizing closer-to-water beach spots & visible bays
+    const palmCandidates: Array<{ x: number; z: number; y: number; priority: number }> = [];
+    const palmScanStep = 14;
+    for (let z = DAWN_HEIGHTFIELD_MIN_Z + 70; z <= DAWN_HEIGHTFIELD_MAX_Z - 70; z += palmScanStep) {
+      for (let x = DAWN_HEIGHTFIELD_MIN_X + 70; x <= DAWN_HEIGHTFIELD_MAX_X - 70; x += palmScanStep) {
+        const px = x + (rng() - 0.5) * palmScanStep * 0.78;
+        const pz = z + (rng() - 0.5) * palmScanStep * 0.78;
+        const info = isValidPalmSpot(px, pz);
+        if (!info) continue;
+        // Prefer closer-to-water beach rim + Foosha/eastern visible bays, keeping organic open stretches
+        const shoreScore = 0.55 + smoothstep(-36.0, -7.0, Math.min(-7.0, info.coastSdf)) * 0.45;
+        const bayBoost = info.foosha > 0.15 ? 0.35 : px > 0 ? 0.18 : 0.0;
+        const waveGap = Math.sin(px * 0.011 + pz * 0.013) * 0.5 + 0.5;
+        if (waveGap < 0.24 && info.foosha < 0.2) continue;
+        palmCandidates.push({
           x: px,
-          y: py,
           z: pz,
-          scaleXZ,
-          scaleY,
-          rotY: rng() * Math.PI * 2,
-          radius: 0.34 * scaleXZ,
+          y: info.y,
+          priority: shoreScore + bayBoost + rng() * 0.55,
+        });
+      }
+    }
+    // Sort deterministically by shoreline priority so we get balanced iconic groves across bays
+    palmCandidates.sort((a, b) => b.priority - a.priority);
+
+    const TARGET_PALMS = 74;
+    let placedPalms = 0;
+    const minGroupSpacing = 38.0;
+    const placedCenters: Array<[number, number]> = [];
+
+    for (let ci = 0; ci < palmCandidates.length && placedPalms < TARGET_PALMS; ci++) {
+      const cand = palmCandidates[ci];
+      // Leave wide open sandy beach stretches between palm clusters (~38 u apart)
+      let tooCloseCluster = false;
+      for (let k = 0; k < placedCenters.length; k++) {
+        if (Math.hypot(cand.x - placedCenters[k][0], cand.z - placedCenters[k][1]) < minGroupSpacing) {
+          tooCloseCluster = true;
+          break;
+        }
+      }
+      if (tooCloseCluster) continue;
+      if (!canFit(cand.x, cand.z, 6.2)) continue;
+
+      placedCenters.push([cand.x, cand.z]);
+      // Alternate natural clusters of 2–4 fanned palms (~72%) with dramatic lone palms (~28%)
+      const roll = rng();
+      const clusterSize = roll < 0.28 ? 1 : roll < 0.58 ? 2 : roll < 0.86 ? 3 : 4;
+      const baseScaleY = 0.92 + rng() * 0.62; // ~7.6..12.7 u (tall coastal hero palm)
+      const baseScaleXZ = 0.88 + rng() * 0.34;
+      const baseJitter = (rng() - 0.5) * 1.15; // +/- ~33 deg natural lateral lean around seaward vector
+      pushTree({
+        x: cand.x,
+        y: cand.y,
+        z: cand.z,
+        scaleXZ: baseScaleXZ,
+        scaleY: baseScaleY,
+        rotY: computeSeaYaw(cand.x, cand.z, baseJitter),
+        radius: 0.35 * baseScaleXZ,
+        kind: 0,
+        speciesHint: 'palm',
+        tintHex: pickPalmTint(),
+      });
+      placedPalms++;
+
+      for (let si = 1; si < clusterSize && placedPalms < TARGET_PALMS; si++) {
+        // Fan companions out naturally away from the primary trunk (3.2..7.2 u apart)
+        const ang = (si / Math.max(1, clusterSize - 1)) * Math.PI * 1.45 + rng() * 0.95;
+        const dist = 3.2 + rng() * 4.0;
+        const cx = cand.x + Math.cos(ang) * dist;
+        const cz = cand.z + Math.sin(ang) * dist;
+        const cInfo = isValidPalmSpot(cx, cz);
+        if (!cInfo || !canFit(cx, cz, 2.9)) continue;
+        // Fan lean angle slightly outward from cluster center while still biasing seaward
+        const fanBias = (si % 2 === 0 ? 1 : -1) * (0.44 + rng() * 0.28); // +/-25..41 deg fan
+        const cScaleY = 0.92 + rng() * 0.72; // ~7.6..13.5 u height variation
+        const cScaleXZ = 0.85 + rng() * 0.38;
+        pushTree({
+          x: cx,
+          y: cInfo.y,
+          z: cz,
+          scaleXZ: cScaleXZ,
+          scaleY: cScaleY,
+          rotY: computeSeaYaw(cx, cz, fanBias),
+          radius: 0.33 * cScaleXZ,
           kind: 0,
           speciesHint: 'palm',
-          tintHex: rng() < 0.55 ? 0x3d9e42 : 0x5cb342,
+          tintHex: pickPalmTint(),
         });
-
-        // Natural loose companion leaning palm (~45% chance)
-        if (rng() < 0.45) {
-          const ca = rng() * Math.PI * 2;
-          const cd = 5.4 + rng() * 4.8;
-          const cx = px + Math.cos(ca) * cd;
-          const cz = pz + Math.sin(ca) * cd;
-          if (!isInsideDawnIsland(cx, cz)) continue;
-          if (Math.hypot(cx - spawnX, cz - spawnZ) < 18.0) continue;
-          if (getDawnPathWorldDistance(cx, cz) < 9.5) continue;
-          const cm = getDawnTerrainMask(cx, cz);
-          if (cm.goa > 0.10 || cm.gray > 0.10 || cm.coastSdf < -52 || cm.coastSdf > -5.5) continue;
-          if (cm.riverDist - cm.riverHalfWidth < 12.0) continue;
-          const cy = getExactRenderSurfaceHeight(cx, cz);
-          if (cy < 1.15 || cy > 7.6) continue;
-          getExactRenderSurfaceNormal(cx, cz, nTmp);
-          if (nTmp.y < 0.84 || !canFit(cx, cz, 5.2)) continue;
-          const cBase = 0.78 + rng() * 0.30;
-          pushTree({
-            x: cx,
-            y: cy,
-            z: cz,
-            scaleXZ: cBase * (0.92 + rng() * 0.12),
-            scaleY: cBase * (0.94 + rng() * 0.24),
-            rotY: rng() * Math.PI * 2,
-            radius: 0.32 * cBase,
-            kind: 0,
-            speciesHint: 'palm',
-            tintHex: rng() < 0.5 ? 0x3d9e42 : 0x5cb342,
-          });
-        }
+        placedPalms++;
       }
     }
   }

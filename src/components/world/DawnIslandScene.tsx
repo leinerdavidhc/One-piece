@@ -39,6 +39,7 @@ import {
   type TreeSpeciesId,
   createSeededRng,
   generateDawnTreePlacements,
+  getDawnCoastSignedDistance,
   getDawnGroveDensity,
   getDawnGridVertexHeight,
   getDawnPathWorldDistance,
@@ -52,6 +53,7 @@ import {
   getRiverInfo,
   isInsideDawnIsland,
 } from './dawnTerrain';
+import { DawnAudioSystem, type DawnAudioFrameInput, type DawnSurfaceType } from './dawnAudio';
 import {
   bakeHemiOctahedralImpostor,
   createHemiOctImpostorMaterial,
@@ -121,8 +123,8 @@ const CAMERA_FAR = 2600.0;
 const AERIAL_NEAR = 280.0;
 const AERIAL_FAR = 1850.0;
 const SHADOW_FRUSTUM_HALF = 85.0;
-const SHADOW_NEAR = 1.0;
-const SHADOW_FAR = 300.0;
+const SHADOW_NEAR = 20.0;
+const SHADOW_FAR = 260.0;
 
 const SECTOR_SIZE = 120.0;
 const TREE_LOD0_DIST = 70.0;
@@ -353,21 +355,27 @@ const ROCK_LOD0_DIST = 180.0;
 const ROCK_LOD1_DIST = 1150.0;
 const SHRUB_LOD_DIST = 210.0;
 
-// Ring-buffered lush Windrise meadow layers around player (PC max carpet, ~58-60% on touch mobile)
-const GRASS_CELL_SIZE = 8.0;
-const MID_GRASS_CELL_SIZE = 16.0;
-const LOW_GRASS_RADIUS_DEFAULT = 80.0;
-const LOW_GRASS_RADIUS_LOW_FPS = 48.0;
-const TALL_GRASS_RADIUS_DEFAULT = 224.0;
-const TALL_GRASS_RADIUS_LOW_FPS = 136.0;
-const LOW_GRASS_PER_CELL_PC = 216; // dense living carpet inside 0..80 u on PC
-const LOW_GRASS_PER_CELL_MOBILE = 128; // ~59% of PC density on touch mobile
-const TALL_GRASS_PER_CELL_PC = 40; // rich mid/far meadow sweep 0..224 u on PC
-const TALL_GRASS_PER_CELL_MOBILE = 24; // ~60% of PC density on touch mobile
-const FLOWERS_PER_CELL_PC = 28; // tiny delicate dot-blossom drifts along sunny banks
-const FLOWERS_PER_CELL_MOBILE = 16; // ~57% of PC density on touch mobile
-const MAX_LOW_GRASS_CELLS = 441; // 21x21 toroidal wrap covering +/-80 u
-const MAX_TALL_GRASS_CELLS = 841; // 29x29 toroidal wrap covering +/-224 u
+// Ring-buffered lush Mondstadt-style meadow carpets around player (short, continuous, stratified jittered grid)
+const GRASS_CELL_SIZE = 5.0;
+const MID_GRASS_CELL_SIZE = 10.0;
+const LOW_GRASS_RADIUS_DEFAULT = 54.0;
+const LOW_GRASS_RADIUS_LOW_FPS = 28.0;
+const TALL_GRASS_RADIUS_DEFAULT = 120.0;
+const TALL_GRASS_RADIUS_LOW_FPS = 66.0;
+const LOW_GRASS_GRID_PC = 11; // 11x11 = 121 tufts/cell (4.84 tufts/m², ~24 blades/m²) inside 0..54 u on PC
+const LOW_GRASS_GRID_MOBILE = 10; // 10x10 = 100 tufts/cell (4.00 tufts/m², 0.50 u spacing) inside 0..28 u on mobile
+const LOW_GRASS_PER_CELL_PC = LOW_GRASS_GRID_PC * LOW_GRASS_GRID_PC;
+const LOW_GRASS_PER_CELL_MOBILE = LOW_GRASS_GRID_MOBILE * LOW_GRASS_GRID_MOBILE;
+const TALL_GRASS_GRID_PC = 10; // 10x10 = 100 tufts/cell (1.00 tuft/m²) NO_WIND mid ring on PC
+const TALL_GRASS_GRID_MOBILE = 10; // 10x10 = 100 tufts/cell (1.00 tuft/m²) NO_WIND mid ring on mobile
+const TALL_GRASS_PER_CELL_PC = TALL_GRASS_GRID_PC * TALL_GRASS_GRID_PC;
+const TALL_GRASS_PER_CELL_MOBILE = TALL_GRASS_GRID_MOBILE * TALL_GRASS_GRID_MOBILE;
+const FLOWERS_PER_CELL_PC = 12; // delicate micro-blossoms gated inside dense grass patches
+const FLOWERS_PER_CELL_MOBILE = 8;
+const MAX_LOW_GRASS_CELLS_PC = 448; // covers circle radius 57.5 u (≈415 cells)
+const MAX_LOW_GRASS_CELLS_MOBILE = 136; // covers circle radius 31.5 u (≈125 cells)
+const MAX_TALL_GRASS_CELLS_PC = 560; // covers circle radius 127 u (≈507 cells)
+const MAX_TALL_GRASS_CELLS_MOBILE = 180; // covers circle radius 73 u (≈167 cells)
 
 // Centralized sun state (prepared for future day/night cycle; fixed radiant daytime for now)
 const SUN_ELEV_RAD = (36 * Math.PI) / 180;
@@ -381,6 +389,7 @@ const SUN_COLOR = new THREE.Color(0xfff4da);
 const SUN_INTENSITY = 1.15;
 const SUN_OCC_DISTS = [24, 65, 120, 190, 275, 365, 450] as const;
 const OCCLUDER_LAYER = 1;
+const HERO_SHADOW_LAYER = 2;
 
 // Spawn along Foosha Village dirt road facing inland toward Mt. Corvo, Goa & cliffs
 export const DAWN_SPAWN_X = Number((62.5 * DAWN_SCALE_X).toFixed(2));
@@ -1775,10 +1784,10 @@ function createTerrainMaterial(
           col = mix(col, rSand, riverSand * smoothstep(0.76, 0.88, slopePerturbed));
         }
 
-        // 6) Fast baked seamless triplanar COOL SLATE ROCK (crisp grass lip cutting sharply at normal.y 0.68..0.80!)
-        float lipNoise = (fbm2(wp * 0.24 + vec2(wy * 0.08, -wy * 0.06)) - 0.5) * 0.035;
-        float lipSlope = slopePerturbed + lipNoise;
-        float rockMask = 1.0 - smoothstep(0.68, 0.80, lipSlope);
+        // 6) Fast baked seamless triplanar COOL SLATE ROCK (clean cut strictly below normal.y 0.78, zero lime bleed at night!)
+        float lipNoise = (fbm2(wp * 0.24 + vec2(wy * 0.08, -wy * 0.06)) - 0.5) * 0.028;
+        float lipSlope = min(slopePerturbed + lipNoise, n.y + 0.022);
+        float rockMask = 1.0 - smoothstep(0.70, 0.79, lipSlope);
         float lipAo = 0.0;
         if (rockMask > 0.01) {
           vec3 triW = pow(abs(n), vec3(4.0));
@@ -1861,7 +1870,7 @@ function createTerrainMaterial(
           );
           vec2 sc = vDirectionalShadowCoord[0].xy / max(vDirectionalShadowCoord[0].w, 1e-4);
           float scEdge = max(abs(sc.x - 0.5), abs(sc.y - 0.5));
-          shadowFactor = mix(1.0, shadowFactor, 1.0 - smoothstep(0.41, 0.495, scEdge));
+          shadowFactor = mix(1.0, shadowFactor, 1.0 - smoothstep(0.36, 0.495, scEdge));
         #endif
 
         vec3 sun = normalize(uSunDir);
@@ -1886,26 +1895,34 @@ function createTerrainMaterial(
         float baseLit = mix(mainBand * 0.60 + highBand * 0.40, softGroundBand, groundBlend);
         float litAmount = baseLit * mix(0.16, 1.0, shadowFactor);
 
-        // Deep chromatic shadows from live cycle (~18-32% luminance in shaded zones, zero beige wash!)
+        // Deep chromatic shadows from live cycle (luminous cool slate floor on rock faces, zero bright neon lime at night!)
         float outerMask = smoothstep(-0.42, -0.14, ndl);
         vec3 deepShadow = mix(uOuterShadow * 0.66, uShadowTint * 0.72, outerMask);
+        vec3 rockNightFloor = vec3(0.28, 0.36, 0.54);
+        vec3 rockDayFloor = vec3(0.42, 0.48, 0.58);
+        vec3 rockShadeFloor = mix(rockDayFloor, rockNightFloor, uCycleMoonFactor);
+        deepShadow = mix(deepShadow, max(deepShadow, rockShadeFloor * 0.85), rockMask);
         float sunScale = clamp(uSunIntensity / 1.15, 0.38, 1.38);
         float dayWarmT = smoothstep(0.16, 0.42, uCycleSunY);
         float sunsetT = (1.0 - dayWarmT) * (1.0 - uCycleMoonFactor);
         vec3 sunlitTint = mix(vec3(1.12, 1.05, 0.94), vec3(1.20, 1.16, 0.92), dayWarmT);
         sunlitTint = mix(sunlitTint, vec3(1.24, 0.98, 0.76), sunsetT * 0.65);
-        sunlitTint = mix(sunlitTint, vec3(0.84, 1.02, 1.26), uCycleMoonFactor * 0.85);
+        sunlitTint = mix(sunlitTint, vec3(0.72, 0.86, 1.12), uCycleMoonFactor * 0.88);
         vec3 litLight = sunlitTint * mix(vec3(1.0), uCycleKeyCol, 0.52) * sunScale;
+        // Suppress leftover bright lime grass/lip sheen along steep rocky slopes under moonlight
+        float steepNightCalm = (1.0 - smoothstep(0.72, 0.85, n.y)) * uCycleMoonFactor;
+        float colLuma = dot(col, vec3(0.299, 0.587, 0.114));
+        col = mix(col, vec3(colLuma) * vec3(0.72, 0.84, 1.08), steepNightCalm * 0.58);
         vec3 lightCol = mix(deepShadow, litLight, litAmount);
 
         // Subtle broad matte sun sheen across meadows & outcrops + Fresnel rim
         // Damp grazing specular/rim on dirt roads at low sun to prevent diagonal banding
         float roadLowSunAtten = 1.0 - roadMask * lowSunGround * 0.88;
         vec3 halfVec = normalize(sun + toCam);
-        float broadSheen = pow(max(dot(nShade, halfVec), 0.0), 14.0) * litAmount * (1.0 - roadMask * 0.6) * roadLowSunAtten * 0.075;
+        float broadSheen = pow(max(dot(nShade, halfVec), 0.0), 14.0) * litAmount * (1.0 - roadMask * 0.6) * roadLowSunAtten * 0.075 * (1.0 - steepNightCalm * 0.75);
         float rim = pow(1.0 - max(dot(n, toCam), 0.0), 3.0);
         float backSun = smoothstep(-0.1, 0.78, dot(viewDir, sun));
-        float rimAmt = rim * backSun * smoothstep(8.0, 92.0, wy + 18.0) * 0.24 * sunScale * roadLowSunAtten;
+        float rimAmt = rim * backSun * smoothstep(8.0, 92.0, wy + 18.0) * 0.24 * sunScale * roadLowSunAtten * (1.0 - steepNightCalm * 0.65);
 
         // Wet sand sky+sun Fresnel sheen (y = 0..1.1 u)
         vec3 wetRefl = vec3(0.0);
@@ -3470,10 +3487,11 @@ function createSeaStackMaterial(sunDir: THREE.Vector3, rockAlbedoTex: THREE.Data
         float wetBase = 1.0 - smoothstep(${DAWN_SEA_LEVEL.toFixed(2)}, ${(DAWN_SEA_LEVEL + 6.0).toFixed(2)}, vWorldPos.y);
         rock *= mix(vec3(0.92, 0.96, 1.04), vec3(0.56, 0.64, 0.74), wetBase * 0.65);
 
-        float ndl = smoothstep(0.02, 0.24, dot(n, sun));
-        vec3 shade = rock * uCycleShadowTint * 0.72;
-        vec3 lit = rock * mix(uCycleKeyCol * 1.06, vec3(1.06, 1.08, 1.12), 0.35);
-        vec3 col = mix(shade, lit, ndl) * mix(0.56, 1.06, clamp(uCycleLightScale, 0.0, 1.0));
+        float ndl = smoothstep(0.24, 0.72, dot(n, sun) * 0.5 + 0.5);
+        vec3 shadeFloor = mix(vec3(0.40, 0.46, 0.56), vec3(0.26, 0.34, 0.52), uCycleMoonFactor);
+        vec3 shade = rock * mix(shadeFloor, max(uCycleShadowTint * 1.12, shadeFloor * 0.76), 0.38);
+        vec3 lit = rock * mix(mix(vec3(1.06, 1.08, 1.10), uCycleKeyCol * 1.06, 0.38), mix(vec3(0.44, 0.54, 0.74), uCycleKeyCol * 0.62, 0.55), uCycleMoonFactor);
+        vec3 col = mix(shade, lit, ndl) * mix(0.64, 1.02, clamp(uCycleLightScale, 0.0, 1.0));
 
         // Animated white surf foam collar right at sea level
         float foamWave = sin(vWorldPos.x * 0.14 + vWorldPos.z * 0.11 - uTime * 1.9) * 0.65;
@@ -3498,128 +3516,173 @@ function createSeaStackMaterial(sunDir: THREE.Vector3, rockAlbedoTex: THREE.Data
 // ============================================================================
 
 function buildLowGrassGeometry(): THREE.BufferGeometry {
-  // Dense carpet clump: 4 slender curved blades, 3 vertical segments each (narrow base, organic arch, sharp tip -> 20 tris/clump)
+  // Fine Genshin/Mondstadt-style tuft: 10 slender needle-tapered blades
+  // (4 curved main blades x 3 tris + 6 fine filler blades x 1 tri = 18 tris/tuft)
+  // inside a compact ~0.55 u footprint with shared windward lean.
+  // Stores aBladeRoot (rigid arc bend pivot) and aBladeWidth (pure horizontal width offset for far AA).
   const positions: number[] = [];
   const uvs: number[] = [];
+  const bladeRoots: number[] = [];
+  const bladeWidths: number[] = [];
   const indices: number[] = [];
   let vi = 0;
 
-  const bladeCfg = [
-    { ang: 0.08, h: 0.48, arch: 0.16, r: 0.078, w: 0.025 },
-    { ang: 1.72, h: 0.58, arch: 0.21, r: 0.068, w: 0.023 },
-    { ang: 3.18, h: 0.40, arch: 0.14, r: 0.082, w: 0.022 },
-    { ang: 4.80, h: 0.52, arch: 0.19, r: 0.062, w: 0.024 },
+  const windAng = 0.55;
+  const bladeCfg: Array<{
+    ox: number;
+    oz: number;
+    h: number;
+    arch: number;
+    leanOff: number;
+    yaw: number;
+    w: number;
+    segs: 1 | 2;
+  }> = [
+    // 4 curved main blades (3 tris each = 12 tris) — baseWidth 0.032..0.038 u, midWidth 0.019..0.022 u, tip 0.0 u
+    { ox: -0.17, oz: -0.12, h: 0.34, arch: 0.11, leanOff: -0.16, yaw: 0.32, w: 0.018, segs: 2 },
+    { ox: 0.02, oz: -0.21, h: 0.38, arch: 0.13, leanOff: 0.12, yaw: 0.66, w: 0.019, segs: 2 },
+    { ox: 0.19, oz: -0.04, h: 0.35, arch: 0.12, leanOff: 0.20, yaw: 0.82, w: 0.017, segs: 2 },
+    { ox: -0.06, oz: 0.08, h: 0.31, arch: 0.10, leanOff: 0.03, yaw: 1.12, w: 0.016, segs: 2 },
+    // 6 fine filler blades (1 tri each = 6 tris) — baseWidth 0.026..0.030 u, tip 0.0 u
+    { ox: -0.23, oz: 0.05, h: 0.27, arch: 0.09, leanOff: -0.20, yaw: 0.44, w: 0.014, segs: 1 },
+    { ox: -0.09, oz: -0.24, h: 0.29, arch: 0.09, leanOff: -0.08, yaw: 0.94, w: 0.015, segs: 1 },
+    { ox: 0.14, oz: -0.22, h: 0.26, arch: 0.08, leanOff: 0.16, yaw: 0.50, w: 0.014, segs: 1 },
+    { ox: 0.24, oz: 0.11, h: 0.25, arch: 0.08, leanOff: 0.08, yaw: 0.72, w: 0.014, segs: 1 },
+    { ox: 0.08, oz: 0.20, h: 0.23, arch: 0.07, leanOff: -0.11, yaw: 0.28, w: 0.013, segs: 1 },
+    { ox: -0.14, oz: 0.22, h: 0.30, arch: 0.10, leanOff: -0.05, yaw: 1.04, w: 0.015, segs: 1 },
   ];
 
   for (let b = 0; b < bladeCfg.length; b++) {
     const cfg = bladeCfg[b];
-    const cos = Math.cos(cfg.ang);
-    const sin = Math.sin(cfg.ang);
-    const rx = -sin;
-    const rz = cos;
-    const ox = cos * cfg.r;
-    const oz = sin * cfg.r;
+    const leanAng = windAng + cfg.leanOff;
+    const lx = Math.cos(leanAng);
+    const lz = Math.sin(leanAng);
+    const rx = -Math.sin(cfg.yaw);
+    const rz = Math.cos(cfg.yaw);
     const w0 = cfg.w;
-    const w1 = cfg.w * 0.78;
-    const w2 = cfg.w * 0.42;
 
-    const r0x = ox;
-    const r0z = oz;
-    const r1x = ox + cos * cfg.arch * 0.20;
-    const r1z = oz + sin * cfg.arch * 0.20;
-    const r2x = ox + cos * cfg.arch * 0.58;
-    const r2z = oz + sin * cfg.arch * 0.58;
-    const r3x = ox + cos * cfg.arch;
-    const r3z = oz + sin * cfg.arch;
+    const r0x = cfg.ox;
+    const r0z = cfg.oz;
+    const r2x = cfg.ox + lx * cfg.arch;
+    const r2z = cfg.oz + lz * cfg.arch;
 
-    positions.push(
-      r0x - rx * w0, 0.0, r0z - rz * w0,
-      r0x + rx * w0, 0.0, r0z + rz * w0,
-      r1x - rx * w1, cfg.h * 0.34, r1z - rz * w1,
-      r1x + rx * w1, cfg.h * 0.34, r1z + rz * w1,
-      r2x - rx * w2, cfg.h * 0.72, r2z - rz * w2,
-      r2x + rx * w2, cfg.h * 0.72, r2z + rz * w2,
-      r3x, cfg.h, r3z,
-    );
-    uvs.push(
-      0, 0,
-      1, 0,
-      0, 0.34,
-      1, 0.34,
-      0, 0.72,
-      1, 0.72,
-      0.5, 1,
-    );
-    indices.push(
-      vi, vi + 1, vi + 2, vi + 1, vi + 3, vi + 2,
-      vi + 2, vi + 3, vi + 4, vi + 3, vi + 5, vi + 4,
-      vi + 4, vi + 5, vi + 6,
-    );
-    vi += 7;
+    if (cfg.segs === 2) {
+      const w1 = w0 * 0.58;
+      const r1x = cfg.ox + lx * cfg.arch * 0.36;
+      const r1z = cfg.oz + lz * cfg.arch * 0.36;
+
+      positions.push(
+        r0x - rx * w0, 0.0, r0z - rz * w0,
+        r0x + rx * w0, 0.0, r0z + rz * w0,
+        r1x - rx * w1, cfg.h * 0.56, r1z - rz * w1,
+        r1x + rx * w1, cfg.h * 0.56, r1z + rz * w1,
+        r2x, cfg.h, r2z,
+      );
+      uvs.push(
+        0, 0,
+        1, 0,
+        0, 0.56,
+        1, 0.56,
+        0.5, 1,
+      );
+      bladeWidths.push(
+        -rx * w0, -rz * w0,
+        rx * w0, rz * w0,
+        -rx * w1, -rz * w1,
+        rx * w1, rz * w1,
+        0, 0,
+      );
+      for (let k = 0; k < 5; k++) bladeRoots.push(cfg.ox, cfg.oz);
+      indices.push(
+        vi, vi + 1, vi + 2, vi + 1, vi + 3, vi + 2,
+        vi + 2, vi + 3, vi + 4,
+      );
+      vi += 5;
+    } else {
+      positions.push(
+        r0x - rx * w0, 0.0, r0z - rz * w0,
+        r0x + rx * w0, 0.0, r0z + rz * w0,
+        r2x, cfg.h, r2z,
+      );
+      uvs.push(
+        0, 0,
+        1, 0,
+        0.5, 1,
+      );
+      bladeWidths.push(
+        -rx * w0, -rz * w0,
+        rx * w0, rz * w0,
+        0, 0,
+      );
+      for (let k = 0; k < 3; k++) bladeRoots.push(cfg.ox, cfg.oz);
+      indices.push(vi, vi + 1, vi + 2);
+      vi += 3;
+    }
   }
 
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('aBladeRoot', new THREE.Float32BufferAttribute(bladeRoots, 2));
+  geo.setAttribute('aBladeWidth', new THREE.Float32BufferAttribute(bladeWidths, 2));
   geo.setIndex(indices);
   geo.computeVertexNormals();
   return geo;
 }
 
 function buildTallGrassGeometry(): THREE.BufferGeometry {
-  // Mid/far arching clump: 3 slender curved blades x 3 vertical segments (15 tris/clump, eliminates wide ribbon look)
+  // Lightweight slender mid-ring carpet: 5 thin single-triangle blades (5 tris/clump)
+  // baseWidth 0.042..0.052 u tapered to a single-vertex tip (0.0 u), shared windward lean
   const positions: number[] = [];
   const uvs: number[] = [];
+  const bladeRoots: number[] = [];
+  const bladeWidths: number[] = [];
   const indices: number[] = [];
   let vi = 0;
 
+  const windAng = 0.55;
   const bladeCfg = [
-    { ang: 0.24, h: 0.74, arch: 0.25, r: 0.088, w: 0.034 },
-    { ang: 2.38, h: 0.62, arch: 0.20, r: 0.095, w: 0.031 },
-    { ang: 4.35, h: 0.80, arch: 0.28, r: 0.075, w: 0.032 },
+    { ox: -0.20, oz: -0.10, h: 0.36, arch: 0.11, leanOff: -0.14, yaw: 0.34, w: 0.024 },
+    { ox: 0.03, oz: -0.22, h: 0.42, arch: 0.13, leanOff: 0.10, yaw: 0.72, w: 0.026 },
+    { ox: 0.20, oz: -0.05, h: 0.38, arch: 0.12, leanOff: 0.18, yaw: 0.96, w: 0.024 },
+    { ox: -0.05, oz: 0.12, h: 0.30, arch: 0.09, leanOff: -0.06, yaw: 1.18, w: 0.022 },
+    { ox: 0.12, oz: 0.20, h: 0.32, arch: 0.10, leanOff: 0.04, yaw: 0.52, w: 0.021 },
   ];
 
   for (let b = 0; b < bladeCfg.length; b++) {
     const cfg = bladeCfg[b];
-    const cos = Math.cos(cfg.ang);
-    const sin = Math.sin(cfg.ang);
-    const rx = -sin;
-    const rz = cos;
-    const ox = cos * cfg.r;
-    const oz = sin * cfg.r;
+    const leanAng = windAng + cfg.leanOff;
+    const lx = Math.cos(leanAng);
+    const lz = Math.sin(leanAng);
+    const rx = -Math.sin(cfg.yaw);
+    const rz = Math.cos(cfg.yaw);
     const w0 = cfg.w;
-    const w1 = cfg.w * 0.76;
-    const w2 = cfg.w * 0.40;
 
     positions.push(
-      ox - rx * w0, 0.0, oz - rz * w0,
-      ox + rx * w0, 0.0, oz + rz * w0,
-      ox + cos * cfg.arch * 0.22 - rx * w1, cfg.h * 0.36, oz + sin * cfg.arch * 0.22 - rz * w1,
-      ox + cos * cfg.arch * 0.22 + rx * w1, cfg.h * 0.36, oz + sin * cfg.arch * 0.22 + rz * w1,
-      ox + cos * cfg.arch * 0.62 - rx * w2, cfg.h * 0.72, oz + sin * cfg.arch * 0.62 - rz * w2,
-      ox + cos * cfg.arch * 0.62 + rx * w2, cfg.h * 0.72, oz + sin * cfg.arch * 0.62 + rz * w2,
-      ox + cos * cfg.arch, cfg.h, oz + sin * cfg.arch,
+      cfg.ox - rx * w0, 0.0, cfg.oz - rz * w0,
+      cfg.ox + rx * w0, 0.0, cfg.oz + rz * w0,
+      cfg.ox + lx * cfg.arch, cfg.h, cfg.oz + lz * cfg.arch,
     );
     uvs.push(
       0, 0,
       1, 0,
-      0, 0.36,
-      1, 0.36,
-      0, 0.72,
-      1, 0.72,
       0.5, 1,
     );
-    indices.push(
-      vi, vi + 1, vi + 2, vi + 1, vi + 3, vi + 2,
-      vi + 2, vi + 3, vi + 4, vi + 3, vi + 5, vi + 4,
-      vi + 4, vi + 5, vi + 6,
+    bladeWidths.push(
+      -rx * w0, -rz * w0,
+      rx * w0, rz * w0,
+      0, 0,
     );
-    vi += 7;
+    for (let k = 0; k < 3; k++) bladeRoots.push(cfg.ox, cfg.oz);
+    indices.push(vi, vi + 1, vi + 2);
+    vi += 3;
   }
 
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('aBladeRoot', new THREE.Float32BufferAttribute(bladeRoots, 2));
+  geo.setAttribute('aBladeWidth', new THREE.Float32BufferAttribute(bladeWidths, 2));
   geo.setIndex(indices);
   geo.computeVertexNormals();
   return geo;
@@ -3632,16 +3695,26 @@ function createGrassMaterial(
   fadeOuter: number,
   windAmp: number,
   backlightBoost: number,
+  options?: { enableWind?: boolean; holeInner?: number; holeOuter?: number },
 ): THREE.ShaderMaterial {
+  const enableWind = options?.enableWind !== false;
   const uniforms = THREE.UniformsUtils.merge([
     THREE.UniformsLib.lights,
     {
       uTime: { value: 0 },
       uSunDir: { value: sunDir.clone().normalize() },
       uPlayerPos: { value: new THREE.Vector3(0, -100, 0) },
+      uPlayerVelXZ: { value: new THREE.Vector2(0, 0) },
+      uImpulsePos: { value: new THREE.Vector3(0, -100, 0) },
+      uImpulseRadius: { value: 1.0 },
+      uImpulseStrength: { value: 0.0 },
+      uImpulseDirXZ: { value: new THREE.Vector2(0, 0) },
       uFadeInner: { value: fadeInner },
       uFadeOuter: { value: fadeOuter },
+      uHoleInner: { value: options?.holeInner ?? 0.0 },
+      uHoleOuter: { value: options?.holeOuter ?? 0.0 },
       uWindAmp: { value: windAmp },
+      uWindStrength: { value: 1.0 },
       uBacklight: { value: backlightBoost },
       uTipColor: { value: new THREE.Color(tipHex) },
     },
@@ -3650,6 +3723,7 @@ function createGrassMaterial(
   return new THREE.ShaderMaterial({
     lights: true,
     uniforms,
+    defines: enableWind ? undefined : { NO_WIND: '' },
     side: THREE.DoubleSide,
     vertexShader: /* glsl */ `
       #include <common>
@@ -3657,10 +3731,20 @@ function createGrassMaterial(
 
       uniform float uTime;
       uniform vec3 uPlayerPos;
+      uniform vec2 uPlayerVelXZ;
+      uniform vec3 uImpulsePos;
+      uniform float uImpulseRadius;
+      uniform float uImpulseStrength;
+      uniform vec2 uImpulseDirXZ;
       uniform float uFadeInner;
       uniform float uFadeOuter;
+      uniform float uHoleInner;
+      uniform float uHoleOuter;
       uniform float uWindAmp;
+      uniform float uWindStrength;
 
+      attribute vec2 aBladeRoot;
+      attribute vec2 aBladeWidth;
       attribute vec3 aGroundNorm;
       attribute float aFoosha;
 
@@ -3672,13 +3756,36 @@ function createGrassMaterial(
 
       void main() {
         vec4 baseWorld = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+        // Anchor ring fades to uPlayerPos (matches rebuildGrassRings center so camera offset never cuts a seam)
+        float dPlayer = length(baseWorld.xz - uPlayerPos.xz);
+        if (dPlayer >= uFadeOuter) {
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          return;
+        }
+        // Fast behind-camera & horizontal FOV early-out (skips wind/rasterization behind camera!)
         float dCam = length(baseWorld.xz - cameraPosition.xz);
-        // Smooth scaleY -> 0 fade in outer band so grass never pops off sharply
-        float distFade = 1.0 - smoothstep(uFadeInner, uFadeOuter, dCam);
+        if (dCam > 6.5) {
+          vec4 clipBase = projectionMatrix * viewMatrix * baseWorld;
+          if (clipBase.w < -1.5 || abs(clipBase.x) > clipBase.w * 1.28 + 2.0) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+          }
+        }
+        // Smooth outer scaleY -> 0 fade (and inner hole fade on mid ring overlapping near ring by ~6-8 u)
+        float distFade = 1.0 - smoothstep(uFadeInner, uFadeOuter, dPlayer);
+        float innerFade = uHoleOuter > 0.001 ? smoothstep(uHoleInner, uHoleOuter, dPlayer) : 1.0;
+        float scaleFade = distFade * innerFade;
+        if (scaleFade <= 0.01) {
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          return;
+        }
+        float xzFade = mix(0.76, 1.0, scaleFade);
+        // Subtle distance-only per-blade width AA (no thickening close-up, no tuft footprint/height growth)
+        float farWiden = mix(1.0, 1.48, smoothstep(11.0, 34.0, dCam));
         vec3 localPos = vec3(
-          position.x * mix(0.65, 1.0, distFade),
-          position.y * distFade,
-          position.z * mix(0.65, 1.0, distFade)
+          position.x * xzFade + aBladeWidth.x * (farWiden - 1.0) * xzFade,
+          position.y * scaleFade,
+          position.z * xzFade + aBladeWidth.y * (farWiden - 1.0) * xzFade
         );
 
         float h = uv.y;
@@ -3688,23 +3795,87 @@ function createGrassMaterial(
         vFoosha = aFoosha;
 
         vec4 worldPosition = instanceMatrix * vec4(localPos, 1.0);
-        // Giant slow Windrise meadow wave + crisp local flutter
-        float megaWave = sin(baseWorld.x * 0.032 + baseWorld.z * 0.024 - uTime * 1.15) * 0.5 + 0.5;
-        vMegaWave = megaWave;
-        float sway = (megaWave * 0.85 + 0.15) * uWindAmp
-                   + sin(baseWorld.x * 0.24 + baseWorld.z * 0.19 + uTime * 2.3) * (uWindAmp * 0.42);
-        worldPosition.x += sway * h * h * distFade;
-        worldPosition.z += sway * 0.58 * h * h * distFade;
+        #ifndef NO_WIND
+          // Rolling Mondstadt meadow wave + subtle local flutter
+          float megaWave = sin(baseWorld.x * 0.032 + baseWorld.z * 0.024 - uTime * 1.15) * 0.5 + 0.5;
+          vMegaWave = megaWave;
 
-        // Player radial push across 1.8 u radius when mannequin walks/runs through grass
-        vec2 toGrass = worldPosition.xz - uPlayerPos.xz;
-        float pDist = length(toGrass);
-        if (pDist < 1.8 && abs(worldPosition.y - uPlayerPos.y) < 1.65) {
-          float push = pow(1.0 - pDist / 1.8, 1.35) * h * 0.72;
-          vec2 pDir = toGrass / max(pDist, 0.001);
-          worldPosition.xz += pDir * push;
-          worldPosition.y -= push * 0.34;
-        }
+          // Rigid blade-root arc rotation (zero vertex stretching under both wind & footstep!)
+          if (h > 0.001) {
+            vec3 localRoot = vec3(aBladeRoot.x * xzFade, 0.0, aBladeRoot.y * xzFade);
+            vec3 rel = localPos - localRoot;
+            vec4 bladeRootWorld = instanceMatrix * vec4(localRoot, 1.0);
+            vec3 wRel = (instanceMatrix * vec4(rel, 0.0)).xyz;
+            float wLen = length(wRel);
+
+            if (wLen > 0.0005) {
+              float sway = ((megaWave * 0.85 + 0.15) * uWindAmp
+                         + sin(baseWorld.x * 0.24 + baseWorld.z * 0.19 + uTime * 2.3) * (uWindAmp * 0.35))
+                         * uWindStrength;
+              vec2 windDir = vec2(0.865, 0.502);
+              float windBend = sway * h * 1.25 * scaleFade;
+
+              // Subtle elastic grass parting strictly around ankles (no snow-crater / water-ripple ring)
+              vec2 toRoot = bladeRootWorld.xz - uPlayerPos.xz;
+              float dist = length(toRoot);
+              vec2 radialDir = (dist > 0.001) ? (toRoot / dist) : vec2(1.0, 0.0);
+              float pushRadius = 0.52;
+              float nearGround = 1.0 - smoothstep(0.42, 0.78, abs(uPlayerPos.y - bladeRootWorld.y));
+              float pushFactor = (1.0 - smoothstep(0.08, pushRadius, dist)) * nearGround;
+
+              // Bias push perpendicular to movement so legs gently part blades sideways instead of forming a crater
+              float speedXZ = length(uPlayerVelXZ);
+              float moveBlend = smoothstep(0.20, 1.80, speedXZ);
+              vec2 fwdDir = (speedXZ > 0.001) ? (uPlayerVelXZ / speedXZ) : vec2(0.0, 1.0);
+              vec2 sideDir = vec2(-fwdDir.y, fwdDir.x);
+              float sideSign = dot(toRoot, sideDir) >= 0.0 ? 1.0 : -1.0;
+              vec2 partDir = sideDir * sideSign;
+              vec2 pushDir = normalize(mix(radialDir, partDir, moveBlend * 0.78) + radialDir * 0.001);
+              float playerBend = min(pushFactor * h * 0.44, 0.45);
+
+              // Brief elastic air/impact pulse for landing, SLIDE, and low-altitude Geppo (0 cost when idle)
+              float impAngle = 0.0;
+              vec2 impDir = vec2(0.0);
+              if (uImpulseStrength > 0.002) {
+                vec2 toImp = bladeRootWorld.xz - uImpulsePos.xz;
+                float impDist = length(toImp);
+                float impNearY = 1.0 - smoothstep(0.65, 2.2, abs(uImpulsePos.y - bladeRootWorld.y));
+                float impFall = (1.0 - smoothstep(0.0, max(0.35, uImpulseRadius), impDist)) * impNearY;
+                vec2 impRad = (impDist > 0.001) ? (toImp / impDist) : vec2(1.0, 0.0);
+                impDir = length(uImpulseDirXZ) > 0.1 ? normalize(mix(impRad, uImpulseDirXZ, 0.55)) : impRad;
+                impAngle = min(impFall * uImpulseStrength * h * 0.58, 0.52);
+              }
+
+              vec2 tiltVec = windDir * windBend + pushDir * playerBend + impDir * impAngle;
+              float tiltMag = length(tiltVec);
+              float bendAngle = min(tiltMag, 0.92);
+              if (bendAngle > 0.0005) {
+                vec2 bDir = tiltVec / max(tiltMag, 0.0005);
+                float c = cos(bendAngle);
+                float s = sin(bendAngle);
+                float horiz = dot(wRel.xz, bDir);
+                vec2 perpXZ = wRel.xz - bDir * horiz;
+                float rotHoriz = horiz * c + wRel.y * s;
+                float rotY = -horiz * s + wRel.y * c;
+                vec3 bent = vec3(
+                  perpXZ.x + bDir.x * rotHoriz,
+                  max(0.02, rotY),
+                  perpXZ.y + bDir.y * rotHoriz
+                );
+                wRel = normalize(bent) * wLen;
+                if (wRel.y < 0.02) {
+                  float remXZ = sqrt(max(0.0, wLen * wLen - 0.0004));
+                  float curXZ = max(length(wRel.xz), 0.0001);
+                  wRel.xz = (wRel.xz / curXZ) * remXZ;
+                  wRel.y = 0.02;
+                }
+              }
+              worldPosition = vec4(bladeRootWorld.xyz + wRel, 1.0);
+            }
+          }
+        #else
+          vMegaWave = 0.52;
+        #endif
 
         // Smooth terrain normal used for shadowmap normalBias (zero blade acne / detached shadows)
         vec3 transformedNormal = normalize(mat3(viewMatrix) * gn);
@@ -3752,29 +3923,30 @@ function createGrassMaterial(
           );
           vec2 sc = vDirectionalShadowCoord[0].xy / max(vDirectionalShadowCoord[0].w, 1e-4);
           float scEdge = max(abs(sc.x - 0.5), abs(sc.y - 0.5));
-          shadowFactor = mix(1.0, shadowFactor, 1.0 - smoothstep(0.41, 0.495, scEdge));
+          shadowFactor = mix(1.0, shadowFactor, 1.0 - smoothstep(0.36, 0.495, scEdge));
         #endif
 
-        // Exact ground-synchronized root color (x0.82 soft root AO) rising to vibrant sunlit lime tip
-        vec3 rootCol = evalMeadowMacroColor(vWorldPos.xz, vFoosha) * 0.82;
-        vec3 col = mix(rootCol, uTipColor, smoothstep(0.10, 0.96, vHeight));
+        // Closely matched ground root (x0.94) rising gently to fresh green-lime tips (hides micro-gaps)
+        vec3 rootCol = evalMeadowMacroColor(vWorldPos.xz, vFoosha) * 0.94;
+        vec3 tipCol = mix(rootCol * vec3(1.16, 1.30, 0.92), uTipColor, 0.56);
+        vec3 col = mix(rootCol, tipCol, smoothstep(0.18, 0.94, vHeight));
 
-        // Real sun-vs-shadow contrast: deep cool blue-green shadow vs warm lime-yellow sunlit blades
+        // Cohesive sun-vs-shadow contrast synced across all 6 dayNightCycle.ts phases
         float gNdl = dot(normalize(vGroundNorm), sun) * 0.5 + 0.5;
-        float heightLift = mix(0.76, 1.08, smoothstep(0.08, 0.96, vHeight));
-        float sunLit = smoothstep(0.28, 0.72, gNdl) * mix(0.06, 1.0, shadowFactor);
-        vec3 coolShadow = mix(uCycleShadowTint * 0.56, vec3(0.16, 0.42, 0.58), dayWarm * 0.42);
-        vec3 warmSun = mix(uCycleKeyCol * 1.14, vec3(1.22, 1.18, 0.82), dayWarm * 0.46);
-        warmSun = mix(warmSun, vec3(0.60, 0.84, 1.16), uCycleMoonFactor * 0.72);
+        float heightLift = mix(0.86, 1.06, smoothstep(0.12, 0.94, vHeight));
+        float sunLit = smoothstep(0.28, 0.72, gNdl) * mix(0.08, 1.0, shadowFactor);
+        vec3 coolShadow = mix(uCycleShadowTint * 0.62, vec3(0.16, 0.42, 0.50), dayWarm * 0.35);
+        vec3 warmSun = mix(uCycleKeyCol * 1.08, vec3(1.06, 1.08, 0.90), dayWarm * 0.42);
+        warmSun = mix(warmSun, vec3(0.56, 0.80, 1.14), uCycleMoonFactor * 0.72);
         col *= mix(coolShadow, warmSun, clamp(sunLit, 0.0, 1.0)) * heightLift;
-        col *= mix(0.56, 1.08, clamp(uCycleLightScale, 0.0, 1.0));
-        // Rolling meadow wind wave sheen (stronger in sunlit patches)
-        col *= mix(0.92, 1.16, smoothstep(0.28, 0.86, vMegaWave) * mix(0.35, 1.0, shadowFactor));
+        col *= mix(0.58, 1.06, clamp(uCycleLightScale, 0.0, 1.0));
+        // Gentle rolling meadow wave sheen (stronger in sunlit patches)
+        col *= mix(0.95, 1.11, smoothstep(0.30, 0.85, vMegaWave) * mix(0.35, 1.0, shadowFactor));
 
         // Soft warm solar translucency on upper tips (suppressed strictly inside cast shadows)
-        float tipMask = smoothstep(0.45, 0.98, vHeight);
+        float tipMask = smoothstep(0.48, 0.98, vHeight);
         float backLight = pow(max(dot(viewDir, sun), 0.0), 3.0);
-        vec3 blTint = mix(vec3(0.80, 0.96, 0.24), uCycleKeyCol, mix(0.45, 0.75, uCycleMoonFactor));
+        vec3 blTint = mix(vec3(0.58, 0.90, 0.28), uCycleKeyCol, mix(0.45, 0.75, uCycleMoonFactor));
         col += blTint * backLight * tipMask * uBacklight * mix(0.30, 1.0, dayWarm) * shadowFactor;
 
         col = applyAerialPerspective(col, vWorldPos, viewDir, sun);
@@ -3821,40 +3993,37 @@ function buildFlowerGeometry(): THREE.BufferGeometry {
     vi += 3;
   };
 
-  // 2 delicate basal leaves rising from ground
-  for (let l = 0; l < 2; l++) {
-    const la = l * Math.PI + 0.5;
-    const lx = Math.cos(la), lz = Math.sin(la);
-    const rx = -lz * 0.024, rz = lx * 0.024;
-    pushTri(-rx, 0, -rz, rx, 0, rz, lx * 0.12, 0.14, lz * 0.12, 0, 0, 0, 0.45);
-  }
+  // 1 delicate basal leaf rising from ground
+  pushTri(-0.024, 0, -0.011, 0.024, 0, 0.011, 0.075, 0.11, -0.06, 0, 0, 0, 0.45);
 
-  // 3 tiny delicate dot-blossoms (0.052..0.082 u radius) at staggered heights & tilts
+  // 3 tiny delicate micro-blossoms (0.040..0.064 u radius, 0.22..0.34 u stems) nestled in short carpet (19 tris/bouquet)
   const blooms = [
-    { x: 0.0, z: 0.0, h: 0.44, r: 0.082, tiltX: 0.18, tiltZ: 0.10 },
-    { x: -0.11, z: 0.08, h: 0.34, r: 0.064, tiltX: -0.22, tiltZ: 0.25 },
-    { x: 0.10, z: -0.07, h: 0.28, r: 0.052, tiltX: 0.24, tiltZ: -0.20 },
+    { x: 0.0, z: 0.0, h: 0.34, r: 0.064, tiltX: 0.18, tiltZ: 0.10 },
+    { x: -0.095, z: 0.07, h: 0.27, r: 0.050, tiltX: -0.22, tiltZ: 0.25 },
+    { x: 0.085, z: -0.06, h: 0.22, r: 0.040, tiltX: 0.24, tiltZ: -0.20 },
   ];
 
   for (let bi = 0; bi < blooms.length; bi++) {
     const b = blooms[bi];
-    const stemW = 0.011;
-    const midX = b.x * 0.45;
-    const midZ = b.z * 0.45;
-    const midY = b.h * 0.52;
+    const stemW = 0.012;
     const rx = -b.z, rz = b.x;
     const rl = Math.hypot(rx, rz) || 1;
     const px = (rx / rl) * stemW;
     const pz = (rz / rl) * stemW;
 
-    // 2-segment slender curved green stem
-    pushTri(-px, 0, -pz, px, 0, pz, midX + px * 0.85, midY, midZ + pz * 0.85, 0, 0, 0, 0.5);
-    pushTri(-px, 0, -pz, midX + px * 0.85, midY, midZ + pz * 0.85, midX - px * 0.85, midY, midZ - pz * 0.85, 0, 0, 0.5, 0.5);
-    pushTri(midX - px * 0.85, midY, midZ - pz * 0.85, midX + px * 0.85, midY, midZ + pz * 0.85, b.x, b.h, b.z, 0, 0.5, 0.5, 1.0);
+    // 1-tri slender tapered green stem
+    pushTri(-px, 0, -pz, px, 0, pz, b.x, b.h, b.z, 0, 0, 0, 1.0);
 
-    // 5 cupped rounded mini-petals around flower center
-    const pCount = 5;
-    const rCenter = b.r * 0.32;
+    // 1 warm golden center cap + 4 cupped petals (5 tris/bloom)
+    const pCount = 4;
+    const rCenter = b.r * 0.30;
+    const cy = b.h + 0.015;
+    pushTri(
+      b.x - rCenter, cy, b.z,
+      b.x + rCenter, cy, b.z - rCenter * 0.6,
+      b.x + rCenter * 0.3, cy, b.z + rCenter,
+      2, 1.0, 1.0, 1.0,
+    );
     for (let pi = 0; pi < pCount; pi++) {
       const a0 = (pi / pCount) * Math.PI * 2;
       const a1 = ((pi + 0.5) / pCount) * Math.PI * 2;
@@ -3866,13 +4035,6 @@ function buildFlowerGeometry(): THREE.BufferGeometry {
       const x2 = b.x + Math.cos(a2) * rCenter;
       const z2 = b.z + Math.sin(a2) * rCenter;
 
-      // Tiny warm golden center button (part = 2)
-      pushTri(
-        b.x, b.h + 0.018, b.z,
-        x0, b.h + (x0 - b.x) * b.tiltX + (z0 - b.z) * b.tiltZ, z0,
-        x2, b.h + (x2 - b.x) * b.tiltX + (z2 - b.z) * b.tiltZ, z2,
-        2, 1.0, 1.0, 1.0,
-      );
       // Cupped petal (part = 1)
       pushTri(
         x0, b.h + (x0 - b.x) * b.tiltX + (z0 - b.z) * b.tiltZ, z0,
@@ -3922,19 +4084,48 @@ function createFlowerMaterial(sunDir: THREE.Vector3, fadeInner: number, fadeOute
           vPetalCol = vec3(1.0);
         #endif
         vec4 baseW = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+        float dPlayer = length(baseW.xz - uPlayerPos.xz);
+        if (dPlayer >= uFadeOuter) {
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          return;
+        }
         float dCam = length(baseW.xz - cameraPosition.xz);
-        float distFade = 1.0 - smoothstep(uFadeInner, uFadeOuter, dCam);
+        if (dCam > 6.5) {
+          vec4 clipBase = projectionMatrix * viewMatrix * baseW;
+          if (clipBase.w < -1.5 || abs(clipBase.x) > clipBase.w * 1.28 + 2.0) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+          }
+        }
+        float distFade = 1.0 - smoothstep(uFadeInner, uFadeOuter, dPlayer);
         vec3 lp = position * distFade;
         vec4 wp = instanceMatrix * vec4(lp, 1.0);
-        float sway = sin(baseW.x * 0.24 + baseW.z * 0.19 + uTime * 2.1) * 0.08 * aHeight * aHeight * distFade;
-        wp.x += sway;
-        wp.z += sway * 0.55;
-
-        vec2 toP = wp.xz - uPlayerPos.xz;
-        float pd = length(toP);
-        if (pd < 1.5 && abs(wp.y - uPlayerPos.y) < 1.5) {
-          float push = (1.0 - pd / 1.5) * aHeight * 0.45;
-          wp.xz += (toP / max(pd, 0.001)) * push;
+        vec3 wRel = wp.xyz - baseW.xyz;
+        float wLen = length(wRel);
+        if (wLen > 0.0005 && aHeight > 0.001) {
+          float sway = sin(baseW.x * 0.24 + baseW.z * 0.19 + uTime * 2.1) * 0.14 * aHeight * distFade;
+          vec2 toRoot = baseW.xz - uPlayerPos.xz;
+          float pd = length(toRoot);
+          vec2 pushDir = (pd > 0.001) ? (toRoot / pd) : vec2(1.0, 0.0);
+          float nearGround = 1.0 - smoothstep(0.95, 1.35, abs(uPlayerPos.y - baseW.y));
+          float pushFactor = (1.0 - smoothstep(0.18, 1.15, pd)) * nearGround;
+          vec2 tiltVec = vec2(0.865, 0.502) * sway + pushDir * (pushFactor * aHeight * 1.02);
+          float tiltMag = length(tiltVec);
+          float bendAngle = min(tiltMag, 1.10);
+          if (bendAngle > 0.0005) {
+            vec2 bDir = tiltVec / max(tiltMag, 0.0005);
+            float c = cos(bendAngle);
+            float s = sin(bendAngle);
+            float horiz = dot(wRel.xz, bDir);
+            vec2 perpXZ = wRel.xz - bDir * horiz;
+            vec3 bent = vec3(
+              perpXZ.x + bDir.x * (horiz * c + wRel.y * s),
+              max(0.02, -horiz * s + wRel.y * c),
+              perpXZ.y + bDir.y * (horiz * c + wRel.y * s)
+            );
+            wRel = normalize(bent) * wLen;
+          }
+          wp = vec4(baseW.xyz + wRel, 1.0);
         }
         vWorldPos = wp.xyz;
         vNormalW = normalize(mat3(instanceMatrix) * normal);
@@ -4255,8 +4446,8 @@ function buildLeafClusterTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTex
  */
 /**
  * Procedural 256x512 RGBA feathered palm frond atlas (SRGBColorSpace + RGB bleed):
- * Central fibrous rachis + 24 pairs of arched tapering pinnae leaflets with warm-neutral
- * green values tinted cleanly by instanceColor (#3D9E42 / #5CB342).
+ * Central fibrous rachis + 28 pairs of fuller arched pinnae leaflets (~65–75% opaque inside
+ * the frond silhouette so mipmaps never erase blades at distance) tinted by instanceColor.
  */
 function buildPalmFrondTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTexture {
   const w = 256;
@@ -4270,40 +4461,62 @@ function buildPalmFrondTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTextu
   const rng = createSeededRng(DAWN_TREE_SEED + 7331);
   const cx = w * 0.5;
   const baseY = h * 0.96;
-  const tipY = h * 0.04;
+  const tipY = h * 0.03;
 
-  // Draw 24 pairs of slender tapering pinnae leaflets radiating outward & forward along the rachis
-  const pairs = 24;
+  // Solid feathered inner frond web so mid-distance mipmaps hold ~65–75% lush silhouette
+  ctx.beginPath();
+  ctx.moveTo(cx, baseY + 4);
+  for (let s = 0; s <= 16; s++) {
+    const t = s / 16;
+    const py = baseY + (tipY - baseY) * t;
+    const env = Math.sin(Math.pow(t, 0.72) * Math.PI);
+    ctx.lineTo(cx - (12 + env * 44), py);
+  }
+  for (let s = 16; s >= 0; s--) {
+    const t = s / 16;
+    const py = baseY + (tipY - baseY) * t;
+    const env = Math.sin(Math.pow(t, 0.72) * Math.PI);
+    ctx.lineTo(cx + (12 + env * 44), py);
+  }
+  ctx.closePath();
+  const webGrad = ctx.createLinearGradient(cx, baseY, cx, tipY);
+  webGrad.addColorStop(0.0, 'rgb(118, 178, 96)');
+  webGrad.addColorStop(0.55, 'rgb(154, 218, 128)');
+  webGrad.addColorStop(1.0, 'rgb(186, 236, 152)');
+  ctx.fillStyle = webGrad;
+  ctx.fill();
+
+  // Draw 28 pairs of broad, lush pinnae leaflets radiating outward & forward along the rachis
+  const pairs = 28;
   for (let i = 0; i < pairs; i++) {
     const t = i / (pairs - 1); // 0 = base near trunk, 1 = frond tip
     const py = baseY + (tipY - baseY) * t;
-    const envelope = Math.sin(Math.pow(t, 0.72) * Math.PI);
-    const leafLen = (26 + envelope * 84) * (0.94 + rng() * 0.12);
-    const leafWid = 8.2 + envelope * 5.2;
+    const envelope = Math.sin(Math.pow(t, 0.70) * Math.PI);
+    const leafLen = (34 + envelope * 88) * (0.94 + rng() * 0.12);
+    const leafWid = 13.5 + envelope * 8.0;
 
     for (const side of [-1, 1] as const) {
-      // Slight upward/forward sweep along the frond axis
-      const sweepY = -leafLen * (0.28 + t * 0.52);
-      const endX = cx + side * leafLen * (1.0 - t * 0.28);
+      const sweepY = -leafLen * (0.26 + t * 0.50);
+      const endX = cx + side * leafLen * (1.0 - t * 0.26);
       const endY = py + sweepY;
       const midX = cx + side * leafLen * 0.52;
       const midY = py + sweepY * 0.34 - 4.0;
 
-      // Shadow underside layer -> sunlit neutral-green tip gradient so instanceColor stays crisp
-      const shade = 0.62 + t * 0.30 + (rng() - 0.5) * 0.08;
-      const r = Math.round(clamp(162 * shade, 0, 255));
-      const g = Math.round(clamp(232 * shade, 0, 255));
-      const b = Math.round(clamp(142 * shade, 0, 255));
+      // Shadow base -> sunlit neutral-green tip gradient so instanceColor drives East Blue hues cleanly
+      const shade = 0.68 + t * 0.28 + (rng() - 0.5) * 0.08;
+      const r = Math.round(clamp(168 * shade, 0, 255));
+      const g = Math.round(clamp(234 * shade, 0, 255));
+      const b = Math.round(clamp(144 * shade, 0, 255));
       const grad = ctx.createLinearGradient(cx, py, endX, endY);
-      grad.addColorStop(0, `rgb(${Math.round(r * 0.74)}, ${Math.round(g * 0.78)}, ${Math.round(b * 0.72)})`);
+      grad.addColorStop(0, `rgb(${Math.round(r * 0.76)}, ${Math.round(g * 0.80)}, ${Math.round(b * 0.74)})`);
       grad.addColorStop(0.55, `rgb(${r}, ${g}, ${b})`);
-      grad.addColorStop(1, `rgb(${Math.min(255, Math.round(r * 1.12))}, ${Math.min(255, Math.round(g * 1.08))}, ${Math.min(255, Math.round(b * 1.06))})`);
+      grad.addColorStop(1, `rgb(${Math.min(255, Math.round(r * 1.10))}, ${Math.min(255, Math.round(g * 1.07))}, ${Math.min(255, Math.round(b * 1.05))})`);
 
       ctx.fillStyle = grad;
       ctx.beginPath();
-      ctx.moveTo(cx, py - leafWid * 0.34);
-      ctx.quadraticCurveTo(midX, midY - leafWid * 0.58, endX, endY);
-      ctx.quadraticCurveTo(midX, midY + leafWid * 0.52, cx, py + leafWid * 0.48);
+      ctx.moveTo(cx, py - leafWid * 0.36);
+      ctx.quadraticCurveTo(midX, midY - leafWid * 0.62, endX, endY);
+      ctx.quadraticCurveTo(midX, midY + leafWid * 0.54, cx, py + leafWid * 0.50);
       ctx.closePath();
       ctx.fill();
     }
@@ -4311,12 +4524,12 @@ function buildPalmFrondTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTextu
 
   // Central woody-green rachis spine tapering cleanly to the tip
   ctx.beginPath();
-  ctx.moveTo(cx - 8, baseY + 6);
-  ctx.lineTo(cx - 1.5, tipY);
-  ctx.lineTo(cx + 1.5, tipY);
-  ctx.lineTo(cx + 8, baseY + 6);
+  ctx.moveTo(cx - 10, baseY + 6);
+  ctx.lineTo(cx - 2.2, tipY);
+  ctx.lineTo(cx + 2.2, tipY);
+  ctx.lineTo(cx + 10, baseY + 6);
   ctx.closePath();
-  ctx.fillStyle = 'rgb(112, 168, 86)';
+  ctx.fillStyle = 'rgb(122, 178, 92)';
   ctx.fill();
 
   // RGB bleed dilation prevents black alpha fringes across mipmaps
@@ -4938,6 +5151,73 @@ function buildBambooBarkTexture(renderer: THREE.WebGLRenderer): THREE.CanvasText
     ctx.fillRect(0, (ny - 4 + h) % h, w, 4);
     ctx.globalAlpha = 1.0;
   }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Procedural 128x256 seamless warm grey-sand palm bark texture (SRGBColorSpace):
+ * Base gradient (#8E7A61 -> #B19A7C) with distinct horizontal growth rings (#61503E)
+ * and subtle vertical fibrous streaks. Dark ring bands double as coconut cluster UV tone.
+ */
+function buildPalmBarkTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTexture {
+  const w = 128;
+  const h = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+  const rng = createSeededRng(DAWN_TREE_SEED + 6101);
+
+  ctx.fillStyle = '#9c876c';
+  ctx.fillRect(0, 0, w, h);
+
+  // 8 horizontal ringed segments seamless vertically
+  const ringCount = 8;
+  const bandH = h / ringCount;
+  for (let i = 0; i < ringCount; i++) {
+    const y0 = i * bandH;
+    const grad = ctx.createLinearGradient(0, y0, 0, y0 + bandH);
+    grad.addColorStop(0.0, '#61503e');
+    grad.addColorStop(0.16, '#8e7a61');
+    grad.addColorStop(0.58, '#b19a7c');
+    grad.addColorStop(0.86, '#968166');
+    grad.addColorStop(1.0, '#61503e');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, y0, w, bandH);
+
+    // Slight organic ring seam undulation
+    ctx.fillStyle = '#584836';
+    ctx.globalAlpha = 0.72;
+    ctx.beginPath();
+    ctx.moveTo(0, y0 + 2);
+    for (let x = 0; x <= w; x += 16) {
+      ctx.lineTo(x, y0 + 2 + Math.sin((x / w) * Math.PI * 2 + i * 1.3) * 1.4);
+    }
+    ctx.lineTo(w, y0 + 6);
+    ctx.lineTo(0, y0 + 6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.globalAlpha = 1.0;
+  }
+
+  // Subtle vertical fibrous palm striations
+  for (let i = 0; i < 120; i++) {
+    const x = rng() * w;
+    ctx.globalAlpha = 0.08 + rng() * 0.14;
+    ctx.fillStyle = rng() < 0.5 ? '#c4af90' : '#5e4d3a';
+    ctx.fillRect(x, 0, 1 + rng() * 2, h);
+  }
+  ctx.globalAlpha = 1.0;
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -5888,7 +6168,7 @@ function buildHeroBroadleafCanopyGeo(): THREE.BufferGeometry {
   return mergeGeos(cardGeos);
 }
 
-/** Bamboo culm: tall slender gently arched segmented stalk (11-18 u scaled, closed base under y = 0). */
+/** Bamboo culm: ultra-light tall slender arched stalk (5 sides x 4 segs = 40 tris LOD0, 5x3 = 30 tris LOD1). */
 function buildBambooCulmGeo(detail: 0 | 1): THREE.BufferGeometry {
   const high = detail === 0;
   const pts = [
@@ -5898,10 +6178,10 @@ function buildBambooCulmGeo(detail: 0 | 1): THREE.BufferGeometry {
     new THREE.Vector3(0.74, 11.4, 0.36),
     new THREE.Vector3(1.38, 14.3, 0.64),
   ];
-  return buildTaperedBranchTube(pts, 0.135, 0.052, high ? 10 : 5, high ? 7 : 5, 0.46, 0.02, 0.0, true);
+  return buildTaperedBranchTube(pts, 0.135, 0.052, high ? 4 : 3, 5, 0.46, 0.02, 0.0, false);
 }
 
-/** Bamboo upper-third airy canopy: 6 (LOD0) or 4 (LOD1) slender arched lanceolate leaf sprigs. */
+/** Bamboo upper-third airy canopy: 4 curved 2x1 cards (16 tris LOD0) or 3 1x1 cards (6 tris LOD1). */
 function buildBambooCanopyGeo(detail: 0 | 1): THREE.BufferGeometry {
   const high = detail === 0;
   const rng = createSeededRng(DAWN_TREE_SEED + (high ? 6611 : 6612));
@@ -5912,25 +6192,22 @@ function buildBambooCanopyGeo(detail: 0 | 1): THREE.BufferGeometry {
   const cardGeos: THREE.BufferGeometry[] = [];
   const anchors = high
     ? [
-        { x: 0.56, y: 10.1, z: 0.28, w: 2.35, h: 2.85, pitch: -0.35 },
-        { x: 0.72, y: 11.0, z: 0.36, w: 2.55, h: 3.10, pitch: -0.28 },
-        { x: 0.92, y: 12.0, z: 0.44, w: 2.65, h: 3.15, pitch: -0.22 },
-        { x: 1.12, y: 12.9, z: 0.54, w: 2.75, h: 3.25, pitch: -0.15 },
-        { x: 1.28, y: 13.7, z: 0.60, w: 2.55, h: 3.05, pitch: -0.08 },
-        { x: 1.40, y: 14.3, z: 0.65, w: 2.35, h: 2.85, pitch: 0.08 },
+        { x: 0.60, y: 10.4, z: 0.30, w: 2.85, h: 3.30, pitch: -0.32 },
+        { x: 0.88, y: 11.8, z: 0.42, w: 3.15, h: 3.55, pitch: -0.22 },
+        { x: 1.16, y: 13.0, z: 0.56, w: 3.10, h: 3.50, pitch: -0.12 },
+        { x: 1.38, y: 14.2, z: 0.64, w: 2.85, h: 3.25, pitch: 0.08 },
       ]
     : [
-        { x: 0.66, y: 10.7, z: 0.32, w: 2.85, h: 3.40, pitch: -0.28 },
-        { x: 0.96, y: 12.1, z: 0.46, w: 3.05, h: 3.55, pitch: -0.18 },
-        { x: 1.22, y: 13.2, z: 0.58, w: 3.05, h: 3.55, pitch: -0.08 },
-        { x: 1.40, y: 14.2, z: 0.65, w: 2.85, h: 3.25, pitch: 0.08 },
+        { x: 0.72, y: 11.0, z: 0.35, w: 3.25, h: 3.65, pitch: -0.26 },
+        { x: 1.08, y: 12.6, z: 0.52, w: 3.40, h: 3.75, pitch: -0.14 },
+        { x: 1.38, y: 14.1, z: 0.64, w: 3.10, h: 3.45, pitch: 0.06 },
       ];
 
   for (let i = 0; i < anchors.length; i++) {
     const a = anchors[i];
     const yaw = i * 2.15 + (rng() - 0.5) * 0.5;
-    const ox = Math.cos(yaw) * 0.55;
-    const oz = Math.sin(yaw) * 0.55;
+    const ox = Math.cos(yaw) * 0.58;
+    const oz = Math.sin(yaw) * 0.58;
     subCenter.set(a.x + ox, a.y, a.z + oz);
     q.setFromUnitVectors(new THREE.Vector3(0, 0, 1), new THREE.Vector3(Math.cos(yaw), 0.25, Math.sin(yaw)).normalize());
     e.set(a.pitch + (rng() - 0.5) * 0.28, (rng() - 0.5) * 0.32, (rng() - 0.5) * 0.24);
@@ -5941,7 +6218,7 @@ function buildBambooCanopyGeo(detail: 0 | 1): THREE.BufferGeometry {
         a.w, a.h, 0.58 + rng() * 0.16,
         q, subCenter, crownCenter, 9.5, 15.2,
         0.72 + rng() * 0.28, 0.48, false,
-        2, high ? 2 : 1,
+        high ? 2 : 1, 1,
       ),
     );
   }
@@ -6242,17 +6519,46 @@ const PALM_CROWN_CENTER = new THREE.Vector3(1.36, 8.22, 0.28);
 
 /**
  * Prototype F trunk (palm — coastal East Blue sandy shoreline only):
- * Slender curved trunk (7–8 rings LOD0 / 5 rings LOD1) with flared base buried below y = 0.
+ * Closed curved trunk (6 sides x 7 segs LOD0 / 5x5 LOD1, FrontSide, anchored at -1.20 u)
+ * with subtle S-curve flare base and 3 merged coconuts tucked right under PALM_CROWN_CENTER (0 extra draw calls).
  */
 function buildPalmTrunkGeo(detail: 0 | 1): THREE.BufferGeometry {
   const high = detail === 0;
-  return buildTaperedBranchTube([
-    new THREE.Vector3(0, -1.15, 0),
-    new THREE.Vector3(0.24, 1.40, 0.08),
+  const trunk = buildTaperedBranchTube([
+    new THREE.Vector3(0, -1.20, 0),
+    new THREE.Vector3(0.20, 1.35, 0.06),
     new THREE.Vector3(0.68, 4.15, 0.19),
-    new THREE.Vector3(1.12, 6.45, 0.26),
+    new THREE.Vector3(1.16, 6.48, 0.27),
     PALM_CROWN_CENTER.clone(),
-  ], 0.38, 0.18, high ? 8 : 5, high ? 7 : 5, 0.55, 0.34, 0.06, true, 5);
+  ], 0.36, 0.17, high ? 7 : 5, high ? 6 : 5, 0.62, 0.34, 0.05, true, 5);
+  if (!high) return trunk;
+
+  const parts: THREE.BufferGeometry[] = [trunk];
+  // 3 small coconuts (Icosahedron 0.22, 20 tris each) tucked beneath the frond node
+  const nutOffsets: Array<[number, number, number]> = [
+    [-0.18, -0.24, 0.18],
+    [0.20, -0.26, 0.08],
+    [-0.02, -0.32, -0.20],
+  ];
+  for (let i = 0; i < nutOffsets.length; i++) {
+    const nut = new THREE.IcosahedronGeometry(0.22, 0);
+    nut.scale(1.0, 1.12, 1.0);
+    nut.translate(
+      PALM_CROWN_CENTER.x + nutOffsets[i][0],
+      PALM_CROWN_CENTER.y + nutOffsets[i][1],
+      PALM_CROWN_CENTER.z + nutOffsets[i][2],
+    );
+    // Map coconut UVs onto the darker #61503E growth-ring band of palmBarkTex
+    const uvAttr = nut.getAttribute('uv');
+    if (uvAttr) {
+      for (let v = 0; v < uvAttr.count; v++) {
+        uvAttr.setXY(v, 0.5, 0.015);
+      }
+    }
+    nut.computeVertexNormals();
+    parts.push(nut);
+  }
+  return mergeGeos(parts);
 }
 
 /**
@@ -6470,6 +6776,7 @@ function createPineCanopyMaterial(
       uMipBoost: { value: mipBoost },
       uWindFadeStart: { value: windFadeStart },
       uWindFadeEnd: { value: windFadeEnd },
+      uWindStrength: { value: 1.0 },
     },
     side: THREE.DoubleSide,
     alphaTest: alphaTestVal,
@@ -6480,6 +6787,7 @@ function createPineCanopyMaterial(
       uniform float uTime;
       uniform float uWindFadeStart;
       uniform float uWindFadeEnd;
+      uniform float uWindStrength;
       attribute vec3 aCrownData;
       varying vec3 vNormalW;
       varying vec3 vWorldPos;
@@ -6508,8 +6816,8 @@ function createPineCanopyMaterial(
             float windDistFade = 1.0 - smoothstep(uWindFadeStart, uWindFadeEnd, baseDist);
             if (windDistFade > 0.001) {
               float topMask = clamp(aCrownData.y, 0.0, 1.0);
-              float crownSway = sin(uTime * 1.05 + baseW.x * 0.13 + baseW.z * 0.11) * 0.11 * topMask * windDistFade;
-              float tipFlutter = sin(uTime * 3.1 + baseW.x * 0.33 + windWeight * 6.28318 + position.y * 0.9) * 0.042 * windWeight * windDistFade;
+              float crownSway = sin(uTime * 1.05 + baseW.x * 0.13 + baseW.z * 0.11) * 0.11 * topMask * windDistFade * uWindStrength;
+              float tipFlutter = sin(uTime * 3.1 + baseW.x * 0.33 + windWeight * 6.28318 + position.y * 0.9) * 0.042 * windWeight * windDistFade * uWindStrength;
               p.x += crownSway + tipFlutter;
               p.z += crownSway * 0.52 + tipFlutter * 0.45;
               p.y += tipFlutter * 0.20;
@@ -6617,31 +6925,651 @@ function createPineCanopyMaterial(
   });
 }
 
-/** Volumetric stylized shrub (cluster of 4 overlapping spheres with bent normals). */
-function buildShrubGeo(): THREE.BufferGeometry {
-  const puffs = [
-    { x: 0.0, y: 0.52, z: 0.0, rx: 0.85, ry: 0.62, rz: 0.82 },
-    { x: -0.52, y: 0.36, z: 0.25, rx: 0.58, ry: 0.44, rz: 0.54 },
-    { x: 0.54, y: 0.38, z: -0.22, rx: 0.56, ry: 0.46, rz: 0.55 },
-    { x: 0.08, y: 0.35, z: -0.48, rx: 0.52, ry: 0.42, rz: 0.50 },
+/**
+ * Dedicated 512x512 painted shrub leaf cluster atlas (`SRGBColorSpace` + BFS RGB bleed).
+ * ~86 stylized oval/pointed leaves in 3 depth layers (0.28–0.40, 0.55–0.74, 0.84–1.00)
+ * with subtle midrib/side veins, edge contours, sunlit upper glints, jagged cutout perimeter
+ * with real alpha == 0 gaps (~74–80% interior coverage), and neutral-green tintable RGB.
+ */
+function buildBushLeafTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTexture {
+  const size = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+
+  const rng = createSeededRng(DAWN_TREE_SEED + 6109);
+
+  // Hidden woody inner twig scaffold (#4B392A) peeking subtly through deep leaf gaps
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = 'rgb(75, 57, 42)';
+  ctx.lineWidth = 8.0;
+  ctx.beginPath();
+  ctx.moveTo(256, 486);
+  ctx.quadraticCurveTo(252, 360, 256, 206);
+  ctx.stroke();
+
+  const innerTwigs: [number, number, number, number, number][] = [
+    [256, 412, 132, 326, 5.2],
+    [256, 404, 382, 320, 5.2],
+    [256, 336, 152, 224, 4.0],
+    [256, 326, 364, 218, 4.0],
+    [256, 272, 196, 148, 3.2],
+    [256, 266, 318, 146, 3.2],
   ];
-  const geos = puffs.map((p) => {
-    const g = new THREE.IcosahedronGeometry(1.0, 1);
-    g.scale(p.rx, p.ry, p.rz);
-    g.translate(p.x, p.y, p.z);
-    return g;
-  });
-  const merged = mergeGeos(geos);
-  const pos = merged.attributes.position;
-  const norm = merged.attributes.normal;
-  for (let i = 0; i < pos.count; i++) {
-    const vx = pos.getX(i);
-    const vy = pos.getY(i) * 1.15 + 0.35;
-    const vz = pos.getZ(i);
-    const len = Math.hypot(vx, vy, vz) || 1;
-    norm.setXYZ(i, vx / len, vy / len, vz / len);
+  for (let i = 0; i < innerTwigs.length; i++) {
+    const [x0, y0, x1, y1, lw] = innerTwigs[i];
+    ctx.lineWidth = lw;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.quadraticCurveTo((x0 + x1) * 0.5, (y0 + y1) * 0.5 + 16, x1, y1);
+    ctx.stroke();
   }
-  norm.needsUpdate = true;
+
+  // Paint one crisp oval/pointed leaf with contour, sunlit upper edge glint & subtle midrib
+  const drawBushLeaf = (
+    cx: number,
+    cy: number,
+    len: number,
+    wid: number,
+    ang: number,
+    shade01: number,
+    layer: 0 | 1 | 2,
+  ) => {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(ang);
+
+    const lumLo = layer === 0 ? 0.28 : layer === 1 ? 0.55 : 0.84;
+    const lumHi = layer === 0 ? 0.40 : layer === 1 ? 0.74 : 1.00;
+    const lum = lumLo + (lumHi - lumLo) * clamp(shade01, 0, 1);
+
+    // Neutral-green tintable tones (cool deep layer -> warm sunlit tips)
+    const rMul = layer === 0 ? 0.78 : layer === 1 ? 0.90 : 0.94;
+    const gMul = 1.0;
+    const bMul = layer === 0 ? 0.94 : layer === 1 ? 0.87 : 0.82;
+
+    const r = Math.min(252, Math.round(lum * 252 * (rMul + (rng() - 0.5) * 0.04)));
+    const g = Math.min(254, Math.round(lum * 252 * (gMul + (rng() - 0.5) * 0.03)));
+    const b = Math.min(248, Math.round(lum * 252 * (bMul + (rng() - 0.5) * 0.04)));
+
+    const grad = ctx.createLinearGradient(0, -wid * 0.45, len, wid * 0.45);
+    grad.addColorStop(0, `rgb(${Math.round(r * 0.76)}, ${Math.round(g * 0.80)}, ${Math.round(b * 0.86)})`);
+    grad.addColorStop(0.48, `rgb(${r}, ${g}, ${b})`);
+    grad.addColorStop(
+      1,
+      `rgb(${Math.min(255, Math.round(r * 1.12))}, ${Math.min(255, Math.round(g * 1.09))}, ${Math.min(255, Math.round(b * 1.02))})`,
+    );
+
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.bezierCurveTo(len * 0.24, -wid * 1.12, len * 0.66, -wid * 0.92, len, 0);
+    ctx.bezierCurveTo(len * 0.66, wid * 0.92, len * 0.24, wid * 1.12, 0, 0);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // Clean stylized edge contour to separate neighboring leaves clearly up close
+    ctx.strokeStyle =
+      layer === 0
+        ? `rgba(${Math.round(r * 0.45)}, ${Math.round(g * 0.50)}, ${Math.round(b * 0.56)}, 0.52)`
+        : `rgba(${Math.round(r * 0.48)}, ${Math.round(g * 0.54)}, ${Math.round(b * 0.52)}, 0.36)`;
+    ctx.lineWidth = layer === 0 ? 1.8 : 2.1;
+    ctx.stroke();
+
+    // Soft sunlit highlight glint along the upper half/edge on mid & front leaves
+    if (layer >= 1) {
+      ctx.fillStyle = `rgba(${Math.min(255, Math.round(r * 1.24 + 14))}, ${Math.min(
+        255,
+        Math.round(g * 1.18 + 16),
+      )}, ${Math.min(255, Math.round(b * 1.06 + 8))}, ${layer === 2 ? 0.34 : 0.20})`;
+      ctx.beginPath();
+      ctx.moveTo(len * 0.14, -wid * 0.12);
+      ctx.bezierCurveTo(len * 0.34, -wid * 0.72, len * 0.68, -wid * 0.62, len * 0.88, -wid * 0.08);
+      ctx.bezierCurveTo(len * 0.62, -wid * 0.28, len * 0.32, -wid * 0.32, len * 0.14, -wid * 0.12);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Subtle central midrib vein + two tiny lateral veins
+    ctx.strokeStyle =
+      layer === 2
+        ? `rgba(${Math.min(255, Math.round(r * 1.22 + 12))}, ${Math.min(255, Math.round(g * 1.20 + 10))}, ${Math.min(
+            255,
+            Math.round(b * 1.08 + 6),
+          )}, 0.52)`
+        : `rgba(${Math.round(r * 0.66)}, ${Math.round(g * 0.72)}, ${Math.round(b * 0.70)}, 0.48)`;
+    ctx.lineWidth = layer === 2 ? 1.65 : 1.35;
+    ctx.beginPath();
+    ctx.moveTo(len * 0.06, 0);
+    ctx.quadraticCurveTo(len * 0.52, -wid * 0.06, len * 0.91, 0);
+    ctx.stroke();
+
+    if (layer >= 1) {
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.moveTo(len * 0.36, -wid * 0.02);
+      ctx.lineTo(len * 0.56, -wid * 0.44);
+      ctx.moveTo(len * 0.38, wid * 0.02);
+      ctx.lineTo(len * 0.58, wid * 0.42);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  };
+
+  // Place bouquet anchored at bottom-center (256, 308 center, leaves radiating up/out with serrated gaps)
+  const bouquetCx = 256;
+  const bouquetCy = 296;
+
+  // Layer 0 (26 deep shadow core leaves)
+  for (let i = 0; i < 26; i++) {
+    const t = i / 26;
+    const ang = t * Math.PI * 2 + (rng() - 0.5) * 0.34;
+    const rad = 18 + Math.pow(rng(), 0.7) * 108;
+    const lx = bouquetCx + Math.cos(ang) * rad * 1.06;
+    const ly = bouquetCy + Math.sin(ang) * rad * 0.92;
+    const len = 62 + rng() * 34;
+    const wid = len * (0.36 + rng() * 0.11);
+    const leafAng = Math.atan2(ly - 432, lx - bouquetCx) + (rng() - 0.5) * 0.55;
+    drawBushLeaf(lx, ly, len, wid, leafAng, rng(), 0);
+  }
+
+  // Layer 1 (34 main mid-body bouquet leaves)
+  for (let i = 0; i < 34; i++) {
+    const t = i / 34;
+    const ang = t * Math.PI * 2 + (rng() - 0.5) * 0.28;
+    const rad = 26 + Math.pow(rng(), 0.65) * 124;
+    const lx = bouquetCx + Math.cos(ang) * rad * 1.12;
+    const ly = bouquetCy + Math.sin(ang) * rad * 0.98;
+    const len = 58 + rng() * 36;
+    const wid = len * (0.34 + rng() * 0.12);
+    const outAng = Math.atan2(ly - 418, lx - bouquetCx) + (rng() - 0.5) * 0.48;
+    drawBushLeaf(lx, ly, len, wid, outAng, 0.2 + 0.8 * (1 - clamp((ly - 90) / 360, 0, 1)), 1);
+  }
+
+  // Layer 2 (26 bright outer/front leaves jutting outward to break the silhouette cleanly)
+  for (let i = 0; i < 26; i++) {
+    const isCrownRim = i < 16;
+    const ang = isCrownRim
+      ? -Math.PI * 1.08 + (i / 15) * Math.PI * 1.16 + (rng() - 0.5) * 0.18
+      : (i / 10) * Math.PI * 2 + (rng() - 0.5) * 0.35;
+    const rad = isCrownRim ? 82 + rng() * 78 : 16 + rng() * 94;
+    const lx = bouquetCx + Math.cos(ang) * rad * 1.14;
+    const ly = bouquetCy + Math.sin(ang) * rad * 0.98 + (isCrownRim ? -8 : 10);
+    const len = isCrownRim ? 60 + rng() * 32 : 50 + rng() * 28;
+    const wid = len * (0.31 + rng() * 0.11);
+    const outAng = ang + (rng() - 0.5) * 0.36;
+    drawBushLeaf(lx, ly, len, wid, outAng, 0.35 + rng() * 0.65, 2);
+  }
+
+  // Mandatory BFS RGB bleed into every alpha == 0 pixel to prevent dark/white mipmap halos
+  const img = ctx.getImageData(0, 0, size, size);
+  dilateRgbaBleed(img.data, size);
+  ctx.putImageData(img, 0, 0);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Seamless 256x256 painted shrub interior leaf texture (`SRGBColorSpace`, opaque RGB).
+ * Same oval/pointed leaf + contour + midrib style as `bushLeafTex`, packed 100% seamlessly
+ * in 3 overlapping layers (luminance 0.30–0.66) so the multi-lobe core reads as dense shaded
+ * foliage inside the fluffy outer cards (never flat solid green).
+ */
+function buildBushCoreTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  // Cool deep mossy shadow base behind tightly packed leaves
+  ctx.fillStyle = 'rgb(48, 68, 54)';
+  ctx.fillRect(0, 0, size, size);
+
+  const rng = createSeededRng(DAWN_TREE_SEED + 6229);
+
+  const drawWrappedLeaf = (
+    cx: number,
+    cy: number,
+    len: number,
+    wid: number,
+    ang: number,
+    shade01: number,
+    layer: 0 | 1 | 2,
+  ) => {
+    const lumLo = layer === 0 ? 0.30 : layer === 1 ? 0.42 : 0.54;
+    const lumHi = layer === 0 ? 0.42 : layer === 1 ? 0.56 : 0.66;
+    const lum = lumLo + (lumHi - lumLo) * clamp(shade01, 0, 1);
+
+    const rMul = layer === 0 ? 0.78 : layer === 1 ? 0.86 : 0.90;
+    const gMul = 1.0;
+    const bMul = layer === 0 ? 0.96 : layer === 1 ? 0.91 : 0.88;
+
+    const r = Math.min(220, Math.round(lum * 252 * (rMul + (rng() - 0.5) * 0.04)));
+    const g = Math.min(230, Math.round(lum * 252 * (gMul + (rng() - 0.5) * 0.03)));
+    const b = Math.min(220, Math.round(lum * 252 * (bMul + (rng() - 0.5) * 0.04)));
+
+    // Tile across edges so wrapping is 100% seamless
+    for (let ox = -size; ox <= size; ox += size) {
+      for (let oy = -size; oy <= size; oy += size) {
+        const px = cx + ox;
+        const py = cy + oy;
+        if (px < -len || px > size + len || py < -len || py > size + len) continue;
+        ctx.save();
+        ctx.translate(px, py);
+        ctx.rotate(ang);
+
+        const grad = ctx.createLinearGradient(0, -wid * 0.45, len, wid * 0.45);
+        grad.addColorStop(0, `rgb(${Math.round(r * 0.72)}, ${Math.round(g * 0.78)}, ${Math.round(b * 0.84)})`);
+        grad.addColorStop(0.52, `rgb(${r}, ${g}, ${b})`);
+        grad.addColorStop(
+          1,
+          `rgb(${Math.min(240, Math.round(r * 1.10))}, ${Math.min(240, Math.round(g * 1.08))}, ${Math.min(
+            240,
+            Math.round(b * 1.02),
+          )})`,
+        );
+
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.bezierCurveTo(len * 0.24, -wid * 1.12, len * 0.66, -wid * 0.92, len, 0);
+        ctx.bezierCurveTo(len * 0.66, wid * 0.92, len * 0.24, wid * 1.12, 0, 0);
+        ctx.closePath();
+        ctx.fillStyle = grad;
+        ctx.fill();
+
+        // Crisp subtle leaf edge contour & micro-shadow
+        ctx.strokeStyle = `rgba(${Math.round(r * 0.44)}, ${Math.round(g * 0.49)}, ${Math.round(b * 0.56)}, 0.46)`;
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+
+        // Subtle midrib vein
+        ctx.strokeStyle =
+          layer === 2
+            ? `rgba(${Math.min(245, Math.round(r * 1.18 + 8))}, ${Math.min(245, Math.round(g * 1.16 + 8))}, ${Math.min(
+                245,
+                Math.round(b * 1.08 + 6),
+              )}, 0.42)`
+            : `rgba(${Math.round(r * 0.64)}, ${Math.round(g * 0.70)}, ${Math.round(b * 0.68)}, 0.42)`;
+        ctx.lineWidth = 1.15;
+        ctx.beginPath();
+        ctx.moveTo(len * 0.08, 0);
+        ctx.quadraticCurveTo(len * 0.52, -wid * 0.05, len * 0.90, 0);
+        ctx.stroke();
+
+        ctx.restore();
+      }
+    }
+  };
+
+  // 3 dense overlapping seamless layers (~152 compact leaves)
+  const counts: [number, number, number] = [48, 58, 46];
+  for (let l = 0; l < 3; l++) {
+    const layer = l as 0 | 1 | 2;
+    const n = counts[l];
+    for (let i = 0; i < n; i++) {
+      const cx = rng() * size;
+      const cy = rng() * size;
+      const len = 34 + rng() * 18 - l * 3;
+      const wid = len * (0.35 + rng() * 0.12);
+      const ang = rng() * Math.PI * 2;
+      drawWrappedLeaf(cx, cy, len, wid, ang, rng(), layer);
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
+  tex.needsUpdate = true;
+  return tex;
+}
+
+// Shared multi-lobe envelope parameters & helpers (core and cards align to the millimeter!)
+const BUSH_REF_HEIGHT = 0.96;
+const BUSH_LOBES: ReadonlyArray<{ cx: number; cy: number; cz: number; rx: number; ry: number; rz: number; seed: number }> = [
+  { cx: 0.0, cy: 0.34, cz: 0.0, rx: 0.76, ry: 0.58, rz: 0.72, seed: 1.1 },     // main wide dome
+  { cx: -0.46, cy: 0.25, cz: 0.20, rx: 0.52, ry: 0.44, rz: 0.48, seed: 3.7 },  // left-front shoulder
+  { cx: 0.44, cy: 0.27, cz: -0.18, rx: 0.50, ry: 0.46, rz: 0.48, seed: 6.4 },  // right-back shoulder
+];
+
+function bushLobePerturb(dx: number, dy: number, dz: number, seed: number): number {
+  const n =
+    0.55 * Math.sin(dx * 3.7 + dy * 2.9 + seed) * Math.cos(dz * 3.3 - seed * 0.7) +
+    0.45 * Math.sin(dz * 4.5 - dx * 2.3 + seed * 1.4);
+  return 1.0 + n * 0.11; // ±11% smooth puffy organic bulge
+}
+
+/** Shared upward-biased spherical normal from virtual center (0, -0.30 * H, 0). */
+function computeSharedBushNormal(x: number, y: number, z: number, out: [number, number, number]): void {
+  const cy = y + 0.30 * BUSH_REF_HEIGHT;
+  const cl = Math.hypot(x, cy, z) || 1;
+  const nx = (x / cl) * 0.54;
+  const ny = (cy / cl) * 0.54 + 0.46;
+  const nz = (z / cl) * 0.54;
+  const nl = Math.hypot(nx, ny, nz) || 1;
+  out[0] = nx / nl;
+  out[1] = ny / nl;
+  out[2] = nz / nl;
+}
+
+/**
+ * Malla A — Opaque multi-lobe textured bush core (`128 tris/shrub`):
+ * 1 main dome SphereGeometry(1, 7, 5) + 2 asymmetric shoulder SphereGeometry(1, 6, 4),
+ * perturbed smoothly (±11%), sunk to -0.16 u, with internal AO & lobe geometric normals
+ * for seamless triplanar leaf mapping in `bushCoreMat`.
+ */
+function buildBushCoreGeo(): THREE.BufferGeometry {
+  const lobeSegs: ReadonlyArray<[number, number]> = [
+    [7, 5], // 56 tris
+    [6, 4], // 36 tris
+    [6, 4], // 36 tris -> total 128 tris
+  ];
+  const parts: Array<{ geo: THREE.BufferGeometry; lobeIdx: number }> = [];
+  for (let l = 0; l < BUSH_LOBES.length; l++) {
+    const lb = BUSH_LOBES[l];
+    const [wSeg, hSeg] = lobeSegs[l];
+    const g = new THREE.SphereGeometry(1.0, wSeg, hSeg);
+    const pos = g.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      const dx = pos.getX(i);
+      const dy = pos.getY(i);
+      const dz = pos.getZ(i);
+      const k = bushLobePerturb(dx, dy, dz, lb.seed);
+      const vx = lb.cx + dx * lb.rx * k;
+      // Gently anchor skirt below y = 0 so it never floats on slopes
+      let vy = lb.cy + dy * lb.ry * k;
+      if (vy < -0.16) vy = -0.16;
+      const vz = lb.cz + dz * lb.rz * k;
+      pos.setXYZ(i, vx, vy, vz);
+    }
+    g.computeVertexNormals();
+    parts.push({ geo: g, lobeIdx: l });
+  }
+
+  let totalVerts = 0;
+  let totalIdx = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const g = parts[i].geo;
+    totalVerts += g.attributes.position.count;
+    totalIdx += g.index ? g.index.count : g.attributes.position.count;
+  }
+
+  const positions = new Float32Array(totalVerts * 3);
+  const normals = new Float32Array(totalVerts * 3);
+  const objNormals = new Float32Array(totalVerts * 3);
+  const coreAo = new Float32Array(totalVerts);
+  const indices = new Uint32Array(totalIdx);
+  const nTmp: [number, number, number] = [0, 1, 0];
+
+  let vOff = 0;
+  let iOff = 0;
+  for (let pIdx = 0; pIdx < parts.length; pIdx++) {
+    const { geo: g, lobeIdx } = parts[pIdx];
+    const pos = g.attributes.position;
+    const gn = g.attributes.normal;
+    for (let i = 0; i < pos.count; i++) {
+      const vx = pos.getX(i);
+      const vy = pos.getY(i);
+      const vz = pos.getZ(i);
+      const vi3 = (vOff + i) * 3;
+      positions[vi3] = vx;
+      positions[vi3 + 1] = vy;
+      positions[vi3 + 2] = vz;
+
+      // Shared soft upward spherical normal (matches bushCardsMesh exactly)
+      computeSharedBushNormal(vx, vy, vz, nTmp);
+      normals[vi3] = nTmp[0];
+      normals[vi3 + 1] = nTmp[1];
+      normals[vi3 + 2] = nTmp[2];
+
+      // Geometric lobe normal for distortion-free triplanar UVs
+      objNormals[vi3] = gn.getX(i);
+      objNormals[vi3 + 1] = gn.getY(i);
+      objNormals[vi3 + 2] = gn.getZ(i);
+
+      // Base AO (y < 0.25 darkened) + inter-lobe crease AO (0.58–0.76 where lobes overlap)
+      const baseAo = 0.58 + 0.42 * smoothStep01((vy + 0.14) / 0.44);
+      let crease = 1.0;
+      for (let o = 0; o < BUSH_LOBES.length; o++) {
+        if (o === lobeIdx) continue;
+        const ob = BUSH_LOBES[o];
+        const nd = Math.hypot((vx - ob.cx) / ob.rx, (vy - ob.cy) / ob.ry, (vz - ob.cz) / ob.rz);
+        const inside = 1.0 - smoothStep01((nd - 0.80) / 0.34);
+        crease = Math.min(crease, 1.0 - inside * 0.36);
+      }
+      coreAo[vOff + i] = clamp(baseAo * crease, 0.52, 1.02);
+    }
+
+    if (g.index) {
+      for (let i = 0; i < g.index.count; i++) indices[iOff + i] = g.index.getX(i) + vOff;
+      iOff += g.index.count;
+    } else {
+      for (let i = 0; i < pos.count; i++) indices[iOff + i] = vOff + i;
+      iOff += pos.count;
+    }
+    vOff += pos.count;
+    g.dispose();
+  }
+
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  merged.setAttribute('aObjNormal', new THREE.BufferAttribute(objNormals, 3));
+  merged.setAttribute('aCoreAo', new THREE.BufferAttribute(coreAo, 1));
+  merged.setIndex(new THREE.BufferAttribute(indices, 1));
+  merged.computeBoundingSphere();
+  return merged;
+}
+
+/**
+ * Malla B — Full-dome Fibonacci leaf card mantle (`18` curved `2x1` cards = `72 tris/shrub`,
+ * ZERO hollow crown!): 14 golden-angle cards hugging all 3 lobes from base to shoulders +
+ * 4 explicit crown/roof cards closing the top completely from aerial views.
+ */
+function buildBushCardsGeo(): THREE.BufferGeometry {
+  const rng = createSeededRng(DAWN_TREE_SEED + 6133);
+  const parts: Array<{ geo: THREE.BufferGeometry; aoVal: number }> = [];
+  const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+  const upRef = new THREE.Vector3(0, 1, 0);
+  const altRef = new THREE.Vector3(1, 0, 0);
+  const cardZ = new THREE.Vector3();
+  const cardX = new THREE.Vector3();
+  const cardY = new THREE.Vector3();
+  const rotMat = new THREE.Matrix4();
+  const quat = new THREE.Quaternion();
+  const jitterQuat = new THREE.Quaternion();
+  const euler = new THREE.Euler();
+
+  // Compute outermost point on the 3-lobe envelope along a unit ray from base centroid
+  const sampleEnvelope = (dx: number, dy: number, dz: number, lobeIdx: number): [number, number, number, number, number, number] => {
+    const lb = BUSH_LOBES[lobeIdx];
+    const k = bushLobePerturb(dx, dy, dz, lb.seed);
+    const sx = lb.cx + dx * lb.rx * k;
+    const sy = lb.cy + dy * lb.ry * k;
+    const sz = lb.cz + dz * lb.rz * k;
+    // Outward lobe surface normal
+    const nx = dx / lb.rx;
+    const ny = dy / lb.ry;
+    const nz = dz / lb.rz;
+    const nl = Math.hypot(nx, ny, nz) || 1;
+    return [sx, sy, sz, nx / nl, ny / nl, nz / nl];
+  };
+
+  const addHuggingCard = (
+    px: number,
+    py: number,
+    pz: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    w: number,
+    h: number,
+    aoVal: number,
+    maxTiltRad: number,
+  ) => {
+    const g = new THREE.PlaneGeometry(w, h, 2, 1);
+    const pos = g.attributes.position;
+    // Gently cupped dome curving smoothly backward along width & height to hug the lobe
+    for (let vi = 0; vi < pos.count; vi++) {
+      const vx = pos.getX(vi);
+      const vy = pos.getY(vi);
+      const un = vx / (w * 0.5);
+      const vn = vy / (h * 0.5);
+      const zCup = 0.08 * (1.0 - un * un * 0.72 - vn * vn * 0.52);
+      pos.setXYZ(vi, vx, vy, zCup);
+    }
+
+    cardZ.set(nx, ny, nz).normalize();
+    const ref = Math.abs(cardZ.y) > 0.92 ? altRef : upRef;
+    cardX.crossVectors(ref, cardZ).normalize();
+    cardY.crossVectors(cardZ, cardX).normalize();
+    rotMat.makeBasis(cardX, cardY, cardZ);
+    quat.setFromRotationMatrix(rotMat);
+
+    // Random in-plane spin (0..360°) + soft tilt (±16°–28°) so leaf tips break the lobe silhouette
+    euler.set(
+      (rng() - 0.5) * 2 * maxTiltRad,
+      (rng() - 0.5) * 2 * maxTiltRad,
+      rng() * Math.PI * 2,
+      'YXZ',
+    );
+    jitterQuat.setFromEuler(euler);
+    quat.multiply(jitterQuat);
+
+    g.applyQuaternion(quat);
+    g.translate(px, Math.max(0.02, py), pz);
+    parts.push({ geo: g, aoVal });
+  };
+
+  // 1) 14 Fibonacci hemisphere cards hugging all 3 lobes from grass line (yNorm 0.06) to upper shoulders (0.90)
+  const fibCount = 14;
+  for (let i = 0; i < fibCount; i++) {
+    const t = (i + 0.5) / fibCount;
+    const dy = 0.06 + t * 0.84; // low skirt -> upper shoulder
+    const rXZ = Math.sqrt(Math.max(0.02, 1.0 - dy * dy));
+    const theta = i * goldenAngle + (rng() - 0.5) * 0.25;
+    const dx = Math.cos(theta) * rXZ;
+    const dz = Math.sin(theta) * rXZ;
+
+    // Distribute across all 3 lobes so side shoulders stay plump and wrapped
+    const lobeIdx = i < 6 ? 0 : i < 10 ? 1 : 2;
+    const [sx, sy, sz, nx, ny, nz] = sampleEnvelope(dx, dy, dz, lobeIdx);
+    const radScale = 0.93 + rng() * 0.13; // 0.93–1.06× core surface (tightly hugging!)
+    const px = sx + nx * (radScale - 1.0) * 0.58;
+    const py = sy + ny * (radScale - 1.0) * 0.58;
+    const pz = sz + nz * (radScale - 1.0) * 0.58;
+    const cardSize = (lobeIdx === 0 ? 0.78 : 0.68) + rng() * 0.18;
+    const ao = 0.78 + 0.28 * clamp((py + 0.05) / BUSH_REF_HEIGHT, 0, 1);
+    addHuggingCard(px, py, pz, nx, ny, nz, cardSize * 1.06, cardSize * 0.96, ao, 0.36 + rng() * 0.12);
+  }
+
+  // 2) 4 explicit top/crown roof cards closing the bush completely from top-down aerial view
+  const crownSpecs: ReadonlyArray<{ lobeIdx: number; polar: number; azim: number; size: number }> = [
+    { lobeIdx: 0, polar: 0.10, azim: 0.3, size: 0.94 },
+    { lobeIdx: 0, polar: 0.34, azim: 2.2, size: 0.86 },
+    { lobeIdx: 1, polar: 0.38, azim: 4.1, size: 0.78 },
+    { lobeIdx: 2, polar: 0.36, azim: 5.5, size: 0.78 },
+  ];
+  for (let i = 0; i < crownSpecs.length; i++) {
+    const cs = crownSpecs[i];
+    const p = cs.polar + (rng() - 0.5) * 0.06;
+    const az = cs.azim + (rng() - 0.5) * 0.35;
+    const dx = Math.sin(p) * Math.cos(az);
+    const dy = Math.cos(p);
+    const dz = Math.sin(p) * Math.sin(az);
+    const [sx, sy, sz, nx, ny, nz] = sampleEnvelope(dx, dy, dz, cs.lobeIdx);
+    const lift = 0.01 + rng() * 0.04;
+    addHuggingCard(
+      sx + nx * lift,
+      sy + ny * lift,
+      sz + nz * lift,
+      nx,
+      ny,
+      nz,
+      cs.size * 1.06,
+      cs.size,
+      1.0 + rng() * 0.12,
+      0.28 + rng() * 0.14,
+    );
+  }
+
+  // Merge cards with exact [0, 1] UVs per card + SHARED upward-biased spherical normals + aCardAo
+  let totalVerts = 0;
+  let totalIdx = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const g = parts[i].geo;
+    totalVerts += g.attributes.position.count;
+    totalIdx += g.index ? g.index.count : g.attributes.position.count;
+  }
+
+  const positions = new Float32Array(totalVerts * 3);
+  const normals = new Float32Array(totalVerts * 3);
+  const uvs = new Float32Array(totalVerts * 2);
+  const cardAo = new Float32Array(totalVerts);
+  const indices = new Uint32Array(totalIdx);
+  const nTmp: [number, number, number] = [0, 1, 0];
+
+  let vOff = 0;
+  let iOff = 0;
+  for (let pIdx = 0; pIdx < parts.length; pIdx++) {
+    const { geo: g, aoVal } = parts[pIdx];
+    const pos = g.attributes.position;
+    const uv = g.attributes.uv;
+    for (let i = 0; i < pos.count; i++) {
+      const vx = pos.getX(i);
+      const vy = pos.getY(i);
+      const vz = pos.getZ(i);
+      const vi3 = (vOff + i) * 3;
+      const vi2 = (vOff + i) * 2;
+      positions[vi3] = vx;
+      positions[vi3 + 1] = vy;
+      positions[vi3 + 2] = vz;
+
+      // EXACT same shared spherical normal formula as bushCoreGeo (seamless puffy volume!)
+      computeSharedBushNormal(vx, vy, vz, nTmp);
+      normals[vi3] = nTmp[0];
+      normals[vi3 + 1] = nTmp[1];
+      normals[vi3 + 2] = nTmp[2];
+
+      uvs[vi2] = uv.getX(i);
+      uvs[vi2 + 1] = uv.getY(i);
+      cardAo[vOff + i] = aoVal;
+    }
+
+    if (g.index) {
+      for (let i = 0; i < g.index.count; i++) indices[iOff + i] = g.index.getX(i) + vOff;
+      iOff += g.index.count;
+    } else {
+      for (let i = 0; i < pos.count; i++) indices[iOff + i] = vOff + i;
+      iOff += pos.count;
+    }
+    vOff += pos.count;
+    g.dispose();
+  }
+
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  merged.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  merged.setAttribute('aCardAo', new THREE.BufferAttribute(cardAo, 1));
+  merged.setIndex(new THREE.BufferAttribute(indices, 1));
+  merged.computeBoundingSphere();
   return merged;
 }
 
@@ -6707,6 +7635,7 @@ function createTreeCanopyMaterial(
       uMipBoost: { value: mipBoost },
       uWindFadeStart: { value: windFadeStart },
       uWindFadeEnd: { value: windFadeEnd },
+      uWindStrength: { value: 1.0 },
     },
     side: THREE.DoubleSide,
     alphaTest: alphaTestVal,
@@ -6717,6 +7646,7 @@ function createTreeCanopyMaterial(
       uniform float uTime;
       uniform float uWindFadeStart;
       uniform float uWindFadeEnd;
+      uniform float uWindStrength;
       attribute vec3 aCrownData;
       varying vec3 vNormalW;
       varying vec3 vWorldPos;
@@ -6744,10 +7674,10 @@ function createTreeCanopyMaterial(
             float baseDist = length(baseW.xyz - cameraPosition);
             float windDistFade = 1.0 - smoothstep(uWindFadeStart, uWindFadeEnd, baseDist);
             if (windDistFade > 0.001) {
-              // 2-layer organic wind (slow crown sway + fine fluttering tip motion scaled by aCrownData.z)
-              float crownSway = sin(uTime * 1.1 + baseW.x * 0.14 + baseW.z * 0.11) * 0.18 * windDistFade;
+              // 2-layer organic wind (slow crown sway + fine fluttering tip motion scaled by aCrownData.z & uWindStrength)
+              float crownSway = sin(uTime * 1.1 + baseW.x * 0.14 + baseW.z * 0.11) * 0.18 * windDistFade * uWindStrength;
               float topMask = clamp(aCrownData.y, 0.0, 1.0);
-              float tipFlutter = sin(uTime * 3.6 + baseW.x * 0.37 + windWeight * 6.28318 + position.y * 1.15) * 0.085 * windWeight * windDistFade;
+              float tipFlutter = sin(uTime * 3.6 + baseW.x * 0.37 + windWeight * 6.28318 + position.y * 1.15) * 0.085 * windWeight * windDistFade * uWindStrength;
               p.x += crownSway * (0.35 + topMask * 0.65) + tipFlutter;
               p.z += crownSway * 0.48 * (0.35 + topMask * 0.65) + tipFlutter * 0.55;
               p.y += tipFlutter * 0.35;
@@ -7045,30 +7975,54 @@ function createTreeTrunkMaterial(
   });
 }
 
-function createShrubMaterial(sunDir: THREE.Vector3): THREE.ShaderMaterial {
+/** Malla A shader — opaque multi-lobe core with triplanar `bushCoreTex` & directional wind. */
+function createBushCoreMaterial(sunDir: THREE.Vector3, bushCoreTex: THREE.Texture): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
       uTime: { value: 0 },
       uSunDir: { value: sunDir.clone().normalize() },
+      uHemiColor: { value: new THREE.Color(0x6ec1ff) },
+      uBushCoreMap: { value: bushCoreTex },
+      uWindDir: { value: new THREE.Vector2(0.865, 0.502) },
+      uWindStrength: { value: 1.0 },
+      uBushHeight: { value: BUSH_REF_HEIGHT },
       uFadeMax: { value: SHRUB_LOD_DIST },
     },
     side: THREE.FrontSide,
+    transparent: false,
+    depthWrite: true,
     vertexShader: /* glsl */ `
       uniform float uTime;
+      uniform vec2 uWindDir;
+      uniform float uWindStrength;
+      uniform float uBushHeight;
+      attribute vec3 aObjNormal;
+      attribute float aCoreAo;
       varying vec3 vNormalW;
       varying vec3 vWorldPos;
-      varying float vLocalY;
+      varying vec3 vLocalPos;
+      varying vec3 vObjNormal;
+      varying float vCoreAo;
       varying float vCamDist;
       varying vec3 vTint;
 
       void main() {
-        vLocalY = position.y;
-        vTint = instanceColor;
+        vLocalPos = position;
+        vObjNormal = aObjNormal;
+        vCoreAo = aCoreAo;
+        #ifdef USE_INSTANCING_COLOR
+          vTint = instanceColor;
+        #else
+          vTint = vec3(1.0);
+        #endif
         vec4 baseW = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
-        float sway = sin(baseW.x * 0.2 + baseW.z * 0.14 + uTime * 1.8) * 0.045;
-        vec3 p = position;
-        p.x += sway * max(0.0, p.y);
-        vec4 worldPos = modelMatrix * instanceMatrix * vec4(p, 1.0);
+        vec4 worldPos = modelMatrix * instanceMatrix * vec4(position, 1.0);
+        // Directional global wind sway synchronized identically with bushCardsMesh (base immobile)
+        float hMask = smoothstep(0.04, uBushHeight, max(position.y, 0.0));
+        float sway = sin(baseW.x * 0.22 + baseW.z * 0.16 + uTime * 2.0) * 0.055 * uWindStrength * hMask;
+        float gust = sin(baseW.x * 0.09 + baseW.z * 0.07 - uTime * 1.15) * 0.028 * uWindStrength * hMask;
+        worldPos.xz += uWindDir * (sway + gust);
+
         vWorldPos = worldPos.xyz;
         vCamDist = length(worldPos.xyz - cameraPosition);
         vNormalW = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * normal);
@@ -7077,9 +8031,118 @@ function createShrubMaterial(sunDir: THREE.Vector3): THREE.ShaderMaterial {
     `,
     fragmentShader: /* glsl */ `
       uniform vec3 uSunDir;
+      uniform vec3 uHemiColor;
+      uniform sampler2D uBushCoreMap;
       uniform float uFadeMax;
       varying vec3 vNormalW;
       varying vec3 vWorldPos;
+      varying vec3 vLocalPos;
+      varying vec3 vObjNormal;
+      varying float vCoreAo;
+      varying float vCamDist;
+      varying vec3 vTint;
+
+      ${SHARED_ANIME_GLSL}
+
+      void main() {
+        float vis = 1.0 - smoothstep(uFadeMax - 14.0, uFadeMax, vCamDist);
+        if (vis < 0.01) discard;
+        if (vis < 0.99 && vis < bayer4x4Shared(gl_FragCoord.xy)) discard;
+
+        // Distortion-free local triplanar leaf sampling matching bushLeafTex scale
+        vec3 bw = abs(normalize(vObjNormal));
+        bw = pow(bw, vec3(3.0));
+        bw /= max(bw.x + bw.y + bw.z, 1e-4);
+        const float uvScale = 0.88;
+        vec3 tx = texture2D(uBushCoreMap, vLocalPos.zy * uvScale).rgb;
+        vec3 ty = texture2D(uBushCoreMap, vLocalPos.xz * uvScale).rgb;
+        vec3 tz = texture2D(uBushCoreMap, vLocalPos.xy * uvScale).rgb;
+        vec3 coreTex = tx * bw.x + ty * bw.y + tz * bw.z;
+
+        vec3 n = normalize(vNormalW);
+        vec3 sun = normalize(uSunDir);
+        vec3 viewDir = normalize(vWorldPos - cameraPosition);
+        // Same wrapped Half-Lambert lighting as bushCardsMesh for seamless fluffy blending
+        float hl = dot(n, sun) * 0.5 + 0.5;
+        float lightScale = clamp(uCycleLightScale, 0.34, 1.08);
+        vec3 coolShade = mix(uCycleShadowTint, uHemiColor, 0.36) * 1.12;
+        vec3 warmKey = mix(uCycleKeyCol * 1.24, vec3(1.18, 1.12, 0.92), smoothstep(0.12, 0.42, uCycleSunY) * 0.32);
+        vec3 lighting = mix(coolShade, warmKey, smoothstep(0.12, 0.92, hl)) * mix(0.68, 1.12, lightScale);
+
+        vec3 col = coreTex * vTint * vCoreAo * lighting * 2.15;
+        col = applyAerialPerspective(col, vWorldPos, viewDir, sun);
+        col = applyAnimeColorGrade(col);
+        gl_FragColor = vec4(col, 1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }
+    `,
+  });
+}
+
+/** Malla B shader — outer curved `bushLeafTex` cards hugging the dome with `discard` & directional wind. */
+function createBushCardsMaterial(sunDir: THREE.Vector3, bushLeafTex: THREE.Texture): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uSunDir: { value: sunDir.clone().normalize() },
+      uHemiColor: { value: new THREE.Color(0x6ec1ff) },
+      uBushLeafMap: { value: bushLeafTex },
+      uWindDir: { value: new THREE.Vector2(0.865, 0.502) },
+      uWindStrength: { value: 1.0 },
+      uBushHeight: { value: BUSH_REF_HEIGHT },
+      uFadeMax: { value: SHRUB_LOD_DIST },
+    },
+    side: THREE.DoubleSide,
+    alphaTest: 0.38,
+    transparent: false,
+    depthWrite: true,
+    vertexShader: /* glsl */ `
+      uniform float uTime;
+      uniform vec2 uWindDir;
+      uniform float uWindStrength;
+      uniform float uBushHeight;
+      attribute float aCardAo;
+      varying vec3 vNormalW;
+      varying vec3 vWorldPos;
+      varying vec2 vUv;
+      varying float vCardAo;
+      varying float vLocalY;
+      varying float vCamDist;
+      varying vec3 vTint;
+
+      void main() {
+        vUv = uv;
+        vCardAo = aCardAo;
+        vLocalY = position.y;
+        #ifdef USE_INSTANCING_COLOR
+          vTint = instanceColor;
+        #else
+          vTint = vec3(1.0);
+        #endif
+        vec4 baseW = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+        vec4 worldPos = modelMatrix * instanceMatrix * vec4(position, 1.0);
+        // Directional global wind sway synchronized identically with bushCoreMesh (zero radial push!)
+        float hMask = smoothstep(0.04, uBushHeight, max(position.y, 0.0));
+        float sway = sin(baseW.x * 0.22 + baseW.z * 0.16 + uTime * 2.0) * 0.055 * uWindStrength * hMask;
+        float gust = sin(baseW.x * 0.09 + baseW.z * 0.07 - uTime * 1.15) * 0.028 * uWindStrength * hMask;
+        worldPos.xz += uWindDir * (sway + gust);
+
+        vWorldPos = worldPos.xyz;
+        vCamDist = length(worldPos.xyz - cameraPosition);
+        vNormalW = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * normal);
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uSunDir;
+      uniform vec3 uHemiColor;
+      uniform sampler2D uBushLeafMap;
+      uniform float uFadeMax;
+      varying vec3 vNormalW;
+      varying vec3 vWorldPos;
+      varying vec2 vUv;
+      varying float vCardAo;
       varying float vLocalY;
       varying float vCamDist;
       varying vec3 vTint;
@@ -7091,15 +8154,29 @@ function createShrubMaterial(sunDir: THREE.Vector3): THREE.ShaderMaterial {
         if (vis < 0.01) discard;
         if (vis < 0.99 && vis < bayer4x4Shared(gl_FragCoord.xy)) discard;
 
+        // Verified bushLeafTex cutout sampling & discard
+        vec4 tex = texture2D(uBushLeafMap, vUv);
+        if (tex.a < 0.38) discard;
+
         vec3 n = normalize(vNormalW);
         vec3 sun = normalize(uSunDir);
         vec3 viewDir = normalize(vWorldPos - cameraPosition);
-        float ndl = smoothstep(0.02, 0.18, dot(n, sun));
-        float rootAo = smoothstep(0.0, 0.45, vLocalY);
-        vec3 base = vTint * mix(0.68, 1.12, ndl) * mix(0.62, 1.0, rootAo);
-        vec3 shade = uCycleShadowTint * base * 0.68;
-        vec3 lit = base * mix(uCycleKeyCol * 1.12, vec3(1.12, 1.08, 0.90), smoothstep(0.12, 0.40, uCycleSunY) * 0.4);
-        vec3 col = mix(shade, lit, ndl) * mix(0.56, 1.06, clamp(uCycleLightScale, 0.0, 1.0));
+        // Same wrapped Half-Lambert lighting as bushCoreMesh (eliminates harsh dark side)
+        float hl = dot(n, sun) * 0.5 + 0.5;
+        float lightScale = clamp(uCycleLightScale, 0.34, 1.08);
+        vec3 coolShade = mix(uCycleShadowTint, uHemiColor, 0.36) * 1.12;
+        vec3 warmKey = mix(uCycleKeyCol * 1.24, vec3(1.18, 1.12, 0.92), smoothstep(0.12, 0.42, uCycleSunY) * 0.32);
+        vec3 lighting = mix(coolShade, warmKey, smoothstep(0.12, 0.92, hl)) * mix(0.68, 1.12, lightScale);
+
+        float hGrad = mix(0.92, 1.10, clamp((vLocalY + 0.08) / 1.05, 0.0, 1.0));
+        vec3 vLeafColor = vTint * hGrad;
+        vec3 col = tex.rgb * vLeafColor * vCardAo * lighting * 2.15;
+
+        // Subtle warm backlit translucency (vivid at ATARDECER)
+        float backDot = max(dot(viewDir, sun), 0.0);
+        float sss = pow(backDot, 3.0) * (0.28 + 0.72 * hl) * clamp((vLocalY + 0.05) / 0.95, 0.25, 1.0);
+        col += vLeafColor * mix(uCycleKeyCol, vec3(1.0, 0.86, 0.38), 0.35) * sss * 0.40 * lightScale;
+
         col = applyAerialPerspective(col, vWorldPos, viewDir, sun);
         col = applyAnimeColorGrade(col);
         gl_FragColor = vec4(col, 1.0);
@@ -7121,12 +8198,10 @@ function createLargeRockMaterial(
       uRockAlbedoMap: { value: rockAlbedoTex },
       uRockNormalMap: { value: rockNormalTex },
       uRockUvScale: { value: 0.085 },
-      uRockLight: { value: new THREE.Color(0xb5c1cf) },
-      uRockMid: { value: new THREE.Color(0x768292) },
-      uRockShade: { value: new THREE.Color(0x3a4558) },
-      uOuterShade: { value: new THREE.Color(0x2b3444) },
-      uMoss: { value: new THREE.Color(0x69ca42) },
-      uMossShade: { value: new THREE.Color(0x398c36) },
+      uRockLight: { value: new THREE.Color(0xb6c1ce) },
+      uRockMid: { value: new THREE.Color(0x6e7b8c) },
+      uRockShade: { value: new THREE.Color(0x415067) },
+      uOuterShade: { value: new THREE.Color(0x2b3f61) },
     },
     side: THREE.FrontSide,
     vertexShader: /* glsl */ `
@@ -7150,8 +8225,6 @@ function createLargeRockMaterial(
       uniform vec3 uRockMid;
       uniform vec3 uRockShade;
       uniform vec3 uOuterShade;
-      uniform vec3 uMoss;
-      uniform vec3 uMossShade;
       varying vec3 vNormalW;
       varying vec3 vWorldPos;
       varying float vLocalY;
@@ -7163,7 +8236,7 @@ function createLargeRockMaterial(
         vec3 sun = normalize(uSunDir);
         vec3 viewDir = normalize(vWorldPos - cameraPosition);
 
-        // Fast pruned triplanar sampling using cool slate-grey baked rockAlbedoTex / rockNormalTex
+        // Fast pruned triplanar sampling — 100% natural slate grey rock on ALL faces (zero green moss cap!)
         vec3 triW = pow(abs(n), vec3(4.0));
         triW /= max(triW.x + triW.y + triW.z, 1e-4);
         triW = max(triW - 0.08, vec3(0.0));
@@ -7189,40 +8262,41 @@ function createLargeRockMaterial(
           vec3 tY = texture2D(uRockNormalMap, uvY).rgb * 2.0 - 1.0;
           nPerturb += vec3(tY.x, 0.0, tY.y) * triW.y;
         }
-        vec3 nRock = normalize(n + nPerturb * 0.45);
-        // Subtle bevel highlight accent along facet crests (#9AA7B8 -> #B5C1CF)
+        vec3 nRock = normalize(n + nPerturb * 0.48);
+
+        // Subtle cool-neutral bevel highlight along facet edges so shapes read crisply
         float bevel = pow(1.0 - abs(dot(n, viewDir)), 2.2) * smoothstep(0.0, 0.7, n.y + 0.35);
-        rock = mix(rock, uRockLight, bevel * 0.16);
+        rock = mix(rock, uRockLight, bevel * 0.14);
 
-        // Crisp green meadow cap ending sharply on rock ledge (normal.y 0.68..0.80)
-        float mossNoise = (sin(vWorldPos.x * 0.42 + vWorldPos.z * 0.36) * 0.028);
-        float mossSlope = n.y + mossNoise;
-        float mossMask = smoothstep(0.68, 0.80, mossSlope);
-        float mossVar = 0.5 + 0.5 * sin(vWorldPos.x * 0.22 + vWorldPos.z * 0.19);
-        vec3 grassCap = mix(uMossShade, uMoss, 0.45 + 0.55 * mossVar);
-        rock = mix(rock, grassCap, mossMask * 0.94);
+        // Soft grounding AO near embedded base (kept lifted so rocks never crush to black/navy)
+        float baseAo = smoothstep(-0.42, 0.38, vLocalY);
+        float ndl = dot(nRock, sun);
+        float halfLambert = ndl * 0.5 + 0.5;
+        float mainBand = smoothstep(0.28, 0.72, halfLambert);
+        float hiBand = smoothstep(0.60, 0.88, halfLambert);
+        float outerMask = smoothstep(-0.45, -0.10, ndl);
 
-        // Tight cool blue-slate AO band directly underneath overhanging grass lip (normal.y 0.56..0.72)
-        float rockLipAo = smoothstep(0.56, 0.66, mossSlope) * (1.0 - smoothstep(0.68, 0.77, mossSlope)) * 0.24;
-        rock *= mix(vec3(1.0), vec3(0.74, 0.80, 0.88), rockLipAo);
+        // Luminous medium slate grey palette: #6E7B8C lit -> #415067 day shadow -> #2B3F61 night
+        vec3 dayShadowFloor = vec3(0.42, 0.48, 0.58);
+        vec3 nightShadowFloor = vec3(0.28, 0.36, 0.54);
+        vec3 shadowMul = mix(dayShadowFloor, nightShadowFloor, uCycleMoonFactor);
+        shadowMul = mix(shadowMul, max(uCycleShadowTint * 1.15, shadowMul * 0.76), 0.38);
+        shadowMul *= mix(0.84, 1.0, outerMask);
 
-        // Dark occlusion grounding base where rock sinks into terrain
-        float baseAo = smoothstep(-0.35, 0.42, vLocalY);
-        float ndl = dot(mix(nRock, n, mossMask), sun);
-        float mainBand = smoothstep(0.02, 0.16, ndl);
-        float outerMask = smoothstep(-0.42, -0.15, ndl);
-        // Deep cool slate-blue shadow faces (zero washed grey or muddy brown!)
-        vec3 coolShadow = mix(uOuterShade * 0.72, uCycleShadowTint * 0.72, 0.65);
-        coolShadow = mix(coolShadow, uRockShade * 0.68, outerMask * 0.25);
-        vec3 litTint = mix(uCycleKeyCol * 1.08, vec3(1.08, 1.10, 1.12), 0.35);
-        vec3 col = mix(rock * coolShadow, rock * litTint, mainBand) * mix(0.54, 1.0, baseAo);
-        col *= mix(0.56, 1.08, clamp(uCycleLightScale, 0.0, 1.0));
+        vec3 dayLitMul = mix(vec3(1.06, 1.07, 1.09), uCycleKeyCol * 1.08, 0.40);
+        vec3 nightLitMul = mix(vec3(0.42, 0.52, 0.74), uCycleKeyCol * 0.62, 0.55);
+        vec3 litMul = mix(dayLitMul, nightLitMul, uCycleMoonFactor);
 
-        // Crisp anime slate rim + subtle facet specular
+        vec3 col = rock * mix(shadowMul, litMul, mainBand);
+        col += rock * litMul * hiBand * mix(0.14, 0.08, uCycleMoonFactor);
+        col *= mix(0.76, 1.0, baseAo);
+        col *= mix(0.64, 1.02, clamp(uCycleLightScale, 0.0, 1.0));
+
+        // Crisp slate crest specular + subtle rim synced with day/night cycle
         vec3 halfVec = normalize(sun - viewDir);
-        col += mix(uRockLight, uCycleKeyCol, 0.5) * pow(max(dot(nRock, halfVec), 0.0), 22.0) * mainBand * (1.0 - mossMask) * 0.16;
+        col += mix(uRockLight, uCycleKeyCol, 0.45) * pow(max(dot(nRock, halfVec), 0.0), 22.0) * mainBand * mix(0.14, 0.08, uCycleMoonFactor);
         float rim = pow(1.0 - max(dot(n, -viewDir), 0.0), 3.0);
-        col += mix(uCycleKeyCol, uCycleInscatterCol, 0.4) * rim * smoothstep(-0.05, 0.8, dot(viewDir, sun)) * mix(0.14, 0.22, uCycleMoonFactor);
+        col += mix(uCycleKeyCol, uCycleInscatterCol, 0.4) * rim * smoothstep(-0.05, 0.8, dot(viewDir, sun)) * mix(0.11, 0.14, uCycleMoonFactor);
 
         col = applyAerialPerspective(col, vWorldPos, viewDir, sun);
         col = applyAnimeColorGrade(col);
@@ -7780,9 +8854,10 @@ function pickGroupedTreeStyle(
 
   // Honor explicit terrain-pass biome hints (coastal beach palms, Gray Terminal dead trees & stumps)
   if (speciesHint === 'palm' && activeBiome.weights.palm > 0) {
+    const pHex = n2 < 0.12 ? 0x91ab3c : n2 < 0.46 ? 0x43a63b : n2 < 0.76 ? 0x2e8c48 : 0x6fb83a;
     return {
       species: 'palm',
-      tintHex: jitter(n2 < 0.55 ? 0x3d9e42 : 0x5cb342),
+      tintHex: jitter(pHex),
       trunkTintHex: jitter(BARK_PALM_HEX),
     };
   }
@@ -8292,8 +9367,9 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
 
     const disposables: Array<{ dispose: () => void }> = [];
 
-    // 2) Sunlit anime lighting rig + texel-snapped directional shadow map (±34 u / 1024 mobile, ±85 u / 2048 desktop)
-    const shadowFrustumHalf = isMobile ? 34.0 : SHADOW_FRUSTUM_HALF;
+    // 2) Sunlit anime lighting rig + light-space texel-snapped directional shadow map (±48 u / 1024 mobile, ±85 u / 2048 desktop)
+    const shadowFrustumHalf = isMobile ? 48.0 : SHADOW_FRUSTUM_HALF;
+    const shadowLeadDist = isMobile ? 8.0 : 12.0;
     const hemiLight = new THREE.HemisphereLight(0x6ec1ff, 0x70ba4c, 1.04);
     const sunLight = new THREE.DirectionalLight(0xfff7df, 3.32);
     sunLight.castShadow = true;
@@ -8326,16 +9402,34 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       occFrameCounter: 0,
     };
 
-    const snapShadowCamera = (px: number, py: number, pz: number) => {
-      const sx = Math.round(px / shadowTexelSize) * shadowTexelSize;
-      const sy = Math.round(py / shadowTexelSize) * shadowTexelSize;
-      const sz = Math.round(pz / shadowTexelSize) * shadowTexelSize;
+    const _shWorldUp = new THREE.Vector3(0, 1, 0);
+    const _shAltUp = new THREE.Vector3(0, 0, 1);
+    const _shRight = new THREE.Vector3();
+    const _shUp = new THREE.Vector3();
+    const snapShadowCamera = (px: number, py: number, pz: number, lookX = 0, lookZ = 0) => {
+      // Gently lead shadow frustum ahead of camera gaze while keeping >=36 u margin around the mannequin
+      const tx = px + lookX * shadowLeadDist;
+      const tz = pz + lookZ * shadowLeadDist;
+      const ld = dayNight.keyLightDir;
+      // Safe orthonormal light-space basis (fallback near zenith prevents NaN / flipping across phase switches)
+      const upRef = Math.abs(ld.y) > 0.98 ? _shAltUp : _shWorldUp;
+      _shRight.crossVectors(upRef, ld);
+      if (_shRight.lengthSq() < 1e-5) _shRight.set(1, 0, 0);
+      else _shRight.normalize();
+      _shUp.crossVectors(ld, _shRight).normalize();
+
+      const uCoord = tx * _shRight.x + py * _shRight.y + tz * _shRight.z;
+      const vCoord = tx * _shUp.x + py * _shUp.y + tz * _shUp.z;
+      const wCoord = tx * ld.x + py * ld.y + tz * ld.z;
+      const uSnap = Math.round(uCoord / shadowTexelSize) * shadowTexelSize;
+      const vSnap = Math.round(vCoord / shadowTexelSize) * shadowTexelSize;
+      const sx = _shRight.x * uSnap + _shUp.x * vSnap + ld.x * wCoord;
+      const sy = _shRight.y * uSnap + _shUp.y * vSnap + ld.y * wCoord;
+      const sz = _shRight.z * uSnap + _shUp.z * vSnap + ld.z * wCoord;
       sunLight.target.position.set(sx, sy, sz);
-      sunLight.position.set(
-        sx + dayNight.keyLightDir.x * 140,
-        sy + dayNight.keyLightDir.y * 140,
-        sz + dayNight.keyLightDir.z * 140,
-      );
+      sunLight.position.set(sx + ld.x * 140, sy + ld.y * 140, sz + ld.z * 140);
+      sunLight.target.updateMatrixWorld();
+      sunLight.updateMatrixWorld();
     };
 
     // 3) Deep atmospheric sky dome + painted high cirrus + monumental horizon clouds + misty silhouettes
@@ -8697,6 +9791,7 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     const birchBarkTex = birchEnabled ? buildBirchBarkTexture(renderer) : null;
     const bambooBarkTex = buildBambooBarkTexture(renderer);
     const bambooLeafTex = buildBambooLeafTexture(renderer);
+    const palmBarkTex = palmEnabled ? buildPalmBarkTexture(renderer) : null;
     const palmFrondTex = palmEnabled ? buildPalmFrondTexture(renderer) : null;
     const pineFrondTex = pineEnabled ? buildPineFrondTexture(renderer) : null;
 
@@ -8835,18 +9930,18 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
           { gridSize: 6, atlasRes: secondaryImpostorRes, clearHex: 0x2e643a },
         )
       : null;
-    const palmAtlas = palmTrunk0 && palmCanopy0 && palmFrondTex
+    const palmAtlas = palmTrunk0 && palmCanopy0 && palmFrondTex && palmBarkTex
       ? bakeHemiOctahedralImpostor(
           renderer,
           [
-            { geometry: palmTrunk0, albedoHex: BARK_PALM_HEX, shadeBottom: 0.70, map: barkTex, isSrgb: true },
+            { geometry: palmTrunk0, albedoHex: 0xffffff, shadeBottom: 0.74, map: palmBarkTex, isSrgb: true },
             {
               geometry: palmCanopy0,
               albedoHex: 0x4dae42,
               shadeBottom: 0.56,
               map: palmFrondTex,
               isSrgb: true,
-              alphaTest: 0.34,
+              alphaTest: 0.30,
               doubleSide: true,
               useCrownAo: true,
             },
@@ -8866,6 +9961,7 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
 
     disposables.push(leafClusterTex, barkTex, barkNormalTex, bambooBarkTex, bambooLeafTex, broadAtlas);
     if (birchBarkTex) disposables.push(birchBarkTex);
+    if (palmBarkTex) disposables.push(palmBarkTex);
     if (palmFrondTex) disposables.push(palmFrondTex);
     if (pineFrondTex) disposables.push(pineFrondTex);
     if (tallOvalAtlas) disposables.push(tallOvalAtlas);
@@ -8909,7 +10005,7 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     const pineImpostorMat = pineAtlas ? makeImpMat(pineAtlas, 0.34, 0.26, true) : null;
     const birchImpostorMat = birchAtlas ? makeImpMat(birchAtlas) : null;
     const umbrellaImpostorMat = umbrellaAtlas ? makeImpMat(umbrellaAtlas) : null;
-    const palmImpostorMat = palmAtlas ? makeImpMat(palmAtlas, 0.34, 0.20) : null;
+    const palmImpostorMat = palmAtlas ? makeImpMat(palmAtlas, 0.30, 0.20) : null;
     const deadTreeImpostorMat = deadTreeAtlas ? makeImpMat(deadTreeAtlas, 0.30, 0.22) : null;
 
     const trunkMat0 = createTreeTrunkMaterial(SUN_DIR, barkTex, barkNormalTex, treeLod0Mid, 0, true, 0, treeLod0Band);
@@ -8920,22 +10016,28 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     const birchTrunkMat1 = birchBarkTex
       ? createTreeTrunkMaterial(SUN_DIR, birchBarkTex, barkNormalTex, treeLod1Mid, treeLod0Mid, false, treeLod0Band, treeLod1Band, false, BARK_BIRCH_HEX, true)
       : null;
+    const palmTrunkMat0 = palmBarkTex
+      ? createTreeTrunkMaterial(SUN_DIR, palmBarkTex, barkNormalTex, treeLod0Mid, 0, false, 0, treeLod0Band, false, BARK_PALM_HEX, true)
+      : null;
+    const palmTrunkMat1 = palmBarkTex
+      ? createTreeTrunkMaterial(SUN_DIR, palmBarkTex, barkNormalTex, treeLod1Mid, treeLod0Mid, false, treeLod0Band, treeLod1Band, false, BARK_PALM_HEX, true)
+      : null;
     const heroTrunkMat = createTreeTrunkMaterial(SUN_DIR, barkTex, barkNormalTex, 1800, 0, true, 0, LOD_CROSSFADE_BAND, false, 0x9b826d);
     const stumpMat0 = stumpEnabled ? createTreeTrunkMaterial(SUN_DIR, barkTex, barkNormalTex, treeLod0Mid, 0, true, 0, treeLod0Band, true) : null;
     const stumpMat1 = stumpEnabled ? createTreeTrunkMaterial(SUN_DIR, barkTex, barkNormalTex, treeLod1Mid, treeLod0Mid, false, treeLod0Band, treeLod1Band, true) : null;
     const bambooCulmMat0 = createTreeTrunkMaterial(SUN_DIR, bambooBarkTex, barkNormalTex, treeLod0Mid + 12, 0, false, 0, treeLod0Band, false, 0xffffff, true);
-    const bambooCulmMat1 = createTreeTrunkMaterial(SUN_DIR, bambooBarkTex, barkNormalTex, 260, treeLod0Mid + 12, false, treeLod0Band, 28, false, 0xffffff, true);
+    const bambooCulmMat1 = createTreeTrunkMaterial(SUN_DIR, bambooBarkTex, barkNormalTex, 420, treeLod0Mid + 12, false, treeLod0Band, 36, false, 0xffffff, true);
 
     const broadCanopyMat0 = createTreeCanopyMaterial(SUN_DIR, leafClusterTex, 0x1e5c42, 0x3fa349, 0x82cf4c, treeLod0Mid, 0, 0.40, 0.24, true, treeWindFadeStart, treeWindFadeEnd, 0, treeLod0Band);
     const broadCanopyMat1 = createTreeCanopyMaterial(SUN_DIR, leafClusterTex, 0x1e5c42, 0x3fa349, 0x82cf4c, treeLod1Mid, treeLod0Mid, 0.40, 0.30, false, treeWindFadeStart, treeWindFadeEnd, treeLod0Band, treeLod1Band);
     const heroCanopyMat = createTreeCanopyMaterial(SUN_DIR, leafClusterTex, 0x1e5c42, 0x42a84c, 0x86d44e, 1800, 0, 0.40, 0.22, true, treeWindFadeStart, treeWindFadeEnd, LOD_CROSSFADE_BAND, LOD_CROSSFADE_BAND, true);
     const bambooCanopyMat0 = createTreeCanopyMaterial(SUN_DIR, bambooLeafTex, 0x265d35, 0x3f8c4f, 0x72be62, treeLod0Mid + 12, 0, 0.36, 0.24, true, treeWindFadeStart, treeWindFadeEnd, 0, treeLod0Band);
-    const bambooCanopyMat1 = createTreeCanopyMaterial(SUN_DIR, bambooLeafTex, 0x265d35, 0x3f8c4f, 0x72be62, 260, treeLod0Mid + 12, 0.36, 0.30, false, treeWindFadeStart, treeWindFadeEnd, treeLod0Band, 28);
+    const bambooCanopyMat1 = createTreeCanopyMaterial(SUN_DIR, bambooLeafTex, 0x265d35, 0x3f8c4f, 0x72be62, 420, treeLod0Mid + 12, 0.36, 0.30, false, treeWindFadeStart, treeWindFadeEnd, treeLod0Band, 36);
     const palmCanopyMat0 = palmFrondTex
-      ? createTreeCanopyMaterial(SUN_DIR, palmFrondTex, 0x205d30, 0x3d9e42, 0x76c94c, treeLod0Mid, 0, 0.34, 0.24, true, treeWindFadeStart, treeWindFadeEnd, 0, treeLod0Band)
+      ? createTreeCanopyMaterial(SUN_DIR, palmFrondTex, 0x205d30, 0x43a63b, 0x7ad04c, treeLod0Mid, 0, 0.30, 0.24, true, treeWindFadeStart, treeWindFadeEnd, 0, treeLod0Band)
       : null;
     const palmCanopyMat1 = palmFrondTex
-      ? createTreeCanopyMaterial(SUN_DIR, palmFrondTex, 0x205d30, 0x3d9e42, 0x76c94c, treeLod1Mid, treeLod0Mid, 0.34, 0.30, false, treeWindFadeStart, treeWindFadeEnd, treeLod0Band, treeLod1Band)
+      ? createTreeCanopyMaterial(SUN_DIR, palmFrondTex, 0x205d30, 0x43a63b, 0x7ad04c, treeLod1Mid, treeLod0Mid, 0.30, 0.30, false, treeWindFadeStart, treeWindFadeEnd, treeLod0Band, treeLod1Band)
       : null;
     const pineCanopyMat0 = pineFrondTex
       ? createPineCanopyMaterial(SUN_DIR, pineFrondTex, treeLod0Mid, 0, 0.34, 0.26, true, treeWindFadeStart, treeWindFadeEnd, 0, treeLod0Band)
@@ -8955,7 +10057,7 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       ? new THREE.MeshDepthMaterial({
           depthPacking: THREE.RGBADepthPacking,
           map: palmFrondTex,
-          alphaTest: 0.34,
+          alphaTest: 0.30,
           side: THREE.DoubleSide,
         })
       : null;
@@ -8989,6 +10091,7 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     maybeDispose(tallOvalImpostorMat); maybeDispose(pineImpostorMat); maybeDispose(birchImpostorMat);
     maybeDispose(umbrellaImpostorMat); maybeDispose(palmImpostorMat); maybeDispose(deadTreeImpostorMat);
     maybeDispose(birchTrunkMat0); maybeDispose(birchTrunkMat1);
+    maybeDispose(palmTrunkMat0); maybeDispose(palmTrunkMat1);
     maybeDispose(bambooCulmMat0); maybeDispose(bambooCulmMat1);
     maybeDispose(bambooCanopyMat0); maybeDispose(bambooCanopyMat1);
     maybeDispose(stumpMat0); maybeDispose(stumpMat1);
@@ -9050,7 +10153,8 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       treeMeshesAll.push(t0Trunk);
 
       const t1Trunk = new THREE.InstancedMesh(trunkGeo1, tMat1, max1);
-      t1Trunk.castShadow = false;
+      // Lightweight LOD1 trunks (no alphaTest/branches) cast continuous shadows across the full frustum (eliminates LOD0<->LOD1 pop)
+      t1Trunk.castShadow = true;
       t1Trunk.renderOrder = 1;
       t1Trunk.frustumCulled = false;
       t1Trunk.boundingSphere = new THREE.Sphere();
@@ -9111,8 +10215,8 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     if (umbrellaTrunk0 && umbrellaCanopy0 && umbrellaTrunk1 && umbrellaCanopy1 && umbrellaImpostorMat) {
       speciesGroups.weepingOrUmbrella = createTreeGroup(umbrellaTrunk0, umbrellaCanopy0, umbrellaTrunk1, umbrellaCanopy1, broadCanopyMat0, broadCanopyMat1, broadDepthMat, umbrellaImpostorMat, trunkMat0, trunkMat1, MAX_SEC_T0, MAX_SEC_T1, MAX_SEC_T2, BARK_CHESTNUT_HEX);
     }
-    if (palmTrunk0 && palmCanopy0 && palmTrunk1 && palmCanopy1 && palmCanopyMat0 && palmCanopyMat1 && palmDepthMat && palmImpostorMat) {
-      speciesGroups.palm = createTreeGroup(palmTrunk0, palmCanopy0, palmTrunk1, palmCanopy1, palmCanopyMat0, palmCanopyMat1, palmDepthMat, palmImpostorMat, trunkMat0, trunkMat1, MAX_SEC_T0, MAX_SEC_T1, MAX_SEC_T2, BARK_PALM_HEX);
+    if (palmTrunk0 && palmCanopy0 && palmTrunk1 && palmCanopy1 && palmCanopyMat0 && palmCanopyMat1 && palmDepthMat && palmImpostorMat && palmTrunkMat0 && palmTrunkMat1) {
+      speciesGroups.palm = createTreeGroup(palmTrunk0, palmCanopy0, palmTrunk1, palmCanopy1, palmCanopyMat0, palmCanopyMat1, palmDepthMat, palmImpostorMat, palmTrunkMat0, palmTrunkMat1, MAX_SEC_T0, MAX_SEC_T1, MAX_SEC_T2, BARK_PALM_HEX);
     }
     if (deadTreeTrunk0 && deadTreeTrunk1 && deadTreeImpostorMat) {
       speciesGroups.deadTree = createTreeGroup(deadTreeTrunk0, null, deadTreeTrunk1, null, null, null, null, deadTreeImpostorMat, trunkMat0, trunkMat1, 140, 260, 520, BARK_DEAD_HEX);
@@ -9169,8 +10273,9 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     scene.add(heroTrunkMesh, heroCanopyMesh);
 
     // ------------------------------------------------------------------------
-    // Single small scenic Bamboo grove (~62 tall culms) flanking Mt. Corvo shaded corridor
-    // Zero Math.random(), casts slender leaf/culm shadows across road in LOD0, zero wind far away.
+    // Extended scenic Bamboo corridor (~161 u continuous along DAWN_PATH_SEGMENTS_WORLD[4])
+    // Flanking BOTH sides in 3 staggered depth rows, zero Math.random().
+    // Only the near/inner ~1/3 casts shadows in LOD0; outer 2/3 & LOD1 skip shadows and far wind.
     // ------------------------------------------------------------------------
     const bambooCulm0 = buildBambooCulmGeo(0);
     const bambooCanopy0 = buildBambooCanopyGeo(0);
@@ -9183,11 +10288,28 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       side: THREE.DoubleSide,
     });
     const bambooRng = createSeededRng(DAWN_TREE_SEED + 9941);
-    const bambooMats: THREE.Matrix4[] = [];
-    const bambooCols: THREE.Color[] = [];
-    const bambooCulmCols: THREE.Color[] = [];
-    const _bmLeafPal = [new THREE.Color(0x3f8c4f), new THREE.Color(0x5ca858), new THREE.Color(0x4c9a52)];
-    const _bmCulmPal = [new THREE.Color(0xeef5e2), new THREE.Color(0xdbe9cc), new THREE.Color(0xf6f9eb)];
+    const bambooMatsShadow: THREE.Matrix4[] = [];
+    const bambooColsShadow: THREE.Color[] = [];
+    const bambooCulmColsShadow: THREE.Color[] = [];
+    const bambooMatsNoShadow: THREE.Matrix4[] = [];
+    const bambooColsNoShadow: THREE.Color[] = [];
+    const bambooCulmColsNoShadow: THREE.Color[] = [];
+    const bambooMatsAll: THREE.Matrix4[] = [];
+    const bambooColsAll: THREE.Color[] = [];
+    const bambooCulmColsAll: THREE.Color[] = [];
+    const _bmLeafPal = [
+      new THREE.Color(0x2f7c46), // deep jade
+      new THREE.Color(0x3f8c4f), // classic bamboo green
+      new THREE.Color(0x5ca858), // sunlit olive-jade
+      new THREE.Color(0x4c9a52), // fresh mid green
+      new THREE.Color(0x699f4c), // warm olive highlight
+    ];
+    const _bmCulmPal = [
+      new THREE.Color(0xeef5e2),
+      new THREE.Color(0xdbe9cc),
+      new THREE.Color(0xf6f9eb),
+      new THREE.Color(0xcfe0bd),
+    ];
     const _bmPos = new THREE.Vector3();
     const _bmEuler = new THREE.Euler();
     const _bmQuat = new THREE.Quaternion();
@@ -9195,20 +10317,43 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     const _bmMat = new THREE.Matrix4();
     const _bmNorm = { x: 0, y: 1, z: 0 };
     const placedBambooXZ: Array<[number, number]> = [];
-    for (let attempt = 0; attempt < 900 && bambooMats.length < DAWN_BAMBOO_GROVE_CENTER.targetCount; attempt++) {
-      const ang = bambooRng() * Math.PI * 2;
-      const rad = Math.sqrt(bambooRng()) * DAWN_BAMBOO_GROVE_CENTER.radius;
-      const bx = DAWN_BAMBOO_GROVE_CENTER.x + Math.cos(ang) * rad;
-      const bz = DAWN_BAMBOO_GROVE_CENTER.z + Math.sin(ang) * rad;
+    const BAMBOO_CORRIDOR_SEG = DAWN_PATH_SEGMENTS_WORLD[4];
+    const BAMBOO_TARGET_COUNT = 280;
+    const BAMBOO_SHADOW_CAP = 96; // ~1/3 inner row casters
+    const BAMBOO_T_MIN = 0.08;
+    const BAMBOO_T_MAX = 0.94;
+    const bmDx = BAMBOO_CORRIDOR_SEG.bx - BAMBOO_CORRIDOR_SEG.ax;
+    const bmDz = BAMBOO_CORRIDOR_SEG.bz - BAMBOO_CORRIDOR_SEG.az;
+    const bmSegLen = Math.hypot(bmDx, bmDz) || 1;
+    const bmNx = -bmDz / bmSegLen;
+    const bmNz = bmDx / bmSegLen;
+    // 3 irregular staggered depth bands outside the road & lantern clearance (1.85..3.80 u)
+    const bmRowBands: Array<[number, number]> = [
+      [DAWN_ROAD_HALF_WIDTH + 2.6, DAWN_ROAD_HALF_WIDTH + 4.8],
+      [DAWN_ROAD_HALF_WIDTH + 5.0, DAWN_ROAD_HALF_WIDTH + 8.4],
+      [DAWN_ROAD_HALF_WIDTH + 8.6, DAWN_ROAD_HALF_WIDTH + 12.2],
+    ];
+    for (let attempt = 0; attempt < 2600 && bambooMatsAll.length < BAMBOO_TARGET_COUNT; attempt++) {
+      const t = BAMBOO_T_MIN + bambooRng() * (BAMBOO_T_MAX - BAMBOO_T_MIN);
+      // Organic breathing gaps along the corridor sides
+      const gapWave = Math.sin(t * 21.0 + 1.3) * 0.5 + 0.5;
+      const side = bambooRng() < 0.5 ? -1 : 1;
+      const rowRoll = bambooRng();
+      const rowIdx = rowRoll < 0.34 ? 0 : rowRoll < 0.70 ? 1 : 2;
+      if (rowIdx === 0 && gapWave < 0.14 && bambooRng() < 0.65) continue;
+      const band = bmRowBands[rowIdx];
+      const latOff = band[0] + bambooRng() * (band[1] - band[0]);
+      const bx = BAMBOO_CORRIDOR_SEG.ax + bmDx * t + bmNx * side * latOff;
+      const bz = BAMBOO_CORRIDOR_SEG.az + bmDz * t + bmNz * side * latOff;
       if (!isInsideDawnIsland(bx, bz)) continue;
       if (Math.hypot(bx - DAWN_SPAWN_X, bz - DAWN_SPAWN_Z) < 18) continue;
       const rDist = getDawnPathWorldDistance(bx, bz);
-      if (rDist < DAWN_ROAD_HALF_WIDTH + 1.85) continue;
+      if (rDist < DAWN_ROAD_HALF_WIDTH + 2.35) continue;
       const m = getDawnTerrainMask(bx, bz);
       if (m.goa > 0.1 || m.gray > 0.1 || m.riverDist < m.riverHalfWidth + 3.0) continue;
       let tooClose = false;
       for (let k = 0; k < placedBambooXZ.length; k++) {
-        if (Math.hypot(bx - placedBambooXZ[k][0], bz - placedBambooXZ[k][1]) < 1.15) {
+        if (Math.hypot(bx - placedBambooXZ[k][0], bz - placedBambooXZ[k][1]) < 1.35) {
           tooClose = true;
           break;
         }
@@ -9219,54 +10364,78 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       getExactRenderSurfaceNormal(bx, bz, _bmNorm);
       if (_bmNorm.y < 0.80) continue;
       placedBambooXZ.push([bx, bz]);
-      // Height 11..18 u (base culm = 14.3 u -> scaleY 0.77..1.25)
-      const hScale = 0.77 + bambooRng() * 0.48;
-      const wScale = 0.88 + bambooRng() * 0.34;
-      _bmPos.set(bx, by - 0.10, bz);
-      _bmEuler.set((bambooRng() - 0.5) * 0.08, bambooRng() * Math.PI * 2, (bambooRng() - 0.5) * 0.08);
+      // Height 10..19 u (base culm = 14.3 u -> scaleY 0.70..1.33)
+      const hScale = 0.70 + bambooRng() * 0.63;
+      const wScale = 0.86 + bambooRng() * 0.36;
+      // Natural arch/lean of +/-5..11 deg (0.087..0.192 rad) slightly favoring inward canopy
+      const leanMag = 0.087 + bambooRng() * 0.105;
+      const leanDir = (bambooRng() < 0.68 ? -side : side) * leanMag;
+      const pitchJitter = (bambooRng() - 0.5) * 0.12;
+      _bmPos.set(bx, by - 0.12, bz);
+      _bmEuler.set(pitchJitter + bmNz * leanDir * 0.7, bambooRng() * Math.PI * 2, -bmNx * leanDir * 0.7);
       _bmQuat.setFromEuler(_bmEuler);
       _bmScale.set(wScale, hScale, wScale);
       _bmMat.compose(_bmPos, _bmQuat, _bmScale);
-      bambooMats.push(_bmMat.clone());
-      bambooCols.push(_bmLeafPal[Math.floor(bambooRng() * _bmLeafPal.length)]);
-      bambooCulmCols.push(_bmCulmPal[Math.floor(bambooRng() * _bmCulmPal.length)]);
-    }
-    if (bambooMats.length > 0) {
-      const bmC0 = new THREE.InstancedMesh(bambooCulm0, bambooCulmMat0, bambooMats.length);
-      const bmL0 = new THREE.InstancedMesh(bambooCanopy0, bambooCanopyMat0, bambooMats.length);
-      const bmC1 = new THREE.InstancedMesh(bambooCulm1, bambooCulmMat1, bambooMats.length);
-      const bmL1 = new THREE.InstancedMesh(bambooCanopy1, bambooCanopyMat1, bambooMats.length);
-      for (let i = 0; i < bambooMats.length; i++) {
-        bmC0.setMatrixAt(i, bambooMats[i]);
-        bmL0.setMatrixAt(i, bambooMats[i]);
-        bmC1.setMatrixAt(i, bambooMats[i]);
-        bmL1.setMatrixAt(i, bambooMats[i]);
-        bmC0.setColorAt(i, bambooCulmCols[i]);
-        bmC1.setColorAt(i, bambooCulmCols[i]);
-        bmL0.setColorAt(i, bambooCols[i]);
-        bmL1.setColorAt(i, bambooCols[i]);
+      const matCopy = _bmMat.clone();
+      const leafCol = _bmLeafPal[Math.floor(bambooRng() * _bmLeafPal.length)];
+      const culmCol = _bmCulmPal[Math.floor(bambooRng() * _bmCulmPal.length)];
+      bambooMatsAll.push(matCopy);
+      bambooColsAll.push(leafCol);
+      bambooCulmColsAll.push(culmCol);
+      if (rowIdx === 0 && bambooMatsShadow.length < BAMBOO_SHADOW_CAP) {
+        bambooMatsShadow.push(matCopy);
+        bambooColsShadow.push(leafCol);
+        bambooCulmColsShadow.push(culmCol);
+      } else {
+        bambooMatsNoShadow.push(matCopy);
+        bambooColsNoShadow.push(leafCol);
+        bambooCulmColsNoShadow.push(culmCol);
       }
-      for (const bm of [bmC0, bmL0, bmC1, bmL1]) {
-        bm.count = bambooMats.length;
-        bm.instanceMatrix.needsUpdate = true;
-        if (bm.instanceColor) bm.instanceColor.needsUpdate = true;
-        bm.computeBoundingSphere();
-        bm.frustumCulled = true;
-      }
-      bmC0.castShadow = true;
-      bmL0.castShadow = true;
-      bmL0.customDepthMaterial = bambooDepthMat;
-      bmC1.castShadow = false;
-      bmL1.castShadow = false;
-      bmC0.renderOrder = 1;
-      bmC1.renderOrder = 1;
-      bmL0.renderOrder = 2;
-      bmL1.renderOrder = 2;
-      scene.add(bmC0, bmL0, bmC1, bmL1);
     }
+    const finalizeBambooPair = (
+      culmGeo: THREE.BufferGeometry,
+      canopyGeo: THREE.BufferGeometry,
+      culmMat: THREE.Material,
+      canopyMat: THREE.Material,
+      mats: THREE.Matrix4[],
+      culmCols: THREE.Color[],
+      leafCols: THREE.Color[],
+      castShad: boolean,
+    ) => {
+      if (mats.length === 0) return;
+      const bmC = new THREE.InstancedMesh(culmGeo, culmMat, mats.length);
+      const bmL = new THREE.InstancedMesh(canopyGeo, canopyMat, mats.length);
+      for (let i = 0; i < mats.length; i++) {
+        bmC.setMatrixAt(i, mats[i]);
+        bmL.setMatrixAt(i, mats[i]);
+        bmC.setColorAt(i, culmCols[i]);
+        bmL.setColorAt(i, leafCols[i]);
+      }
+      bmC.count = mats.length;
+      bmL.count = mats.length;
+      bmC.instanceMatrix.needsUpdate = true;
+      bmL.instanceMatrix.needsUpdate = true;
+      if (bmC.instanceColor) bmC.instanceColor.needsUpdate = true;
+      if (bmL.instanceColor) bmL.instanceColor.needsUpdate = true;
+      bmC.computeBoundingSphere();
+      bmL.computeBoundingSphere();
+      // Shadow-casting bamboo stays unculled by main camera frustum so rotating never drops visible ground shadows
+      bmC.frustumCulled = !castShad;
+      bmL.frustumCulled = !castShad;
+      bmC.castShadow = castShad;
+      bmL.castShadow = castShad;
+      if (castShad) bmL.customDepthMaterial = bambooDepthMat;
+      bmC.renderOrder = 1;
+      bmL.renderOrder = 2;
+      scene.add(bmC, bmL);
+    };
+    // LOD0 inner row (~1/3) casts slender road shadows; outer rows (~2/3) & LOD1 skip shadows
+    finalizeBambooPair(bambooCulm0, bambooCanopy0, bambooCulmMat0, bambooCanopyMat0, bambooMatsShadow, bambooCulmColsShadow, bambooColsShadow, true);
+    finalizeBambooPair(bambooCulm0, bambooCanopy0, bambooCulmMat0, bambooCanopyMat0, bambooMatsNoShadow, bambooCulmColsNoShadow, bambooColsNoShadow, false);
+    finalizeBambooPair(bambooCulm1, bambooCanopy1, bambooCulmMat1, bambooCanopyMat1, bambooMatsAll, bambooCulmColsAll, bambooColsAll, false);
     disposables.push(bambooCulm0, bambooCanopy0, bambooCulm1, bambooCanopy1, bambooDepthMat);
 
-    // 3 Large Rock Boulder variants (cool slate grey + grass cap, long-range visibility)
+    // 3 Large Rock Boulder variants (100% cool slate grey, long-range visibility)
     const rockGeos0 = [buildLargeRockGeo(0, 1), buildLargeRockGeo(1, 1), buildLargeRockGeo(2, 1)];
     const rockGeos1 = [buildLargeRockGeo(0, 0), buildLargeRockGeo(1, 0), buildLargeRockGeo(2, 0)];
     const rockMat = createLargeRockMaterial(SUN_DIR, rockAlbedoTex, rockNormalTex);
@@ -9652,7 +10821,7 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
 
     // Flat 3D slate pebbles/slabs (0.03-0.08 u height above surface, 0.18-0.55 u width, NO collision)
     // Density scales with the 3 road archetypes: sparse on meadow (A), moderate on forest (B), rich cobbles on slope (C)
-    const roadPebbleGeo = new THREE.DodecahedronGeometry(0.18, 0);
+    const roadPebbleGeo = new THREE.IcosahedronGeometry(0.18, 0);
     roadPebbleGeo.scale(1.0, 0.24, 0.86);
     roadPebbleGeo.computeVertexNormals();
     const roadPebbleMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
@@ -9736,9 +10905,10 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     const roadLanternPositions: Array<{ x: number; z: number; arch: string }> = [];
     const roadFenceExtraMats: THREE.Matrix4[] = [];
     const _roadShrubPal = [
-      new THREE.Color(0x3a7f62), // low blue-green forest shrub
-      new THREE.Color(0x2e6856), // deep cool mossy shrub
-      new THREE.Color(0x468d68), // soft teal-green highlight shrub
+      new THREE.Color(0x33876a), // jade-teal forest shrub
+      new THREE.Color(0x2f7e44), // deep forest green shrub
+      new THREE.Color(0x4da341), // fresh green roadside shrub
+      new THREE.Color(0x78be3d), // sunlit lime highlight shrub
     ];
     const _upAxis = new THREE.Vector3(0, 1, 0);
 
@@ -10540,99 +11710,164 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       state.stairVisualY = gY;
     };
 
-    // Static hero landmark ring shrubs (always grounded around monumental trees)
-    const shrubGeo = buildShrubGeo();
-    const shrubMat = createShrubMaterial(SUN_DIR);
-    if (staticHeroShrubs.length > 0) {
-      const heroShrubMesh = new THREE.InstancedMesh(shrubGeo, shrubMat, staticHeroShrubs.length);
-      const heroShrubCol = new THREE.Color(0x43a83a);
-      for (let i = 0; i < staticHeroShrubs.length; i++) {
-        const hs = staticHeroShrubs[i];
-        _pPos.set(hs.x, hs.y, hs.z);
-        _pEuler.set(0, hs.rotY, 0);
-        _pQuat.setFromEuler(_pEuler);
-        _pScale.set(hs.scale, hs.scale * 0.92, hs.scale);
-        _pMat.compose(_pPos, _pQuat, _pScale);
-        heroShrubMesh.setMatrixAt(i, _pMat);
-        heroShrubMesh.setColorAt(i, heroShrubCol);
-      }
-      heroShrubMesh.instanceMatrix.needsUpdate = true;
-      if (heroShrubMesh.instanceColor) heroShrubMesh.instanceColor.needsUpdate = true;
-      heroShrubMesh.computeBoundingSphere();
-      heroShrubMesh.castShadow = false;
-      heroShrubMesh.renderOrder = 1;
-      scene.add(heroShrubMesh);
-    }
+    // Hybrid puffy bushes consolidated into EXACTLY 2 InstancedMeshes (bushCoreMesh + bushCardsMesh = 2 draw calls TOTAL)
+    const bushLeafTex = buildBushLeafTexture(renderer);
+    const bushCoreTex = buildBushCoreTexture(renderer);
+    const bushCoreGeo = buildBushCoreGeo();
+    const bushCardsGeo = buildBushCardsGeo();
+    const bushCoreMat = createBushCoreMaterial(SUN_DIR, bushCoreTex);
+    const bushCardsMat = createBushCardsMaterial(SUN_DIR, bushLeafTex);
+    const _heroShrubPal = [
+      new THREE.Color(0x2f7e44),
+      new THREE.Color(0x4da341),
+      new THREE.Color(0x78be3d),
+      new THREE.Color(0x33876a),
+    ];
 
-    // Volumetric shrubs (0.9–2.2 u, lush green & dry Gray Terminal sage)
     const MAX_SHRUBS = 760;
-    const shrubMesh = new THREE.InstancedMesh(shrubGeo, shrubMat, MAX_SHRUBS);
-    shrubMesh.castShadow = false;
-    shrubMesh.renderOrder = 1;
-    shrubMesh.frustumCulled = false;
-    scene.add(shrubMesh);
-    disposables.push(shrubGeo, shrubMat);
+    const staticBushCount = staticHeroShrubs.length + roadShrubMats.length;
+    const totalBushCap = staticBushCount + MAX_SHRUBS;
 
-    // 9) Dense toroidal-wrapped Windrise grass carpet + mid/far ring + delicate stemmed micro-flowers
+    const bushCoreMesh = new THREE.InstancedMesh(bushCoreGeo, bushCoreMat, totalBushCap);
+    bushCoreMesh.castShadow = false;
+    bushCoreMesh.renderOrder = 1;
+    bushCoreMesh.frustumCulled = false;
+    const bushCardsMesh = new THREE.InstancedMesh(bushCardsGeo, bushCardsMat, totalBushCap);
+    bushCardsMesh.castShadow = false;
+    bushCardsMesh.renderOrder = 1;
+    bushCardsMesh.frustumCulled = false;
+
+    // Populate static prefix [0 .. staticBushCount - 1] with IDENTICAL matrix + color on both meshes
+    let staticIdx = 0;
+    for (let i = 0; i < staticHeroShrubs.length; i++) {
+      const hs = staticHeroShrubs[i];
+      const wMul = 0.95 + hash2d(hs.x * 1.3, hs.z * 0.9) * 0.40;
+      const hMul = 0.80 + hash2d(hs.z * 1.1, hs.x * 1.7) * 0.38;
+      _pPos.set(hs.x, hs.y, hs.z);
+      _pEuler.set(0, hs.rotY, 0);
+      _pQuat.setFromEuler(_pEuler);
+      _pScale.set(hs.scale * wMul, hs.scale * hMul, hs.scale * wMul);
+      _pMat.compose(_pPos, _pQuat, _pScale);
+      const col = _heroShrubPal[Math.floor(hash2d(hs.x, hs.z) * _heroShrubPal.length)];
+      bushCoreMesh.setMatrixAt(staticIdx, _pMat);
+      bushCoreMesh.setColorAt(staticIdx, col);
+      bushCardsMesh.setMatrixAt(staticIdx, _pMat);
+      bushCardsMesh.setColorAt(staticIdx, col);
+      staticIdx++;
+    }
+    for (let i = 0; i < roadShrubMats.length; i++) {
+      bushCoreMesh.setMatrixAt(staticIdx, roadShrubMats[i]);
+      bushCoreMesh.setColorAt(staticIdx, roadShrubCols[i]);
+      bushCardsMesh.setMatrixAt(staticIdx, roadShrubMats[i]);
+      bushCardsMesh.setColorAt(staticIdx, roadShrubCols[i]);
+      staticIdx++;
+    }
+    bushCoreMesh.count = staticBushCount;
+    bushCardsMesh.count = staticBushCount;
+    bushCoreMesh.instanceMatrix.needsUpdate = true;
+    bushCardsMesh.instanceMatrix.needsUpdate = true;
+    if (bushCoreMesh.instanceColor) bushCoreMesh.instanceColor.needsUpdate = true;
+    if (bushCardsMesh.instanceColor) bushCardsMesh.instanceColor.needsUpdate = true;
+    bushCoreMesh.computeBoundingSphere();
+    bushCardsMesh.computeBoundingSphere();
+
+    scene.add(bushCoreMesh);
+    scene.add(bushCardsMesh);
+    disposables.push(bushLeafTex, bushCoreTex, bushCoreGeo, bushCardsGeo, bushCoreMat, bushCardsMat);
+
+    // 9) Consolidated Mondstadt grass carpets: 1 near InstancedMesh + 1 NO_WIND mid InstancedMesh + 1 flowerMesh
+    // Reduces grass/flower draw calls from 9 (8 grass quads + 1 flower) to 3 (-6 draw calls).
     const lowGrassPerCell = isMobile ? LOW_GRASS_PER_CELL_MOBILE : LOW_GRASS_PER_CELL_PC;
     const tallGrassPerCell = isMobile ? TALL_GRASS_PER_CELL_MOBILE : TALL_GRASS_PER_CELL_PC;
     const flowersPerCell = isMobile ? FLOWERS_PER_CELL_MOBILE : FLOWERS_PER_CELL_PC;
-
-    const maxL = MAX_LOW_GRASS_CELLS * lowGrassPerCell;
-    const maxT = MAX_TALL_GRASS_CELLS * tallGrassPerCell;
-    const maxF = MAX_LOW_GRASS_CELLS * flowersPerCell;
+    const maxLowCells = isMobile ? MAX_LOW_GRASS_CELLS_MOBILE : MAX_LOW_GRASS_CELLS_PC;
+    const maxTallCells = isMobile ? MAX_TALL_GRASS_CELLS_MOBILE : MAX_TALL_GRASS_CELLS_PC;
+    const maxLowInst = maxLowCells * lowGrassPerCell;
+    const maxTallInst = maxTallCells * tallGrassPerCell;
+    const maxF = maxLowCells * flowersPerCell;
 
     const lowGrassGeo = buildLowGrassGeometry();
-    const lowGroundNormAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxL * 3), 3);
-    const lowFooshaAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxL), 1);
-    lowGrassGeo.setAttribute('aGroundNorm', lowGroundNormAttr);
-    lowGrassGeo.setAttribute('aFoosha', lowFooshaAttr);
-
-    // Archetype B & C low blue-green roadside shrubs hugging boulders & valley edges
-    if (roadShrubMats.length > 0) {
-      const roadShrubMesh = new THREE.InstancedMesh(shrubGeo, shrubMat, roadShrubMats.length);
-      for (let i = 0; i < roadShrubMats.length; i++) {
-        roadShrubMesh.setMatrixAt(i, roadShrubMats[i]);
-        roadShrubMesh.setColorAt(i, roadShrubCols[i]);
-      }
-      roadShrubMesh.count = roadShrubMats.length;
-      roadShrubMesh.instanceMatrix.needsUpdate = true;
-      if (roadShrubMesh.instanceColor) roadShrubMesh.instanceColor.needsUpdate = true;
-      roadShrubMesh.computeBoundingSphere();
-      roadShrubMesh.castShadow = false;
-      roadShrubMesh.renderOrder = 1;
-      scene.add(roadShrubMesh);
-    }
-
-    const lowGrassMat = createGrassMaterial(SUN_DIR, 0x9fee4a, 62.0, LOW_GRASS_RADIUS_DEFAULT, 0.14, 0.42);
-    const lowGrassMesh = new THREE.InstancedMesh(lowGrassGeo, lowGrassMat, maxL);
-    lowGrassMesh.castShadow = false;
-    lowGrassMesh.receiveShadow = true;
-    lowGrassMesh.renderOrder = 2;
-    lowGrassMesh.frustumCulled = false;
-
     const tallGrassGeo = buildTallGrassGeometry();
-    const tallGroundNormAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxT * 3), 3);
-    const tallFooshaAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxT), 1);
-    tallGrassGeo.setAttribute('aGroundNorm', tallGroundNormAttr);
-    tallGrassGeo.setAttribute('aFoosha', tallFooshaAttr);
+    disposables.push(lowGrassGeo, tallGrassGeo);
 
-    const tallGrassMat = createGrassMaterial(SUN_DIR, 0x9ae848, TALL_GRASS_RADIUS_DEFAULT - 55.0, TALL_GRASS_RADIUS_DEFAULT, 0.22, 0.52);
-    const tallGrassMesh = new THREE.InstancedMesh(tallGrassGeo, tallGrassMat, maxT);
-    tallGrassMesh.castShadow = false;
-    tallGrassMesh.receiveShadow = true;
-    tallGrassMesh.renderOrder = 2;
-    tallGrassMesh.frustumCulled = false;
+    const initLowRad = isMobile ? LOW_GRASS_RADIUS_LOW_FPS : LOW_GRASS_RADIUS_DEFAULT;
+    const initTallRad = isMobile ? TALL_GRASS_RADIUS_LOW_FPS : TALL_GRASS_RADIUS_DEFAULT;
+    const initHoleIn = Math.max(0, initLowRad - 13.0);
+    const lowGrassMat = createGrassMaterial(SUN_DIR, 0x76d63e, Math.max(12, initLowRad - 7), initLowRad, 0.10, 0.26, {
+      enableWind: true,
+    });
+    const tallGrassMat = createGrassMaterial(SUN_DIR, 0x6fc83a, Math.max(initLowRad + 6, initTallRad - 22), initTallRad, 0.0, 0.20, {
+      enableWind: false,
+      holeInner: initHoleIn,
+      holeOuter: initHoleIn + 8.0,
+    });
+
+    type GrassRingPool = {
+      mesh: THREE.InstancedMesh;
+      groundNormAttr: THREE.InstancedBufferAttribute;
+      fooshaAttr: THREE.InstancedBufferAttribute;
+      freeSlots: number[];
+      occupied: Uint8Array;
+      minCx: number;
+      maxCx: number;
+      minCz: number;
+      maxCz: number;
+      highSlot: number;
+      activeCells: number;
+      boundsDirty: boolean;
+    };
+
+    const makeGrassRingPool = (
+      geo: THREE.BufferGeometry,
+      mat: THREE.ShaderMaterial,
+      cap: number,
+      perCell: number,
+      receiveShadowFlag: boolean,
+    ): GrassRingPool => {
+      const maxInst = cap * perCell;
+      const groundNormAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxInst * 3), 3);
+      const fooshaAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxInst), 1);
+      geo.setAttribute('aGroundNorm', groundNormAttr);
+      geo.setAttribute('aFoosha', fooshaAttr);
+      const mesh = new THREE.InstancedMesh(geo, mat, maxInst);
+      mesh.castShadow = false;
+      mesh.receiveShadow = receiveShadowFlag;
+      mesh.renderOrder = 2;
+      mesh.frustumCulled = true;
+      mesh.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1);
+      mesh.count = 0;
+      mesh.visible = false;
+      scene.add(mesh);
+      const freeSlots: number[] = [];
+      for (let s = cap - 1; s >= 0; s--) freeSlots.push(s);
+      return {
+        mesh,
+        groundNormAttr,
+        fooshaAttr,
+        freeSlots,
+        occupied: new Uint8Array(cap),
+        minCx: 0,
+        maxCx: 0,
+        minCz: 0,
+        maxCz: 0,
+        highSlot: -1,
+        activeCells: 0,
+        boundsDirty: false,
+      };
+    };
+
+    const lowGrassPool = makeGrassRingPool(lowGrassGeo, lowGrassMat, maxLowCells, lowGrassPerCell, true);
+    const tallGrassPool = makeGrassRingPool(tallGrassGeo, tallGrassMat, maxTallCells, tallGrassPerCell, !isMobile);
 
     const flowerGeo = buildFlowerGeometry();
-    const flowerMat = createFlowerMaterial(SUN_DIR, 48.0, LOW_GRASS_RADIUS_DEFAULT);
+    const flowerMat = createFlowerMaterial(SUN_DIR, Math.max(14, initLowRad - 14), initLowRad);
     const flowerMesh = new THREE.InstancedMesh(flowerGeo, flowerMat, maxF);
     flowerMesh.castShadow = false;
     flowerMesh.renderOrder = 2;
     flowerMesh.frustumCulled = false;
 
-    scene.add(lowGrassMesh, tallGrassMesh, flowerMesh);
-    disposables.push(lowGrassGeo, lowGrassMat, tallGrassGeo, tallGrassMat, flowerGeo, flowerMat);
+    scene.add(flowerMesh);
+    disposables.push(lowGrassMat, tallGrassMat, flowerGeo, flowerMat);
 
     // Shared live day/night cycle uniform references attached across ALL SHARED_ANIME_GLSL materials
     const cycleUniforms = {
@@ -10660,7 +11895,8 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       heroCanopyMat,
       rockMat,
       seaStackMat,
-      shrubMat,
+      bushCoreMat,
+      bushCardsMat,
       lowGrassMat,
       tallGrassMat,
       flowerMat,
@@ -10679,6 +11915,8 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     maybeBindCycle(bambooCanopyMat1);
     maybeBindCycle(umbrellaImpostorMat);
     maybeBindCycle(palmImpostorMat);
+    maybeBindCycle(palmTrunkMat0);
+    maybeBindCycle(palmTrunkMat1);
     maybeBindCycle(deadTreeImpostorMat);
     maybeBindCycle(stumpMat0);
     maybeBindCycle(stumpMat1);
@@ -10714,9 +11952,10 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       new THREE.Color(0xffe46b), // soft yellow buttercup
     ];
     const _shrubLushColors = [
-      new THREE.Color(0x3a9a36),
-      new THREE.Color(0x4cb03e),
-      new THREE.Color(0x2f7d34),
+      new THREE.Color(0x2f7e44), // forest green
+      new THREE.Color(0x4da341), // fresh green
+      new THREE.Color(0x78be3d), // lime green
+      new THREE.Color(0x33876a), // jade-teal green
     ];
     const _shrubDryColors = [
       new THREE.Color(0x7c7652),
@@ -10725,23 +11964,36 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     const _treeTintColor = new THREE.Color();
     const _trunkTintColor = new THREE.Color();
 
-    const lowSlotByKey = new Map<string, number>();
-    const lowFreeSlots: number[] = [];
-    for (let s = MAX_LOW_GRASS_CELLS - 1; s >= 0; s--) lowFreeSlots.push(s);
-    const tallSlotByKey = new Map<string, number>();
-    const tallFreeSlots: number[] = [];
-    for (let s = MAX_TALL_GRASS_CELLS - 1; s >= 0; s--) tallFreeSlots.push(s);
+    const encodeCellKey = (cx: number, cz: number) => ((cx + 2048) << 12) | (cz + 2048);
+    const decodeCellX = (key: number) => (key >>> 12) - 2048;
+    const decodeCellZ = (key: number) => (key & 0xfff) - 2048;
 
-    const lowDirtyQueue: Array<{ cellX: number; cellZ: number; slot: number; key: string }> = [];
-    const tallDirtyQueue: Array<{ cellX: number; cellZ: number; slot: number; key: string }> = [];
-    lowGrassMesh.count = maxL;
-    tallGrassMesh.count = maxT;
-    flowerMesh.count = maxF;
-    for (let i = 0; i < maxL; i++) lowGrassMesh.setMatrixAt(i, _zeroMat);
-    for (let i = 0; i < maxT; i++) tallGrassMesh.setMatrixAt(i, _zeroMat);
+    // Zero-GC integer cell slot maps (low slots map 1:1 to both lowGrassPool and flowerMesh)
+    const lowSlotByKey = new Map<number, number>();
+    const tallSlotByKey = new Map<number, number>();
+    let flowerBoundsDirty = false;
+
+    const lowDirtyKeys: number[] = [];
+    const lowDirtyCx: number[] = [];
+    const lowDirtyCz: number[] = [];
+    const lowDirtySlot: number[] = [];
+    let lowDirtyHead = 0;
+
+    const tallDirtyKeys: number[] = [];
+    const tallDirtyCx: number[] = [];
+    const tallDirtyCz: number[] = [];
+    const tallDirtySlot: number[] = [];
+    let tallDirtyHead = 0;
+
+    const lowRemoveKeys: number[] = [];
+    const tallRemoveKeys: number[] = [];
+
+    for (let i = 0; i < maxLowInst; i++) lowGrassPool.mesh.setMatrixAt(i, _zeroMat);
+    lowGrassPool.mesh.instanceMatrix.needsUpdate = true;
+    for (let i = 0; i < maxTallInst; i++) tallGrassPool.mesh.setMatrixAt(i, _zeroMat);
+    tallGrassPool.mesh.instanceMatrix.needsUpdate = true;
+    flowerMesh.count = 0;
     for (let i = 0; i < maxF; i++) flowerMesh.setMatrixAt(i, _zeroMat);
-    lowGrassMesh.instanceMatrix.needsUpdate = true;
-    tallGrassMesh.instanceMatrix.needsUpdate = true;
     flowerMesh.instanceMatrix.needsUpdate = true;
     // Guarantee instanceColor buffer exists before first shader compile so USE_INSTANCING_COLOR is always defined
     flowerMesh.setColorAt(0, _flowerPalette[0]);
@@ -10753,6 +12005,74 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       attr.needsUpdate = true;
     };
 
+    const syncRingPoolBoundsAndCount = (
+      pool: GrassRingPool,
+      slotMap: Map<number, number>,
+      cellSize: number,
+      perCell: number,
+      padY: number,
+    ) => {
+      if (!pool.boundsDirty) return;
+      pool.boundsDirty = false;
+      pool.minCx = 1e9;
+      pool.maxCx = -1e9;
+      pool.minCz = 1e9;
+      pool.maxCz = -1e9;
+      pool.activeCells = 0;
+      slotMap.forEach((_slot, key) => {
+        const kx = decodeCellX(key);
+        const kz = decodeCellZ(key);
+        if (kx < pool.minCx) pool.minCx = kx;
+        if (kx > pool.maxCx) pool.maxCx = kx;
+        if (kz < pool.minCz) pool.minCz = kz;
+        if (kz > pool.maxCz) pool.maxCz = kz;
+        pool.activeCells++;
+      });
+      let hs = pool.occupied.length - 1;
+      while (hs >= 0 && pool.occupied[hs] === 0) hs--;
+      pool.highSlot = hs;
+      const count = hs >= 0 ? (hs + 1) * perCell : 0;
+      pool.mesh.count = count;
+      pool.mesh.visible = pool.activeCells > 0 && count > 0;
+      if (pool.activeCells > 0 && pool.mesh.boundingSphere) {
+        const x0 = pool.minCx * cellSize;
+        const x1 = (pool.maxCx + 1) * cellSize;
+        const z0 = pool.minCz * cellSize;
+        const z1 = (pool.maxCz + 1) * cellSize;
+        const cx = (x0 + x1) * 0.5;
+        const cz = (z0 + z1) * 0.5;
+        let minY = 1e9;
+        let maxY = -1e9;
+        for (let sy = 0; sy <= 2; sy++) {
+          const sz = z0 + (z1 - z0) * (sy * 0.5);
+          for (let sx = 0; sx <= 2; sx++) {
+            const hx = x0 + (x1 - x0) * (sx * 0.5);
+            const hy = getExactRenderSurfaceHeight(hx, sz);
+            if (hy < minY) minY = hy;
+            if (hy > maxY) maxY = hy;
+          }
+        }
+        const cy = (minY + maxY) * 0.5;
+        const halfY = Math.max(4.0, (maxY - minY) * 0.5 + padY + 6.0);
+        const halfDiag = Math.hypot((x1 - x0) * 0.5, (z1 - z0) * 0.5);
+        pool.mesh.boundingSphere.center.set(cx, cy, cz);
+        pool.mesh.boundingSphere.radius = Math.hypot(halfDiag, halfY);
+      }
+    };
+
+    const syncFlowerHighWater = () => {
+      if (!flowerBoundsDirty) return;
+      flowerBoundsDirty = false;
+      let hs = lowGrassPool.occupied.length - 1;
+      while (hs >= 0 && lowGrassPool.occupied[hs] === 0) hs--;
+      flowerMesh.count = hs >= 0 ? (hs + 1) * flowersPerCell : 0;
+    };
+
+    const lowGrassGrid = isMobile ? LOW_GRASS_GRID_MOBILE : LOW_GRASS_GRID_PC;
+    const tallGrassGrid = isMobile ? TALL_GRASS_GRID_MOBILE : TALL_GRASS_GRID_PC;
+    const lowSubStep = GRASS_CELL_SIZE / lowGrassGrid;
+    const tallSubStep = MID_GRASS_CELL_SIZE / tallGrassGrid;
+
     const populateLowAndFlowerSlot = (cellX: number, cellZ: number, slot: number) => {
       const wx0 = cellX * GRASS_CELL_SIZE;
       const wz0 = cellZ * GRASS_CELL_SIZE;
@@ -10761,13 +12081,17 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       let lW = 0;
       let fW = 0;
 
-      // Dense continuous carpet (0..80 u) with organic grass clumps biting into road border
+      // Stratified jittered sub-grid (±0.40 * subStep) eliminates bare gaps across open meadows
       for (let i = 0; i < lowGrassPerCell; i++) {
-        const gx = wx0 + hash2d(cellX * 19.3 + i * 3.1, cellZ * 7.9 + i * 5.7) * GRASS_CELL_SIZE;
-        const gz = wz0 + hash2d(cellZ * 13.7 + i * 4.3, cellX * 23.1 + i * 2.9) * GRASS_CELL_SIZE;
+        const sx = i % lowGrassGrid;
+        const sz = (i - sx) / lowGrassGrid;
+        const jx = (hash2d(cellX * 19.3 + i * 3.1, cellZ * 7.9 + i * 5.7) - 0.5) * 0.80 * lowSubStep;
+        const gzJ = (hash2d(cellZ * 13.7 + i * 4.3, cellX * 23.1 + i * 2.9) - 0.5) * 0.80 * lowSubStep;
+        const gx = wx0 + (sx + 0.5) * lowSubStep + jx;
+        const gz = wz0 + (sz + 0.5) * lowSubStep + gzJ;
         if (!isInsideDawnIsland(gx, gz)) continue;
         const rDist = getDawnPathWorldDistance(gx, gz);
-        const edgeWarp = (Math.sin(gx * 0.55 + Math.cos(gz * 0.48) * 1.8) * 0.45);
+        const edgeWarp = Math.sin(gx * 0.55 + Math.cos(gz * 0.48) * 1.8) * 0.45;
         if (rDist + edgeWarp < DAWN_ROAD_HALF_WIDTH + 0.15) continue;
 
         const mask = getDawnTerrainMask(gx, gz);
@@ -10778,31 +12102,33 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
         getDawnTerrainSmoothNormal(gx, gz, _triNormal);
         if (_triNormal.y < 0.78) continue;
 
-        const edgeBlend = Math.max(0, 1.0 - Math.max(0, rDist - DAWN_ROAD_HALF_WIDTH) / 4.2);
-        const archW = rDist < DAWN_ROAD_HALF_WIDTH + 6.0 ? getDawnRoadArchetypeWeights(gx, gz) : null;
-        const shadeEdgeBoost = edgeBlend * (archW ? 0.45 + archW.forest * 0.55 : 0.45);
-        // 0.24..0.58 u in open meadow, rising to 0.35..0.95 u along shaded borders/rocks/forest edges
-        const hBase = 0.46 + hash2d(gx * 2.9, gz * 3.7) * 0.62;
-        const hScale = hBase + shadeEdgeBoost * (0.28 + hash2d(gz * 5.3, gx * 2.1) * 0.32);
-        const wScale = 0.88 + hash2d(gz * 3.1, gx * 1.9) * 0.42;
-        _dummyPos.set(gx, gy - 0.03, gz);
-        _yawQuat.setFromAxisAngle(_upVec, hash2d(gx, gz) * Math.PI * 2);
+        // grassPatch shapes height & lushness (0.78..1.18x) WITHOUT carving bare holes in meadows
+        const grassPatch = fbm2d(gx * 0.08 + 3.1, gz * 0.08 - 4.7);
+        const patchScale = 0.78 + grassPatch * 0.40;
+        const edgeBlend = Math.max(0, 1.0 - Math.max(0, rDist - DAWN_ROAD_HALF_WIDTH) / 3.8);
+        const archW = rDist < DAWN_ROAD_HALF_WIDTH + 5.5 ? getDawnRoadArchetypeWeights(gx, gz) : null;
+        const shadeEdgeBoost = edgeBlend * (archW ? 0.50 + archW.forest * 0.50 : 0.50);
+        // Short continuous carpet (~0.24..0.44 u open meadow, slightly taller near shaded road edges)
+        const hScale = patchScale * (0.86 + hash2d(gx * 2.9, gz * 3.7) * 0.24) + shadeEdgeBoost * 0.28;
+        const wScale = 0.98 + grassPatch * 0.20 + hash2d(gz * 3.1, gx * 1.9) * 0.24;
+        _dummyPos.set(gx, gy - 0.025, gz);
+        _yawQuat.setFromAxisAngle(_upVec, hash2d(gx * 1.7 + i * 0.37, gz * 2.3 - i * 0.19) * Math.PI * 2);
         _dummyScale.set(wScale, hScale, wScale);
         _dummyMat.compose(_dummyPos, _yawQuat, _dummyScale);
         const idx = lBase + lW;
-        lowGrassMesh.setMatrixAt(idx, _dummyMat);
-        lowGroundNormAttr.setXYZ(idx, _triNormal.x, _triNormal.y, _triNormal.z);
-        lowFooshaAttr.setX(idx, mask.foosha);
+        lowGrassPool.mesh.setMatrixAt(idx, _dummyMat);
+        lowGrassPool.groundNormAttr.setXYZ(idx, _triNormal.x, _triNormal.y, _triNormal.z);
+        lowGrassPool.fooshaAttr.setX(idx, mask.foosha);
         lW++;
       }
       for (let i = lW; i < lowGrassPerCell; i++) {
-        lowGrassMesh.setMatrixAt(lBase + i, _zeroMat);
+        lowGrassPool.mesh.setMatrixAt(lBase + i, _zeroMat);
       }
-      markAttrRange(lowGrassMesh.instanceMatrix, lBase * 16, lowGrassPerCell * 16);
-      markAttrRange(lowGroundNormAttr, lBase * 3, lowGrassPerCell * 3);
-      markAttrRange(lowFooshaAttr, lBase, lowGrassPerCell);
+      markAttrRange(lowGrassPool.mesh.instanceMatrix, lBase * 16, lowGrassPerCell * 16);
+      markAttrRange(lowGrassPool.groundNormAttr, lBase * 3, lowGrassPerCell * 3);
+      markAttrRange(lowGrassPool.fooshaAttr, lBase, lowGrassPerCell);
 
-      // Delicate stemmed wildflower bouquets grouped near eroded roads, sunlit patches & edges
+      // Micro-flowers strictly gated inside dense grass patches (grassPatch > 0.56)
       for (let i = 0; i < flowersPerCell; i++) {
         const gx = wx0 + hash2d(cellX + i * 9.1, cellZ + i * 2.3) * GRASS_CELL_SIZE;
         const gz = wz0 + hash2d(cellZ + i * 7.7, cellX + i * 6.1) * GRASS_CELL_SIZE;
@@ -10811,17 +12137,14 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
         if (rDist < DAWN_ROAD_HALF_WIDTH + 0.55) continue;
         const mask = getDawnTerrainMask(gx, gz);
         if (mask.goa > 0.30 || mask.gray > 0.32 || mask.riverDist < mask.riverHalfWidth + 3.8) continue;
+        const grassPatch = fbm2d(gx * 0.08 + 3.1, gz * 0.08 - 4.7);
+        if (grassPatch <= 0.56) continue;
         const gy = getExactRenderSurfaceHeight(gx, gz);
         if (gy < 3.4) continue;
         getDawnTerrainSmoothNormal(gx, gz, _triNormal);
         if (_triNormal.y < 0.78) continue;
 
-        const fPatch = fbm2d(gx * 0.14 + 7.2, gz * 0.14 - 5.4);
-        const roadBoost = rDist < DAWN_ROAD_HALF_WIDTH + 5.8 ? 0.38 : 0.0;
-        const keepThreshold = Math.min(0.95, 0.24 + fPatch * 0.52 + roadBoost);
-        if (hash2d(cellX * 5.7 + i, cellZ * 11.3 - i) > keepThreshold) continue;
-
-        const fs = 0.86 + hash2d(gx * 4.1, gz * 3.3) * 0.44;
+        const fs = 0.85 + hash2d(gx * 4.1, gz * 3.3) * 0.32;
         _dummyPos.set(gx, gy - 0.01, gz);
         _yawQuat.setFromAxisAngle(_upVec, hash2d(gx * 2, gz * 2) * Math.PI * 2);
         _dummyScale.set(fs, fs, fs);
@@ -10848,12 +12171,17 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       const tBase = slot * tallGrassPerCell;
       let tW = 0;
 
+      // Stratified 10x10 jittered sub-grid for continuous mid meadow carpet
       for (let i = 0; i < tallGrassPerCell; i++) {
-        const gx = wx0 + hash2d(cellX * 11.7 + i * 2.9, cellZ * 5.3 + i * 6.1) * MID_GRASS_CELL_SIZE;
-        const gz = wz0 + hash2d(cellZ * 17.1 + i * 4.7, cellX * 9.3 + i * 3.1) * MID_GRASS_CELL_SIZE;
+        const sx = i % tallGrassGrid;
+        const sz = (i - sx) / tallGrassGrid;
+        const jx = (hash2d(cellX * 11.7 + i * 2.9, cellZ * 5.3 + i * 6.1) - 0.5) * 0.80 * tallSubStep;
+        const gzJ = (hash2d(cellZ * 17.1 + i * 4.7, cellX * 9.3 + i * 3.1) - 0.5) * 0.80 * tallSubStep;
+        const gx = wx0 + (sx + 0.5) * tallSubStep + jx;
+        const gz = wz0 + (sz + 0.5) * tallSubStep + gzJ;
         if (!isInsideDawnIsland(gx, gz)) continue;
         const rDist = getDawnPathWorldDistance(gx, gz);
-        if (rDist < DAWN_ROAD_HALF_WIDTH + 0.75) continue;
+        if (rDist < DAWN_ROAD_HALF_WIDTH + 0.45) continue;
         const mask = getDawnTerrainMask(gx, gz);
         if (mask.goa > 0.28 || mask.gray > 0.32 || mask.riverDist < mask.riverHalfWidth + 3.4) continue;
 
@@ -10862,24 +12190,26 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
         getDawnTerrainSmoothNormal(gx, gz, _triNormal);
         if (_triNormal.y < 0.78) continue;
 
-        const hScale = 0.72 + hash2d(gx * 3.1, gz * 2.3) * 0.62;
-        const wScale = 1.05 + hash2d(gz * 2.7, gx * 3.3) * 0.55;
-        _dummyPos.set(gx, gy - 0.04, gz);
-        _yawQuat.setFromAxisAngle(_upVec, hash2d(gx, gz) * Math.PI * 2);
+        // Vary height & fullness smoothly without carving holes
+        const grassPatch = fbm2d(gx * 0.08 + 3.1, gz * 0.08 - 4.7);
+        const hScale = (0.78 + grassPatch * 0.38) * (0.88 + hash2d(gx * 3.1, gz * 2.3) * 0.22);
+        const wScale = 1.12 + grassPatch * 0.22 + hash2d(gz * 2.7, gx * 3.3) * 0.34;
+        _dummyPos.set(gx, gy - 0.03, gz);
+        _yawQuat.setFromAxisAngle(_upVec, hash2d(gx * 1.9 + i * 0.41, gz * 2.7 - i * 0.23) * Math.PI * 2);
         _dummyScale.set(wScale, hScale, wScale);
         _dummyMat.compose(_dummyPos, _yawQuat, _dummyScale);
         const idx = tBase + tW;
-        tallGrassMesh.setMatrixAt(idx, _dummyMat);
-        tallGroundNormAttr.setXYZ(idx, _triNormal.x, _triNormal.y, _triNormal.z);
-        tallFooshaAttr.setX(idx, mask.foosha);
+        tallGrassPool.mesh.setMatrixAt(idx, _dummyMat);
+        tallGrassPool.groundNormAttr.setXYZ(idx, _triNormal.x, _triNormal.y, _triNormal.z);
+        tallGrassPool.fooshaAttr.setX(idx, mask.foosha);
         tW++;
       }
       for (let i = tW; i < tallGrassPerCell; i++) {
-        tallGrassMesh.setMatrixAt(tBase + i, _zeroMat);
+        tallGrassPool.mesh.setMatrixAt(tBase + i, _zeroMat);
       }
-      markAttrRange(tallGrassMesh.instanceMatrix, tBase * 16, tallGrassPerCell * 16);
-      markAttrRange(tallGroundNormAttr, tBase * 3, tallGrassPerCell * 3);
-      markAttrRange(tallFooshaAttr, tBase, tallGrassPerCell);
+      markAttrRange(tallGrassPool.mesh.instanceMatrix, tBase * 16, tallGrassPerCell * 16);
+      markAttrRange(tallGrassPool.groundNormAttr, tBase * 3, tallGrassPerCell * 3);
+      markAttrRange(tallGrassPool.fooshaAttr, tBase, tallGrassPerCell);
     };
 
     const clearSlot = (mesh: THREE.InstancedMesh, base: number, perCell: number) => {
@@ -10898,11 +12228,15 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       if (lowChanged || midChanged) {
         lastLowRadius = lowGrassRadius;
         lowGrassMat.uniforms.uFadeOuter.value = lowGrassRadius;
-        lowGrassMat.uniforms.uFadeInner.value = Math.max(20, lowGrassRadius - 18);
+        lowGrassMat.uniforms.uFadeInner.value = Math.max(12, lowGrassRadius - 7);
         flowerMat.uniforms.uFadeOuter.value = lowGrassRadius;
-        flowerMat.uniforms.uFadeInner.value = Math.max(18, lowGrassRadius - 20);
+        flowerMat.uniforms.uFadeInner.value = Math.max(10, lowGrassRadius - 9);
         tallGrassMat.uniforms.uFadeOuter.value = tallGrassRadius;
-        tallGrassMat.uniforms.uFadeInner.value = Math.max(36, tallGrassRadius - 55);
+        tallGrassMat.uniforms.uFadeInner.value = Math.max(lowGrassRadius + 6, tallGrassRadius - 22);
+        // True ~8 u overlap between near fade (rad-7..rad) and mid ramp-in (rad-13..rad-5)
+        const holeIn = Math.max(0, lowGrassRadius - 13.0);
+        tallGrassMat.uniforms.uHoleInner.value = holeIn;
+        tallGrassMat.uniforms.uHoleOuter.value = holeIn + 8.0;
       }
 
       if (lowChanged) {
@@ -10911,19 +12245,31 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
         const lowRadCells = Math.ceil(lowGrassRadius / GRASS_CELL_SIZE);
         const lowRadSq = (lowGrassRadius + GRASS_CELL_SIZE * 0.7) ** 2;
 
+        lowRemoveKeys.length = 0;
         lowSlotByKey.forEach((slot, key) => {
-          const comma = key.indexOf(',');
-          const kx = Number(key.slice(0, comma));
-          const kz = Number(key.slice(comma + 1));
+          const kx = decodeCellX(key);
+          const kz = decodeCellZ(key);
           const dSq = ((kx + 0.5) * GRASS_CELL_SIZE - px) ** 2 + ((kz + 0.5) * GRASS_CELL_SIZE - pz) ** 2;
           if (force || dSq > lowRadSq) {
-            clearSlot(lowGrassMesh, slot * lowGrassPerCell, lowGrassPerCell);
+            clearSlot(lowGrassPool.mesh, slot * lowGrassPerCell, lowGrassPerCell);
             clearSlot(flowerMesh, slot * flowersPerCell, flowersPerCell);
-            lowSlotByKey.delete(key);
-            lowFreeSlots.push(slot);
+            lowGrassPool.occupied[slot] = 0;
+            lowGrassPool.freeSlots.push(slot);
+            lowGrassPool.boundsDirty = true;
+            flowerBoundsDirty = true;
+            lowRemoveKeys.push(key);
           }
         });
-        if (force) lowDirtyQueue.length = 0;
+        for (let r = 0; r < lowRemoveKeys.length; r++) {
+          lowSlotByKey.delete(lowRemoveKeys[r]);
+        }
+        if (force) {
+          lowDirtyKeys.length = 0;
+          lowDirtyCx.length = 0;
+          lowDirtyCz.length = 0;
+          lowDirtySlot.length = 0;
+          lowDirtyHead = 0;
+        }
 
         for (let dz = -lowRadCells; dz <= lowRadCells; dz++) {
           for (let dx = -lowRadCells; dx <= lowRadCells; dx++) {
@@ -10932,14 +12278,22 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
             const wxC = (cellX + 0.5) * GRASS_CELL_SIZE;
             const wzC = (cellZ + 0.5) * GRASS_CELL_SIZE;
             if ((wxC - px) ** 2 + (wzC - pz) ** 2 > lowRadSq) continue;
-            const key = `${cellX},${cellZ}`;
-            if (!lowSlotByKey.has(key) && lowFreeSlots.length > 0) {
-              const slot = lowFreeSlots.pop()!;
+            const key = encodeCellKey(cellX, cellZ);
+            if (!lowSlotByKey.has(key) && lowGrassPool.freeSlots.length > 0) {
+              const slot = lowGrassPool.freeSlots.pop()!;
+              lowGrassPool.occupied[slot] = 1;
+              lowGrassPool.boundsDirty = true;
+              flowerBoundsDirty = true;
               lowSlotByKey.set(key, slot);
-              lowDirtyQueue.push({ cellX, cellZ, slot, key });
+              lowDirtyKeys.push(key);
+              lowDirtyCx.push(cellX);
+              lowDirtyCz.push(cellZ);
+              lowDirtySlot.push(slot);
             }
           }
         }
+        syncRingPoolBoundsAndCount(lowGrassPool, lowSlotByKey, GRASS_CELL_SIZE, lowGrassPerCell, 2.0);
+        syncFlowerHighWater();
       }
 
       if (midChanged) {
@@ -10948,18 +12302,29 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
         const midRadCells = Math.ceil(tallGrassRadius / MID_GRASS_CELL_SIZE);
         const tallRadSq = (tallGrassRadius + MID_GRASS_CELL_SIZE * 0.7) ** 2;
 
+        tallRemoveKeys.length = 0;
         tallSlotByKey.forEach((slot, key) => {
-          const comma = key.indexOf(',');
-          const kx = Number(key.slice(0, comma));
-          const kz = Number(key.slice(comma + 1));
+          const kx = decodeCellX(key);
+          const kz = decodeCellZ(key);
           const dSq = ((kx + 0.5) * MID_GRASS_CELL_SIZE - px) ** 2 + ((kz + 0.5) * MID_GRASS_CELL_SIZE - pz) ** 2;
           if (force || dSq > tallRadSq) {
-            clearSlot(tallGrassMesh, slot * tallGrassPerCell, tallGrassPerCell);
-            tallSlotByKey.delete(key);
-            tallFreeSlots.push(slot);
+            clearSlot(tallGrassPool.mesh, slot * tallGrassPerCell, tallGrassPerCell);
+            tallGrassPool.occupied[slot] = 0;
+            tallGrassPool.freeSlots.push(slot);
+            tallGrassPool.boundsDirty = true;
+            tallRemoveKeys.push(key);
           }
         });
-        if (force) tallDirtyQueue.length = 0;
+        for (let r = 0; r < tallRemoveKeys.length; r++) {
+          tallSlotByKey.delete(tallRemoveKeys[r]);
+        }
+        if (force) {
+          tallDirtyKeys.length = 0;
+          tallDirtyCx.length = 0;
+          tallDirtyCz.length = 0;
+          tallDirtySlot.length = 0;
+          tallDirtyHead = 0;
+        }
 
         for (let dz = -midRadCells; dz <= midRadCells; dz++) {
           for (let dx = -midRadCells; dx <= midRadCells; dx++) {
@@ -10968,30 +12333,57 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
             const wxC = (cellX + 0.5) * MID_GRASS_CELL_SIZE;
             const wzC = (cellZ + 0.5) * MID_GRASS_CELL_SIZE;
             if ((wxC - px) ** 2 + (wzC - pz) ** 2 > tallRadSq) continue;
-            const key = `${cellX},${cellZ}`;
-            if (!tallSlotByKey.has(key) && tallFreeSlots.length > 0) {
-              const slot = tallFreeSlots.pop()!;
+            const key = encodeCellKey(cellX, cellZ);
+            if (!tallSlotByKey.has(key) && tallGrassPool.freeSlots.length > 0) {
+              const slot = tallGrassPool.freeSlots.pop()!;
+              tallGrassPool.occupied[slot] = 1;
+              tallGrassPool.boundsDirty = true;
               tallSlotByKey.set(key, slot);
-              tallDirtyQueue.push({ cellX, cellZ, slot, key });
+              tallDirtyKeys.push(key);
+              tallDirtyCx.push(cellX);
+              tallDirtyCz.push(cellZ);
+              tallDirtySlot.push(slot);
             }
           }
         }
+        syncRingPoolBoundsAndCount(tallGrassPool, tallSlotByKey, MID_GRASS_CELL_SIZE, tallGrassPerCell, 3.0);
       }
 
       // Budget: drain FULL queue only on spawn/reset; up to 4 cells/frame while running smoothly
-      const lowBudget = force ? lowDirtyQueue.length : 4;
-      for (let b = 0; b < lowBudget && lowDirtyQueue.length > 0; b++) {
-        const job = lowDirtyQueue.shift()!;
-        if (lowSlotByKey.get(job.key) === job.slot) {
-          populateLowAndFlowerSlot(job.cellX, job.cellZ, job.slot);
+      const lowAvail = lowDirtyKeys.length - lowDirtyHead;
+      const lowBudget = force ? lowAvail : 4;
+      for (let b = 0; b < lowBudget && lowDirtyHead < lowDirtyKeys.length; b++) {
+        const idx = lowDirtyHead++;
+        const key = lowDirtyKeys[idx];
+        const slot = lowDirtySlot[idx];
+        if (lowSlotByKey.get(key) === slot) {
+          populateLowAndFlowerSlot(lowDirtyCx[idx], lowDirtyCz[idx], slot);
         }
       }
-      const tallBudget = force ? tallDirtyQueue.length : 4;
-      for (let b = 0; b < tallBudget && tallDirtyQueue.length > 0; b++) {
-        const job = tallDirtyQueue.shift()!;
-        if (tallSlotByKey.get(job.key) === job.slot) {
-          populateTallSlot(job.cellX, job.cellZ, job.slot);
+      if (lowDirtyHead >= lowDirtyKeys.length && lowDirtyKeys.length > 0) {
+        lowDirtyKeys.length = 0;
+        lowDirtyCx.length = 0;
+        lowDirtyCz.length = 0;
+        lowDirtySlot.length = 0;
+        lowDirtyHead = 0;
+      }
+
+      const tallAvail = tallDirtyKeys.length - tallDirtyHead;
+      const tallBudget = force ? tallAvail : 4;
+      for (let b = 0; b < tallBudget && tallDirtyHead < tallDirtyKeys.length; b++) {
+        const idx = tallDirtyHead++;
+        const key = tallDirtyKeys[idx];
+        const slot = tallDirtySlot[idx];
+        if (tallSlotByKey.get(key) === slot) {
+          populateTallSlot(tallDirtyCx[idx], tallDirtyCz[idx], slot);
         }
+      }
+      if (tallDirtyHead >= tallDirtyKeys.length && tallDirtyKeys.length > 0) {
+        tallDirtyKeys.length = 0;
+        tallDirtyCx.length = 0;
+        tallDirtyCz.length = 0;
+        tallDirtySlot.length = 0;
+        tallDirtyHead = 0;
       }
     };
 
@@ -11115,13 +12507,19 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
         for (let i = 0; i < s.shrubs.length && sc < MAX_SHRUBS; i++) {
           const sh = s.shrubs[i];
           if ((sh.x - px) ** 2 + (sh.z - pz) ** 2 > shSq) continue;
+          const wMul = 0.95 + hash2d(sh.x * 1.31, sh.z * 0.93) * 0.40;
+          const hMul = 0.80 + hash2d(sh.z * 1.13, sh.x * 1.71) * 0.38;
           _dummyPos.set(sh.x, sh.y, sh.z);
           _yawQuat.setFromAxisAngle(_upVec, sh.rotY);
-          _dummyScale.set(sh.scale, sh.scale, sh.scale);
+          _dummyScale.set(sh.scale * wMul, sh.scale * hMul, sh.scale * wMul);
           _dummyMat.compose(_dummyPos, _yawQuat, _dummyScale);
-          shrubMesh.setMatrixAt(sc, _dummyMat);
           const palette = sh.dry ? _shrubDryColors : _shrubLushColors;
-          shrubMesh.setColorAt(sc, palette[Math.floor(hash2d(sh.x, sh.z) * palette.length)]);
+          const col = palette[Math.floor(hash2d(sh.x, sh.z) * palette.length)];
+          const slot = staticBushCount + sc;
+          bushCoreMesh.setMatrixAt(slot, _dummyMat);
+          bushCoreMesh.setColorAt(slot, col);
+          bushCardsMesh.setMatrixAt(slot, _dummyMat);
+          bushCardsMesh.setColorAt(slot, col);
           sc++;
         }
       }
@@ -11163,9 +12561,15 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
         rockMeshes1[v].instanceMatrix.needsUpdate = true;
       }
 
-      shrubMesh.count = sc;
-      shrubMesh.instanceMatrix.needsUpdate = true;
-      if (shrubMesh.instanceColor) shrubMesh.instanceColor.needsUpdate = true;
+      const bushTotalCount = staticBushCount + sc;
+      bushCoreMesh.count = bushTotalCount;
+      bushCardsMesh.count = bushTotalCount;
+      bushCoreMesh.instanceMatrix.needsUpdate = true;
+      bushCardsMesh.instanceMatrix.needsUpdate = true;
+      if (bushCoreMesh.instanceColor) bushCoreMesh.instanceColor.needsUpdate = true;
+      if (bushCardsMesh.instanceColor) bushCardsMesh.instanceColor.needsUpdate = true;
+      bushCoreMesh.computeBoundingSphere();
+      bushCardsMesh.computeBoundingSphere();
     };
 
     // 10) ORIGINAL studio mannequin rig brightened to clean anime ivory-white (dark joints intact!)
@@ -11179,8 +12583,11 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     rig.root.traverse((obj) => {
       if ((obj as THREE.Mesh).isMesh) {
         const mesh = obj as THREE.Mesh;
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
+        // Mannequin uses dedicated 512x512 HERO_SHADOW_LAYER pass (crisp silhouette without dirLight texel blur/acne)
+        mesh.castShadow = false;
+        mesh.receiveShadow = false;
+        mesh.frustumCulled = false;
+        mesh.layers.enable(HERO_SHADOW_LAYER);
         const mat = mesh.material;
         const isOpaque = Array.isArray(mat)
           ? mat.every((m) => !m.transparent)
@@ -11190,6 +12597,7 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
           for (let mi = 0; mi < matList.length; mi++) {
             const m = matList[mi];
             m.depthWrite = true;
+            m.shadowSide = THREE.FrontSide;
             if (
               m instanceof THREE.MeshStandardMaterial &&
               !seenMannequinMats.has(m)
@@ -11225,15 +12633,247 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     const shadowMat = new THREE.MeshBasicMaterial({
       map: shadowTex,
       transparent: true,
-      opacity: 0.72,
+      opacity: 0.24,
       depthWrite: false,
+      depthTest: true,
       polygonOffset: true,
-      polygonOffsetFactor: -1,
+      polygonOffsetFactor: -2,
       polygonOffsetUnits: -2,
     });
     const shadowMesh = new THREE.Mesh(shadowGeo, shadowMat);
+    shadowMesh.renderOrder = 3;
+    shadowMesh.visible = false; // Fallback only when sun/moon is right on the horizon
     scene.add(shadowMesh);
     disposables.push(shadowTex, shadowGeo, shadowMat);
+
+    // =========================================================================
+    // Dedicated 512x512 Hero Shadow Pass (HERO_SHADOW_LAYER = 2)
+    // Renders ONLY the mannequin (~0.0125 u texel — ~7x sharper than dirLight) with 0 tree impact
+    // =========================================================================
+    const HERO_SHADOW_SIZE = 512;
+    const HERO_SHADOW_HALF = 3.2; // texel ≈ 0.0125 u
+    const HERO_SHADOW_GRID = 10;  // 10x10 subdivisions = 200 tris, 1 draw call
+    const heroShadowRT = new THREE.WebGLRenderTarget(HERO_SHADOW_SIZE, HERO_SHADOW_SIZE, {
+      format: THREE.RGBAFormat,
+      type: THREE.UnsignedByteType,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      wrapS: THREE.ClampToEdgeWrapping,
+      wrapT: THREE.ClampToEdgeWrapping,
+      depthBuffer: true,
+      stencilBuffer: false,
+    });
+    const heroShadowCam = new THREE.OrthographicCamera(
+      -HERO_SHADOW_HALF,
+      HERO_SHADOW_HALF,
+      HERO_SHADOW_HALF,
+      -HERO_SHADOW_HALF,
+      0.5,
+      18.0,
+    );
+    heroShadowCam.layers.set(HERO_SHADOW_LAYER);
+    heroShadowCam.updateProjectionMatrix();
+
+    const heroSilhouetteMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      side: THREE.FrontSide,
+      toneMapped: false,
+      fog: false,
+      depthTest: true,
+      depthWrite: true,
+    });
+
+    const heroShadowRecvGeo = new THREE.PlaneGeometry(1, 1, HERO_SHADOW_GRID, HERO_SHADOW_GRID);
+    heroShadowRecvGeo.rotateX(-Math.PI / 2);
+    const heroRecvPosAttr = heroShadowRecvGeo.getAttribute('position') as THREE.BufferAttribute;
+    const heroRecvUvAttr = heroShadowRecvGeo.getAttribute('uv') as THREE.BufferAttribute;
+    heroRecvPosAttr.setUsage(THREE.DynamicDrawUsage);
+    const heroRecvVertCount = heroRecvPosAttr.count;
+    // Cache normalized unit plane coordinates (-0.5..+0.5) so tick() updates in-place with zero allocations
+    const heroRecvBaseX = new Float32Array(heroRecvVertCount);
+    const heroRecvBaseZ = new Float32Array(heroRecvVertCount);
+    for (let i = 0; i < heroRecvVertCount; i++) {
+      heroRecvBaseX[i] = heroRecvPosAttr.getX(i);
+      heroRecvBaseZ[i] = heroRecvPosAttr.getZ(i);
+      heroRecvUvAttr.setXY(i, heroRecvBaseX[i] + 0.5, heroRecvBaseZ[i] + 0.5);
+    }
+
+    const _heroShadowVP = new THREE.Matrix4();
+    const heroShadowRecvMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uHeroShadowTex: { value: heroShadowRT.texture },
+        uHeroShadowVP: { value: _heroShadowVP },
+        uShadowTint: { value: new THREE.Color(0x3b587d) },
+        uOpacity: { value: 0.50 },
+        uTexel: { value: 1.25 / HERO_SHADOW_SIZE },
+      },
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+      vertexShader: /* glsl */ `
+        varying vec3 vWorldPos;
+        varying vec2 vGridUv;
+        void main() {
+          vGridUv = uv;
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D uHeroShadowTex;
+        uniform mat4 uHeroShadowVP;
+        uniform vec3 uShadowTint;
+        uniform float uOpacity;
+        uniform float uTexel;
+        varying vec3 vWorldPos;
+        varying vec2 vGridUv;
+
+        void main() {
+          vec4 sc = uHeroShadowVP * vec4(vWorldPos, 1.0);
+          vec2 uvS = (sc.xy / max(sc.w, 1e-4)) * 0.5 + 0.5;
+          if (uvS.x <= 0.01 || uvS.x >= 0.99 || uvS.y <= 0.01 || uvS.y >= 0.99) discard;
+
+          // 5-tap anime PCF softening (clean sharp silhouette, zero blocky stair-stepping)
+          float s0 = texture2D(uHeroShadowTex, uvS).r;
+          float s1 = texture2D(uHeroShadowTex, uvS + vec2( uTexel, 0.0)).r;
+          float s2 = texture2D(uHeroShadowTex, uvS + vec2(-uTexel, 0.0)).r;
+          float s3 = texture2D(uHeroShadowTex, uvS + vec2(0.0,  uTexel)).r;
+          float s4 = texture2D(uHeroShadowTex, uvS + vec2(0.0, -uTexel)).r;
+          float mask = s0 * 0.40 + (s1 + s2 + s3 + s4) * 0.15;
+          if (mask < 0.02) discard;
+
+          // Smooth fade on both receiver patch borders and orthographic shadow frustum borders
+          float gridFade =
+            smoothstep(0.0, 0.16, vGridUv.x) * smoothstep(1.0, 0.84, vGridUv.x) *
+            smoothstep(0.0, 0.16, vGridUv.y) * smoothstep(1.0, 0.84, vGridUv.y);
+          float camFade =
+            smoothstep(0.01, 0.08, uvS.x) * smoothstep(0.99, 0.92, uvS.x) *
+            smoothstep(0.01, 0.08, uvS.y) * smoothstep(0.99, 0.92, uvS.y);
+
+          float a = mask * gridFade * camFade * uOpacity;
+          if (a < 0.008) discard;
+          gl_FragColor = vec4(uShadowTint, a);
+        }
+      `,
+    });
+
+    const heroShadowRecvMesh = new THREE.Mesh(heroShadowRecvGeo, heroShadowRecvMat);
+    heroShadowRecvMesh.frustumCulled = false;
+    heroShadowRecvMesh.renderOrder = 3;
+    scene.add(heroShadowRecvMesh);
+    disposables.push(heroShadowRT, heroSilhouetteMat, heroShadowRecvGeo, heroShadowRecvMat);
+
+    const _hsClearColorTmp = new THREE.Color();
+    const _hsWorldUp = new THREE.Vector3(0, 1, 0);
+    const _hsAltUp = new THREE.Vector3(0, 0, 1);
+    const _hsRight = new THREE.Vector3();
+    const _hsUp = new THREE.Vector3();
+    const updateHeroShadowPass = (px: number, py: number, pz: number) => {
+      const ld = dayNight.keyLightDir;
+      const groundAtPlayer = getExactRenderSurfaceHeight(px, pz);
+      const rockAtPlayer = queryRockSupportY(px, pz, py, 0.35);
+      const baseFloorY = rockAtPlayer > -1e4 && rockAtPlayer > groundAtPlayer ? rockAtPlayer : groundAtPlayer;
+      const agl = Math.max(0, py - baseFloorY);
+      const horizonFade = smoothStep01((ld.y - 0.04) / 0.14);
+      const altFade = 1.0 - smoothStep01((agl - 10.0) / 8.0);
+      const seaFade = 1.0 - smoothStep01((DAWN_SEA_LEVEL - 0.15 - baseFloorY) / 0.65);
+
+      const h = currentDayHour;
+      let phaseOpacity = 0.52; // DÍA / MAÑANA
+      if (h >= 18.5 || h < 5.5) phaseOpacity = 0.30; // NOCHE / MADRUGADA
+      else if (h >= 16.5 || h < 8.0) phaseOpacity = 0.42; // AMANECER / ATARDECER
+
+      const finalOpacity = phaseOpacity * horizonFade * altFade * seaFade;
+      if (finalOpacity < 0.015) {
+        heroShadowRecvMesh.visible = false;
+        return;
+      }
+
+      // Position dedicated ortho camera around mannequin torso along lightDir (safe fallback near zenith)
+      const cx = px;
+      const cy = py + 0.92;
+      const cz = pz;
+      const upRef = Math.abs(ld.y) > 0.98 ? _hsAltUp : _hsWorldUp;
+      _hsRight.crossVectors(upRef, ld);
+      if (_hsRight.lengthSq() < 1e-5) _hsRight.set(1, 0, 0);
+      else _hsRight.normalize();
+      _hsUp.crossVectors(ld, _hsRight).normalize();
+      heroShadowCam.up.copy(_hsUp);
+      heroShadowCam.position.set(cx + ld.x * 8.0, cy + ld.y * 8.0, cz + ld.z * 8.0);
+      heroShadowCam.lookAt(cx, cy, cz);
+      heroShadowCam.updateMatrixWorld(true);
+      heroShadowCam.updateProjectionMatrix();
+      _heroShadowVP.multiplyMatrices(heroShadowCam.projectionMatrix, heroShadowCam.matrixWorldInverse);
+
+      // Conform 10x10 receiver patch to ground/rocks shifted slightly opposite lightDir.xz for grazing sun
+      const lowSunStretch = 1.0 - smoothStep01((ld.y - 0.14) / 0.42);
+      const patchSize = 6.5 + lowSunStretch * 1.4;
+      const horizLen = Math.hypot(ld.x, ld.z);
+      const dirX = horizLen > 0.001 ? -ld.x / horizLen : 0;
+      const dirZ = horizLen > 0.001 ? -ld.z / horizLen : 0;
+      const shift = Math.min(2.1, lowSunStretch * 1.85 + agl * 0.25);
+      const patchCx = px + dirX * shift;
+      const patchCz = pz + dirZ * shift;
+      const checkRock = rockAtPlayer > -1e4;
+      for (let i = 0; i < heroRecvVertCount; i++) {
+        const vx = patchCx + heroRecvBaseX[i] * patchSize;
+        const vz = patchCz + heroRecvBaseZ[i] * patchSize;
+        let vy = getExactRenderSurfaceHeight(vx, vz);
+        if (checkRock) {
+          const ry = queryRockSupportY(vx, vz, py, 0.35);
+          if (ry > -1e4 && ry > vy) vy = ry;
+        }
+        heroRecvPosAttr.setXYZ(i, vx, vy + 0.015, vz);
+      }
+      heroRecvPosAttr.needsUpdate = true;
+
+      // Sync phase shadow tint (cool slate day, indigo dusk/dawn, deep navy night)
+      heroShadowRecvMat.uniforms.uShadowTint.value.setRGB(
+        dayNight.shadowTint.r * 0.72,
+        dayNight.shadowTint.g * 0.76,
+        dayNight.shadowTint.b * 0.86,
+      );
+      heroShadowRecvMat.uniforms.uOpacity.value = finalOpacity;
+      heroShadowRecvMesh.visible = true;
+
+      // Render ONLY HERO_SHADOW_LAYER into 512x512 RT with shadowMap.autoUpdate disabled (0 tree shadow cost)
+      const prevTarget = renderer.getRenderTarget();
+      const prevOverride = scene.overrideMaterial;
+      const prevBackground = scene.background;
+      const prevFog = scene.fog;
+      const prevToneMapping = renderer.toneMapping;
+      const prevClearAlpha = renderer.getClearAlpha();
+      const prevShadowAuto = renderer.shadowMap.autoUpdate;
+      const prevAutoClear = renderer.autoClear;
+      const prevInfoReset = renderer.info.autoReset;
+      renderer.getClearColor(_hsClearColorTmp);
+
+      scene.background = null;
+      scene.fog = null;
+      renderer.toneMapping = THREE.NoToneMapping;
+      renderer.shadowMap.autoUpdate = false;
+      renderer.info.autoReset = false;
+      renderer.setRenderTarget(heroShadowRT);
+      renderer.autoClear = false;
+      renderer.setClearColor(0x000000, 0.0);
+      renderer.clear(true, true, false);
+      scene.overrideMaterial = heroSilhouetteMat;
+      renderer.render(scene, heroShadowCam);
+
+      scene.overrideMaterial = prevOverride;
+      scene.background = prevBackground;
+      scene.fog = prevFog;
+      renderer.toneMapping = prevToneMapping;
+      renderer.setClearColor(_hsClearColorTmp, prevClearAlpha);
+      renderer.setRenderTarget(prevTarget);
+      renderer.autoClear = prevAutoClear;
+      renderer.shadowMap.autoUpdate = prevShadowAuto;
+      renderer.info.autoReset = prevInfoReset;
+    };
 
     // Zero-GC reusable pool of 8 supersonic anime Mach cone sonic wave sets (world-anchored)
     // Shared open curved bell LatheGeometry (no caps): y=0 (boot tip) -> y=-1.85 (flared trailing bell)
@@ -11597,6 +13237,733 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     // 11) ORIGINAL kinematics state machine, pose buffers & audio
     const profile = loadPlayerProfile();
     const audio = new PrototypeAudio();
+    const dawnAudio = new DawnAudioSystem();
+    const _audioInput: DawnAudioFrameInput = {
+      windStrength: 0.25,
+      gustIntensity: 0,
+      coastDist: 100,
+      altitude: 0,
+      nightFactor: 0,
+      isFlying: false,
+      flySpeed3D: 0,
+      isSliding: false,
+      slideSpeedNorm: 0,
+      slideSurface: 'grass',
+      paused: false,
+    };
+    const _surfNormTmp = new THREE.Vector3();
+    const detectSurfaceType = (x: number, z: number, footY: number): DawnSurfaceType => {
+      const terrY = getExactRenderSurfaceHeight(x, z);
+      const rockY = queryRockSupportY(x, z, footY, 0.25);
+      if (rockY >= terrY - 0.12 && rockY > -1e4) return 'rock';
+      getDawnTerrainSmoothNormal(x, z, _surfNormTmp);
+      if (_surfNormTmp.y < 0.80) return 'rock';
+      const mask = getDawnTerrainMask(x, z);
+      if (mask.path > 0.42 || mask.goa > 0.42 || mask.gray > 0.42) return 'dirt';
+      if (footY < 3.4 || (mask.coastSdf > -26.0 && footY < 5.0)) return 'sand';
+      return 'grass';
+    };
+
+    // Irregular wind gust state machine (0 GC, PRNG driven — no periodic sin(t/60))
+    let windRngState = 0x2f7b1d45;
+    const nextWindRand = () => {
+      let x = windRngState;
+      x ^= x << 13;
+      x ^= x >>> 17;
+      x ^= x << 5;
+      windRngState = x >>> 0;
+      return (windRngState & 0x0fffffff) / 0x10000000;
+    };
+    let windStage: 'calm' | 'attack' | 'sustain' | 'decay' = 'calm';
+    let windStageTimer = 0;
+    let windStageDur = 1.2 + nextWindRand() * 3.6; // short lively breathers (1.2..4.8 s)
+    let windBaseLevel = 0.42 + nextWindRand() * 0.16; // continuous living breeze (0.42..0.58)
+    let windStartLevel = windBaseLevel;
+    let windPeakLevel = 0.80;
+    let windDoublePulse = false;
+    let windStrength = windBaseLevel;
+    let windGustIntensity = 0;
+    const updateWindGusts = (dt: number) => {
+      windStageTimer += dt;
+      if (windStage === 'calm') {
+        windStrength = clamp(windBaseLevel + Math.sin(simTime * 0.65) * 0.04, 0.38, 0.64);
+        windGustIntensity = 0;
+        if (windStageTimer >= windStageDur) {
+          windStage = 'attack';
+          windStageTimer = 0;
+          windStageDur = 0.9 + nextWindRand() * 1.3; // 0.9..2.2 s
+          windStartLevel = windStrength;
+          windPeakLevel = 0.68 + nextWindRand() * 0.32; // 0.68..1.00
+          windDoublePulse = nextWindRand() < 0.38;
+        }
+      } else if (windStage === 'attack') {
+        const u = clamp(windStageTimer / windStageDur, 0, 1);
+        const s = u * u * (3 - 2 * u);
+        windStrength = windStartLevel + (windPeakLevel - windStartLevel) * s;
+        windGustIntensity = clamp((windStrength - windBaseLevel) / Math.max(0.15, 1.0 - windBaseLevel), 0, 1);
+        if (u >= 1) {
+          windStage = 'sustain';
+          windStageTimer = 0;
+          windStageDur = 2.2 + nextWindRand() * 3.3; // 2.2..5.5 s
+        }
+      } else if (windStage === 'sustain') {
+        const u = clamp(windStageTimer / windStageDur, 0, 1);
+        const ripple = Math.sin(u * Math.PI * (windDoublePulse && windStageDur > 3.2 ? 4.0 : 2.0)) * 0.08;
+        windStrength = clamp(windPeakLevel + ripple, windBaseLevel, 1.0);
+        windGustIntensity = clamp((windStrength - windBaseLevel) / Math.max(0.15, 1.0 - windBaseLevel), 0, 1);
+        if (u >= 1) {
+          windStage = 'decay';
+          windStageTimer = 0;
+          windStageDur = 1.4 + nextWindRand() * 1.8; // 1.4..3.2 s
+          windStartLevel = windStrength;
+          windBaseLevel = 0.42 + nextWindRand() * 0.16; // next lively base 0.42..0.58
+        }
+      } else {
+        const u = clamp(windStageTimer / windStageDur, 0, 1);
+        const s = u * u * (3 - 2 * u);
+        windStrength = windStartLevel + (windBaseLevel - windStartLevel) * s;
+        windGustIntensity = clamp((windStrength - windBaseLevel) / Math.max(0.15, 1.0 - windBaseLevel), 0, 1);
+        if (u >= 1) {
+          windStage = 'calm';
+          windStageTimer = 0;
+          windStageDur = 1.2 + nextWindRand() * 3.6; // 1.2..4.8 s brief breather
+        }
+      }
+    };
+
+    // Night & dawn fireflies (1 draw call, visible = false during MAÑANA/DÍA for 0 GPU cost)
+    const FIREFLY_COUNT = isMobile ? 168 : 312;
+    const FIREFLY_WRAP_SPAN = 62.0;
+    const FIREFLY_HALF_SPAN = FIREFLY_WRAP_SPAN * 0.5;
+    const ffPos = new Float32Array(FIREFLY_COUNT * 3);
+    const ffSeed = new Float32Array(FIREFLY_COUNT * 4); // x: phase, y: blinkFreq, z: size, w: vis(0/1)
+    const ffNormTmp = new THREE.Vector3();
+    const fireflyPosAttr = new THREE.BufferAttribute(ffPos, 3);
+    const fireflySeedAttr = new THREE.BufferAttribute(ffSeed, 4);
+    const ffInitPos = (i: number, cx: number, cz: number, randomBoth: boolean) => {
+      const rx = randomBoth
+        ? (nextWindRand() - 0.5) * FIREFLY_WRAP_SPAN
+        : ((ffPos[i * 3] - cx + FIREFLY_HALF_SPAN) % FIREFLY_WRAP_SPAN + FIREFLY_WRAP_SPAN) % FIREFLY_WRAP_SPAN - FIREFLY_HALF_SPAN;
+      const rz = randomBoth
+        ? (nextWindRand() - 0.5) * FIREFLY_WRAP_SPAN
+        : ((ffPos[i * 3 + 2] - cz + FIREFLY_HALF_SPAN) % FIREFLY_WRAP_SPAN + FIREFLY_WRAP_SPAN) % FIREFLY_HALF_SPAN - FIREFLY_HALF_SPAN;
+      const wx = cx + rx;
+      const wz = cz + rz;
+      const gy = getExactRenderSurfaceHeight(wx, wz);
+      let vis = 0.0;
+      if (isInsideDawnIsland(wx, wz) && gy >= 1.2) {
+        getDawnTerrainSmoothNormal(wx, wz, ffNormTmp);
+        if (ffNormTmp.y >= 0.72) vis = 1.0;
+      }
+      ffPos[i * 3] = wx;
+      ffPos[i * 3 + 1] = gy + 0.45 + nextWindRand() * 2.75; // 0.45..3.2 u above surface
+      ffPos[i * 3 + 2] = wz;
+      ffSeed[i * 4 + 3] = vis;
+    };
+    for (let i = 0; i < FIREFLY_COUNT; i++) {
+      ffSeed[i * 4] = nextWindRand() * Math.PI * 2;
+      ffSeed[i * 4 + 1] = 0.9 + nextWindRand() * 1.45;
+      ffSeed[i * 4 + 2] = (isMobile ? 10.0 : 12.0) + nextWindRand() * 10.0;
+      ffInitPos(i, DAWN_SPAWN_X, DAWN_SPAWN_Z, true);
+    }
+    const fireflyGeo = new THREE.BufferGeometry();
+    fireflyGeo.setAttribute('position', fireflyPosAttr);
+    fireflyGeo.setAttribute('aSeed', fireflySeedAttr);
+    const fireflyMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uAlpha: { value: 0 },
+        uWindStrength: { value: 1.0 },
+        uPixelRatio: { value: Math.min(2, currentDpr) },
+      },
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      vertexShader: /* glsl */ `
+        uniform float uTime;
+        uniform float uWindStrength;
+        uniform float uPixelRatio;
+        attribute vec4 aSeed;
+        varying float vGlow;
+        varying float vTint;
+        void main() {
+          float ph = aSeed.x;
+          float fr = aSeed.y;
+          float vis = aSeed.w;
+          vec3 p = position;
+          // Gentle Lissajous drift + subtle wind push during gusts
+          p.x += sin(uTime * 0.52 + ph) * 0.85 + sin(uTime * 0.19 + ph * 0.7) * 0.45 * uWindStrength;
+          p.y += sin(uTime * 0.73 + ph * 1.3) * 0.34;
+          p.z += cos(uTime * 0.47 + ph * 0.9) * 0.85 + cos(uTime * 0.21 + ph * 0.5) * 0.30 * uWindStrength;
+          // Organic blink with brief dark pause between pulses
+          float pulse = max(0.0, sin(uTime * fr + ph) * 0.5 + 0.5);
+          vGlow = vis * pulse * pulse * pulse;
+          vTint = fract(ph * 0.3183099);
+          vec4 mvPos = modelViewMatrix * vec4(p, 1.0);
+          float dist = max(2.5, -mvPos.z);
+          gl_PointSize = clamp((aSeed.z * uPixelRatio * 18.0) / dist, 1.5, 22.0) * (vis > 0.5 ? 1.0 : 0.0);
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uAlpha;
+        varying float vGlow;
+        varying float vTint;
+        void main() {
+          float d = length(gl_PointCoord - 0.5) * 2.0;
+          if (d >= 1.0) discard;
+          float core = exp(-d * d * 5.2);
+          float halo = (1.0 - d) * (1.0 - d) * 0.45;
+          // Warm lime-gold (#DCFF66 -> #FFE66D)
+          vec3 col = mix(vec3(0.86, 1.0, 0.40), vec3(1.0, 0.90, 0.43), vTint);
+          float a = (core + halo) * vGlow * uAlpha;
+          if (a < 0.004) discard;
+          gl_FragColor = vec4(col * a, a);
+        }
+      `,
+    });
+    const fireflyPoints = new THREE.Points(fireflyGeo, fireflyMat);
+    fireflyPoints.frustumCulled = false;
+    fireflyPoints.renderOrder = 4;
+    fireflyPoints.visible = false;
+    scene.add(fireflyPoints);
+    disposables.push(fireflyGeo, fireflyMat);
+
+    // Continuous firefly/night-ambience curve:
+    // fade-in 17:30->18:30, full 18:30->05:30 (NOCHE+MADRUGADA), stays bright in early AMANECER (05:30->06:15), fades out -> 0 at 07:00
+    const computeFireflyAlpha = (hour24: number): number => {
+      if (hour24 >= 18.5 || hour24 < 5.5) return 1.0;
+      if (hour24 >= 17.5) return smoothStep01((hour24 - 17.5) / 1.0);
+      if (hour24 >= 5.5 && hour24 < 6.25) return 1.0 - 0.15 * smoothStep01((hour24 - 5.5) / 0.75);
+      if (hour24 >= 6.25 && hour24 < 7.0) return 0.85 * (1.0 - smoothStep01((hour24 - 6.25) / 0.75));
+      return 0.0;
+    };
+    const updateFireflyWrap = (px: number, pz: number) => {
+      let dirty = false;
+      for (let i = 0; i < FIREFLY_COUNT; i++) {
+        const ix = i * 3;
+        if (Math.abs(ffPos[ix] - px) > FIREFLY_HALF_SPAN || Math.abs(ffPos[ix + 2] - pz) > FIREFLY_HALF_SPAN) {
+          ffInitPos(i, px, pz, false);
+          dirty = true;
+        }
+      }
+      if (dirty) {
+        fireflyPosAttr.needsUpdate = true;
+        fireflySeedAttr.needsUpdate = true;
+      }
+    };
+
+    // =========================================================================
+    // Anime Wind Streak Ribbons (1 draw call, S-curve + spiral curl) & Leaf Motes (1 draw call)
+    // Strictly synced to windStrength, windGustIntensity, WIND_DIR_XZ (0.865, 0.502), and dayNightCycle.ts
+    // =========================================================================
+    const WIND_DIR_X = 0.865;
+    const WIND_DIR_Z = 0.502;
+    const RIBBON_SLOTS = isMobile ? 32 : 48;
+    const RIBBON_SEGS = 14; // 28 tris/ribbon -> 896 tris mobile / 1,344 tris PC
+
+    const buildWindRibbonGeo = (): THREE.BufferGeometry => {
+      const cols = RIBBON_SEGS + 1;
+      const verts = new Float32Array(cols * 2 * 3);
+      const uvs = new Float32Array(cols * 2 * 2);
+      const idx = new Uint16Array(RIBBON_SEGS * 6);
+      for (let i = 0; i <= RIBBON_SEGS; i++) {
+        const u = i / RIBBON_SEGS;
+        const v0 = i * 2;
+        const v1 = v0 + 1;
+        verts[v0 * 3] = u;
+        verts[v0 * 3 + 1] = -0.5;
+        verts[v0 * 3 + 2] = 0;
+        verts[v1 * 3] = u;
+        verts[v1 * 3 + 1] = 0.5;
+        verts[v1 * 3 + 2] = 0;
+        uvs[v0 * 2] = u;
+        uvs[v0 * 2 + 1] = 0;
+        uvs[v1 * 2] = u;
+        uvs[v1 * 2 + 1] = 1;
+        if (i < RIBBON_SEGS) {
+          const b = i * 6;
+          idx[b] = v0;
+          idx[b + 1] = v1;
+          idx[b + 2] = v0 + 2;
+          idx[b + 3] = v1;
+          idx[b + 4] = v1 + 2;
+          idx[b + 5] = v0 + 2;
+        }
+      }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(verts, 3));
+      g.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+      g.setIndex(new THREE.BufferAttribute(idx, 1));
+      return g;
+    };
+
+    const windRibbonGeo = buildWindRibbonGeo();
+    const ribP0 = new Float32Array(RIBBON_SLOTS * 4); // originX, originY, originZ, progress (0..1; <0 inactive)
+    const ribP1 = new Float32Array(RIBBON_SLOTS * 4); // length, width, style (0=S, 1=curl), ampScale
+    const ribP2 = new Float32Array(RIBBON_SLOTS * 4); // pitchRad, alphaPeak, phase, rollBias
+    const ribSpeed = new Float32Array(RIBBON_SLOTS);
+    const ribLife = new Float32Array(RIBBON_SLOTS);
+    const ribAge = new Float32Array(RIBBON_SLOTS);
+    const ribActive = new Uint8Array(RIBBON_SLOTS);
+
+    const ribP0Attr = new THREE.InstancedBufferAttribute(ribP0, 4);
+    const ribP1Attr = new THREE.InstancedBufferAttribute(ribP1, 4);
+    const ribP2Attr = new THREE.InstancedBufferAttribute(ribP2, 4);
+    ribP0Attr.setUsage(THREE.DynamicDrawUsage);
+    ribP1Attr.setUsage(THREE.DynamicDrawUsage);
+    ribP2Attr.setUsage(THREE.DynamicDrawUsage);
+    windRibbonGeo.setAttribute('aRibP0', ribP0Attr);
+    windRibbonGeo.setAttribute('aRibP1', ribP1Attr);
+    windRibbonGeo.setAttribute('aRibP2', ribP2Attr);
+
+    const windRibbonMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uWindDirXZ: { value: new THREE.Vector2(WIND_DIR_X, WIND_DIR_Z) },
+        uTintColor: { value: new THREE.Color(0xeff9ff) },
+        uCycleFogCol: cycleUniforms.uCycleFogCol,
+        uOpacityScale: { value: 0.45 },
+      },
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      vertexShader: /* glsl */ `
+        uniform vec2 uWindDirXZ;
+        attribute vec4 aRibP0;
+        attribute vec4 aRibP1;
+        attribute vec4 aRibP2;
+        varying vec2 vUv;
+        varying float vProgress;
+        varying float vAlpha;
+        varying float vDist;
+
+        vec3 evalSpine(float u, float len, float style, float amp, float pitch, float phase) {
+          float cosP = cos(pitch);
+          float sinP = sin(pitch);
+          vec3 fwd = vec3(uWindDirXZ.x * cosP, sinP, uWindDirXZ.y * cosP);
+          vec3 side = vec3(-uWindDirXZ.y, 0.0, uWindDirXZ.x);
+          vec3 upV = vec3(-uWindDirXZ.x * sinP, cosP, -uWindDirXZ.y * sinP);
+
+          if (style < 0.5) {
+            // Variant 1 (~70%): smooth flowing anime S-curve streak
+            float s = sin(u * 6.2831853 + phase) * 0.45 * amp;
+            float arch = sin(u * 3.14159265) * 0.28 * amp;
+            return fwd * (u * len) + side * s + upV * arch;
+          }
+          // Variant 2 (~30%): flowing tail ending in a compact Wind Waker / Genshin spiral curl
+          if (u < 0.62) {
+            float t = u / 0.62;
+            float s = sin(t * 3.14159265 + phase * 0.4) * 0.26 * amp;
+            float arch = sin(t * 3.14159265) * 0.16 * amp;
+            return fwd * (u * len) + side * s + upV * arch;
+          }
+          float lt = (u - 0.62) / 0.38;
+          float baseX = 0.62 * len;
+          float baseS = sin(3.14159265 + phase * 0.4) * 0.26 * amp;
+          float ang = lt * 6.2831853;
+          float rad = (0.42 - lt * 0.18) * amp;
+          float cx = baseX + sin(ang) * rad * 1.15;
+          float cy = (1.0 - cos(ang)) * rad * 0.85;
+          float cs = baseS + sin(lt * 3.14159265) * 0.16 * amp;
+          return fwd * cx + side * cs + upV * cy;
+        }
+
+        void main() {
+          vUv = uv;
+          float progress = aRibP0.w;
+          vProgress = progress;
+          vAlpha = aRibP2.y;
+          if (progress < 0.0 || progress > 1.0) {
+            vDist = 999.0;
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+          }
+
+          float u = uv.x;
+          float sideSign = position.y; // -0.5..+0.5
+          float len = aRibP1.x;
+          float width = aRibP1.y;
+          float style = aRibP1.z;
+          float amp = aRibP1.w;
+          float pitch = aRibP2.x;
+          float phase = aRibP2.z;
+
+          vec3 p = evalSpine(u, len, style, amp, pitch, phase);
+          vec3 pNext = evalSpine(min(1.0, u + 0.04), len, style, amp, pitch, phase);
+          vec3 tang = normalize(pNext - p + vec3(0.0001, 0.0, 0.0));
+          vec3 worldCenter = aRibP0.xyz + p;
+
+          // Subtle camera-facing ribbon twist so streaks stay visible from every viewing angle
+          vec3 toCam = normalize(cameraPosition - worldCenter);
+          vec3 perp = cross(tang, toCam);
+          float pLen = length(perp);
+          perp = pLen > 0.01 ? (perp / pLen) : vec3(0.0, 1.0, 0.0);
+
+          // Tapered ribbon ends (width 0 -> central body -> 0)
+          float taper = pow(max(0.0, sin(u * 3.14159265)), 0.72);
+          vec3 worldPos = worldCenter + perp * (sideSign * width * taper);
+
+          vDist = length(cameraPosition - worldPos);
+          gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform vec3 uTintColor;
+        uniform vec3 uCycleFogCol;
+        uniform float uOpacityScale;
+        varying vec2 vUv;
+        varying float vProgress;
+        varying float vAlpha;
+        varying float vDist;
+
+        void main() {
+          if (vProgress < 0.0 || vProgress > 1.0) discard;
+          // Draw-on / wipe-off pulse traveling along the ribbon from head to tail
+          float head = vProgress * 1.46;
+          float tail = head - 0.54;
+          float stroke = smoothstep(tail, tail + 0.22, vUv.x) * (1.0 - smoothstep(head - 0.14, head, vUv.x));
+          float lifeEnv = smoothstep(0.0, 0.12, vProgress) * (1.0 - smoothstep(0.82, 1.0, vProgress));
+          float across = pow(max(0.0, sin(clamp(vUv.y, 0.0, 1.0) * 3.14159265)), 1.35);
+          float core = 0.72 + 0.28 * smoothstep(0.25, 0.5, 0.5 - abs(vUv.y - 0.5));
+          float nearFade = smoothstep(1.2, 3.8, vDist);
+          float farFade = 1.0 - smoothstep(42.0, 62.0, vDist);
+
+          float a = stroke * lifeEnv * across * core * vAlpha * uOpacityScale * nearFade * farFade;
+          if (a < 0.008) discard;
+          vec3 col = mix(uTintColor, uCycleFogCol, 0.10);
+          gl_FragColor = vec4(col, a);
+        }
+      `,
+    });
+
+    const windRibbonMesh = new THREE.InstancedMesh(windRibbonGeo, windRibbonMat, RIBBON_SLOTS);
+    windRibbonMesh.frustumCulled = false;
+    windRibbonMesh.renderOrder = 5;
+    windRibbonMesh.castShadow = false;
+    windRibbonMesh.receiveShadow = false;
+    scene.add(windRibbonMesh);
+    disposables.push(windRibbonGeo, windRibbonMat);
+
+    // Lightweight wind-blown leaf motes (1 InstancedMesh, 2 tris/leaf, Dawn palette: fresh green, lime, amber-gold — NO sakura)
+    const LEAF_SLOTS = isMobile ? 28 : 48;
+    const leafGeo = new THREE.BufferGeometry();
+    leafGeo.setAttribute(
+      'position',
+      new THREE.BufferAttribute(
+        new Float32Array([
+          0.0, 0.0, -0.075,
+          0.048, 0.008, 0.0,
+          0.0, 0.0, 0.075,
+          -0.048, -0.008, 0.0,
+        ]),
+        3,
+      ),
+    );
+    leafGeo.setAttribute(
+      'uv',
+      new THREE.BufferAttribute(new Float32Array([0.5, 0, 1, 0.5, 0.5, 1, 0, 0.5]), 2),
+    );
+    leafGeo.setIndex([0, 1, 2, 0, 2, 3]);
+    leafGeo.computeVertexNormals();
+
+    const leafPos = new Float32Array(LEAF_SLOTS * 3);
+    const leafVel = new Float32Array(LEAF_SLOTS * 3);
+    const leafData = new Float32Array(LEAF_SLOTS * 4); // alpha, phase, scale, rollSpeed
+    const leafLife = new Float32Array(LEAF_SLOTS);
+    const leafAge = new Float32Array(LEAF_SLOTS);
+    const leafActive = new Uint8Array(LEAF_SLOTS);
+    const leafPosAttr = new THREE.InstancedBufferAttribute(leafPos, 3);
+    const leafDataAttr = new THREE.InstancedBufferAttribute(leafData, 4);
+    leafPosAttr.setUsage(THREE.DynamicDrawUsage);
+    leafDataAttr.setUsage(THREE.DynamicDrawUsage);
+    leafGeo.setAttribute('aLeafPos', leafPosAttr);
+    leafGeo.setAttribute('aLeafData', leafDataAttr);
+
+    const windLeafMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uTintScale: { value: 1.0 },
+        uCycleFogCol: cycleUniforms.uCycleFogCol,
+      },
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      vertexShader: /* glsl */ `
+        uniform float uTime;
+        attribute vec3 aLeafPos;
+        attribute vec4 aLeafData; // alpha, phase, scale, rollSpeed
+        varying float vAlpha;
+        varying vec3 vColor;
+        varying float vDist;
+        void main() {
+          float al = aLeafData.x;
+          if (al < 0.004) {
+            vAlpha = 0.0;
+            vDist = 999.0;
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+          }
+          float ph = aLeafData.y;
+          float sc = aLeafData.z;
+          float rs = aLeafData.w;
+          float a1 = uTime * rs + ph;
+          float a2 = uTime * (rs * 0.71) + ph * 1.3;
+          float c1 = cos(a1), s1 = sin(a1);
+          float c2 = cos(a2), s2 = sin(a2);
+
+          vec3 lp = position * sc;
+          // Roll & pitch tumble
+          vec3 r1 = vec3(lp.x * c1 - lp.y * s1, lp.x * s1 + lp.y * c1, lp.z);
+          vec3 r2 = vec3(r1.x, r1.y * c2 - r1.z * s2, r1.y * s2 + r1.z * c2);
+          vec3 wp = aLeafPos + r2;
+          wp.y += sin(uTime * 2.1 + ph) * 0.14;
+
+          vAlpha = al;
+          #ifdef USE_INSTANCING_COLOR
+            vColor = instanceColor;
+          #else
+            vColor = vec3(0.45, 0.78, 0.30);
+          #endif
+          vDist = length(cameraPosition - wp);
+          gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uTintScale;
+        uniform vec3 uCycleFogCol;
+        varying float vAlpha;
+        varying vec3 vColor;
+        varying float vDist;
+        void main() {
+          float nearFade = smoothstep(1.8, 4.5, vDist);
+          float farFade = 1.0 - smoothstep(38.0, 56.0, vDist);
+          float a = vAlpha * nearFade * farFade;
+          if (a < 0.01) discard;
+          vec3 col = mix(vColor * uTintScale, uCycleFogCol, 0.16);
+          gl_FragColor = vec4(col, a);
+        }
+      `,
+    });
+
+    const windLeafMesh = new THREE.InstancedMesh(leafGeo, windLeafMat, LEAF_SLOTS);
+    windLeafMesh.frustumCulled = false;
+    windLeafMesh.renderOrder = 5;
+    windLeafMesh.castShadow = false;
+    windLeafMesh.receiveShadow = false;
+    const _leafPalette = [
+      new THREE.Color(0x58b844), // fresh green
+      new THREE.Color(0x8ce04b), // lime green
+      new THREE.Color(0xe8b94a), // warm amber-gold
+    ];
+    for (let i = 0; i < LEAF_SLOTS; i++) {
+      windLeafMesh.setMatrixAt(i, _dummyMat.identity());
+      const pick = nextWindRand();
+      windLeafMesh.setColorAt(i, _leafPalette[pick < 0.45 ? 0 : pick < 0.80 ? 1 : 2]);
+      leafData[i * 4] = 0;
+    }
+    if (windLeafMesh.instanceColor) windLeafMesh.instanceColor.needsUpdate = true;
+    scene.add(windLeafMesh);
+    disposables.push(leafGeo, windLeafMat);
+
+    // Initialize all ribbon slots inactive
+    for (let i = 0; i < RIBBON_SLOTS; i++) {
+      windRibbonMesh.setMatrixAt(i, _dummyMat.identity());
+      ribP0[i * 4 + 3] = -1;
+    }
+    let windRibSpawnTimer = 0.25;
+    let windLeafSpawnTimer = 0.20;
+    const _wrDayCol = new THREE.Color(0xeff9ff);
+    const _wrGoldCol = new THREE.Color(0xfff0d2);
+    const _wrNightCol = new THREE.Color(0xbcdfff);
+    const _wrTintTmp = new THREE.Color();
+
+    const spawnWindRibbon = (idx: number, px: number, py: number, pz: number, isFly: boolean, gInt: number, lookX: number, lookZ: number) => {
+      const sideX = -WIND_DIR_Z;
+      const sideZ = WIND_DIR_X;
+      // Bias spawn area closer (16..30 u) & gently ahead of camera gaze so gusts regularly sweep across view
+      const leadX = px + lookX * 7.5;
+      const leadZ = pz + lookZ * 7.5;
+      const spreadR = 16 + nextWindRand() * 14;
+      const backDist = 6 + nextWindRand() * 8;
+      const lateral = (nextWindRand() - 0.5) * spreadR * 1.45;
+      const along = (nextWindRand() - 0.5) * spreadR * 0.72 - backDist;
+      const sx = leadX + WIND_DIR_X * along + sideX * lateral;
+      const sz = leadZ + WIND_DIR_Z * along + sideZ * lateral;
+      const highAlt = isFly || (py - getExactRenderSurfaceHeight(px, pz) > 10.0);
+      const isLow = !highAlt && nextWindRand() < 0.60; // ~60% skimming ankles/waist, ~40% mid/high
+      const groundH = highAlt ? py : getExactRenderSurfaceHeight(sx, sz);
+      const sy = highAlt
+        ? py + (nextWindRand() - 0.5) * 18.0
+        : isLow
+          ? groundH + 0.28 + nextWindRand() * 1.57 // 0.28..1.85 u above grass
+          : groundH + 1.9 + nextWindRand() * 4.9;  // 1.9..6.8 u mid/high
+
+      let pitch = (nextWindRand() - 0.5) * 0.24; // ±7 deg gentle default for high streaks
+      if (isLow) {
+        // Align ground-skimming streaks to actual terrain slope along wind direction (no clipping / floating)
+        const hBack = getExactRenderSurfaceHeight(sx - WIND_DIR_X * 3.5, sz - WIND_DIR_Z * 3.5);
+        const hFwd = getExactRenderSurfaceHeight(sx + WIND_DIR_X * 3.5, sz + WIND_DIR_Z * 3.5);
+        pitch = clamp(Math.atan2(hFwd - hBack, 7.0), -0.45, 0.45);
+      }
+
+      const isCurl = nextWindRand() < 0.30;
+      const len = isCurl
+        ? 4.6 + nextWindRand() * 3.2 + gInt * 1.4
+        : 6.0 + nextWindRand() * 4.4 + gInt * 1.8;
+      const width = (isCurl ? 0.052 : 0.060) + nextWindRand() * 0.034 + gInt * 0.014; // 0.052..0.108 u tapered to 0
+      const speed = 8.0 + windStrength * 11.5 + gInt * 9.5 + nextWindRand() * 3.5;
+
+      const i4 = idx * 4;
+      ribP0[i4] = sx;
+      ribP0[i4 + 1] = sy;
+      ribP0[i4 + 2] = sz;
+      ribP0[i4 + 3] = 0;
+      ribP1[i4] = len;
+      ribP1[i4 + 1] = width;
+      ribP1[i4 + 2] = isCurl ? 1.0 : 0.0;
+      ribP1[i4 + 3] = isLow ? 0.65 + nextWindRand() * 0.35 : 0.8 + nextWindRand() * 0.55;
+      ribP2[i4] = pitch;
+      ribP2[i4 + 1] = 0.62 + gInt * 0.38;
+      ribP2[i4 + 2] = nextWindRand() * Math.PI * 2;
+      ribP2[i4 + 3] = (nextWindRand() - 0.5) * 0.4;
+      ribSpeed[idx] = speed;
+      ribLife[idx] = 0.82 + nextWindRand() * 0.68 + (1 - gInt) * 0.42;
+      ribAge[idx] = 0;
+      ribActive[idx] = 1;
+    };
+
+    const spawnWindLeaf = (idx: number, px: number, py: number, pz: number, isFly: boolean, gInt: number, lookX: number, lookZ: number) => {
+      const sideX = -WIND_DIR_Z;
+      const sideZ = WIND_DIR_X;
+      const leadX = px + lookX * 7.0;
+      const leadZ = pz + lookZ * 7.0;
+      const lateral = (nextWindRand() - 0.5) * 28.0;
+      const along = -9.0 + (nextWindRand() - 0.5) * 16.0;
+      const sx = leadX + WIND_DIR_X * along + sideX * lateral;
+      const sz = leadZ + WIND_DIR_Z * along + sideZ * lateral;
+      const highAlt = isFly || (py - getExactRenderSurfaceHeight(px, pz) > 10.0);
+      const isLow = !highAlt && nextWindRand() < 0.65; // ~65% skimming near grass streaks
+      const sy = highAlt
+        ? py + (nextWindRand() - 0.5) * 14.0
+        : isLow
+          ? getExactRenderSurfaceHeight(sx, sz) + 0.35 + nextWindRand() * 1.85
+          : getExactRenderSurfaceHeight(sx, sz) + 2.2 + nextWindRand() * 4.0;
+      const spd = 4.6 + windStrength * 7.8 + gInt * 8.2 + nextWindRand() * 2.5;
+      const i3 = idx * 3;
+      leafPos[i3] = sx;
+      leafPos[i3 + 1] = sy;
+      leafPos[i3 + 2] = sz;
+      leafVel[i3] = WIND_DIR_X * spd;
+      leafVel[i3 + 1] = isLow ? -0.10 + nextWindRand() * 0.25 : -0.35 + nextWindRand() * 0.50;
+      leafVel[i3 + 2] = WIND_DIR_Z * spd;
+      const i4 = idx * 4;
+      leafData[i4] = 0.01;
+      leafData[i4 + 1] = nextWindRand() * Math.PI * 2;
+      leafData[i4 + 2] = 0.90 + nextWindRand() * 0.65;
+      leafData[i4 + 3] = 2.6 + nextWindRand() * 3.2;
+      leafLife[idx] = 2.4 + nextWindRand() * 2.0;
+      leafAge[idx] = 0;
+      leafActive[idx] = 1;
+    };
+
+    const updateWindVisuals = (dt: number, px: number, py: number, pz: number, isFly: boolean, lookX: number, lookZ: number) => {
+      // Phase-matched color & boosted readability (capped below bloom blow-out)
+      const h = currentDayHour;
+      let opBase = 0.56;
+      let leafLight = 1.0;
+      if (h >= 18.5 || h < 5.5) {
+        _wrTintTmp.copy(_wrNightCol);
+        opBase = 0.40;
+        leafLight = 0.46;
+      } else if (h >= 16.5) {
+        const t = smoothStep01((h - 16.5) / 2.0);
+        _wrTintTmp.copy(_wrGoldCol).lerp(_wrNightCol, t);
+        opBase = 0.56 - t * 0.16;
+        leafLight = 0.94 - t * 0.48;
+      } else if (h < 8.0) {
+        const t = smoothStep01((h - 5.5) / 2.5);
+        _wrTintTmp.copy(_wrGoldCol).lerp(_wrDayCol, t);
+        opBase = 0.54 + t * 0.08;
+        leafLight = 0.90 + t * 0.10;
+      } else {
+        _wrTintTmp.copy(_wrDayCol);
+        opBase = 0.62;
+        leafLight = 1.0;
+      }
+      windRibbonMat.uniforms.uTintColor.value.copy(_wrTintTmp);
+      windRibbonMat.uniforms.uOpacityScale.value = opBase * (0.76 + windGustIntensity * 0.36);
+      windLeafMat.uniforms.uTime.value = simTime;
+      windLeafMat.uniforms.uTintScale.value = leafLight;
+
+      // Active target count stays lively in normal breeze and surges in gusts
+      let activeRib = 0;
+      for (let i = 0; i < RIBBON_SLOTS; i++) {
+        if (!ribActive[i]) continue;
+        ribAge[i] += dt;
+        const prog = ribAge[i] / ribLife[i];
+        if (prog >= 1.0) {
+          ribActive[i] = 0;
+          ribP0[i * 4 + 3] = -1;
+          continue;
+        }
+        const moveD = ribSpeed[i] * dt * 0.55;
+        ribP0[i * 4] += WIND_DIR_X * moveD;
+        ribP0[i * 4 + 2] += WIND_DIR_Z * moveD;
+        ribP0[i * 4 + 3] = prog;
+        activeRib++;
+      }
+      const targetRib = Math.round(
+        (isMobile ? 12 : 18) + (windStrength - 0.42) * (isMobile ? 8 : 12) + windGustIntensity * (isMobile ? 12 : 18),
+      );
+      windRibSpawnTimer -= dt;
+      if (windRibSpawnTimer <= 0 && activeRib < Math.min(RIBBON_SLOTS, Math.max(isMobile ? 10 : 16, targetRib))) {
+        for (let i = 0; i < RIBBON_SLOTS; i++) {
+          if (!ribActive[i]) {
+            spawnWindRibbon(i, px, py, pz, isFly, windGustIntensity, lookX, lookZ);
+            break;
+          }
+        }
+        windRibSpawnTimer = 0.04 + (1 - windGustIntensity) * 0.09 + nextWindRand() * 0.04;
+      }
+      ribP0Attr.needsUpdate = true;
+      ribP1Attr.needsUpdate = true;
+      ribP2Attr.needsUpdate = true;
+
+      let activeLeaf = 0;
+      for (let i = 0; i < LEAF_SLOTS; i++) {
+        if (!leafActive[i]) continue;
+        leafAge[i] += dt;
+        const p = leafAge[i] / leafLife[i];
+        if (p >= 1.0) {
+          leafActive[i] = 0;
+          leafData[i * 4] = 0;
+          continue;
+        }
+        const i3 = i * 3;
+        leafPos[i3] += leafVel[i3] * dt;
+        leafPos[i3 + 1] += leafVel[i3 + 1] * dt;
+        leafPos[i3 + 2] += leafVel[i3 + 2] * dt;
+        const env = p < 0.15 ? p / 0.15 : p > 0.80 ? (1.0 - p) / 0.20 : 1.0;
+        leafData[i * 4] = env * (0.64 + windGustIntensity * 0.30);
+        activeLeaf++;
+      }
+      const targetLeaf = Math.round(
+        (isMobile ? 10 : 16) + windGustIntensity * (isMobile ? 16 : 28),
+      );
+      windLeafSpawnTimer -= dt;
+      if (windLeafSpawnTimer <= 0 && activeLeaf < Math.min(LEAF_SLOTS, targetLeaf)) {
+        for (let i = 0; i < LEAF_SLOTS; i++) {
+          if (!leafActive[i]) {
+            spawnWindLeaf(i, px, py, pz, isFly, windGustIntensity, lookX, lookZ);
+            break;
+          }
+        }
+        windLeafSpawnTimer = 0.05 + (1 - windGustIntensity) * 0.14;
+      }
+      leafPosAttr.needsUpdate = true;
+      leafDataAttr.needsUpdate = true;
+    };
+
     let sim = createInitialGymCharacter();
     const targetPose = createZeroGymPose();
     const pose = createZeroGymPose();
@@ -11695,28 +14062,26 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     let safeLandingHpFloor = 0;
 
     const updateContactShadow = (px: number, py: number, pz: number) => {
+      // Dedicated crisp hero shadow replaces the contact blob on ground; keep blob solely as horizon fallback
+      if (dayNight.keyLightDir.y >= 0.04) {
+        shadowMesh.visible = false;
+        return;
+      }
       const exactY = getExactRenderSurfaceHeight(px, pz);
-      getExactRenderSurfaceNormal(px, pz, _triNormal);
+      getDawnTerrainSmoothNormal(px, pz, _triNormal);
       shadowMesh.position.set(
-        px + _triNormal.x * 0.035,
-        exactY + _triNormal.y * 0.035,
-        pz + _triNormal.z * 0.035,
+        px + _triNormal.x * 0.05,
+        exactY + _triNormal.y * 0.05,
+        pz + _triNormal.z * 0.05,
       );
       shadowMesh.quaternion.setFromUnitVectors(_upVec, _triNormal);
       const heightAbove = Math.max(0, py - exactY);
-      if (flightModeRef.current || safeLandingFromFlight) {
-        const fadeT = clamp(heightAbove / FLIGHT_SHADOW_FADE_AGL, 0, 1);
-        const sScale = 1.0 - fadeT * 0.58;
-        const opacity = 0.72 * (1.0 - fadeT);
-        shadowMesh.scale.set(sScale, 1, sScale);
-        shadowMat.opacity = opacity;
-        shadowMesh.visible = opacity > 0.015;
-      } else {
-        const sScale = clamp(1.0 - heightAbove * 0.14, 0.42, 1.0);
-        shadowMesh.scale.set(sScale, 1, sScale);
-        shadowMat.opacity = clamp(0.72 * (1.0 - heightAbove * 0.18), 0.14, 0.72);
-        shadowMesh.visible = true;
-      }
+      const altFade = 1.0 - clamp(heightAbove / Math.min(14.0, FLIGHT_SHADOW_FADE_AGL), 0, 1);
+      const sScale = 0.48 + altFade * 0.52;
+      const opacity = 0.24 * altFade;
+      shadowMesh.scale.set(sScale, 1, sScale);
+      shadowMat.opacity = opacity;
+      shadowMesh.visible = opacity > 0.01;
     };
 
     const _sunCamForward = new THREE.Vector3();
@@ -11743,10 +14108,10 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
         130,
         -dayNight.keyLightDir.z * 200,
       );
-      // Dynamic shadow bias/normalBias: crisp grounded contact at noon (-0.00035 / 0.045) to zero-acne oblique (-0.00095 / 0.14)
+      // Dynamic shadow bias/normalBias: crisp feet/limbs at noon (-0.00035 / 0.040) to zero-acne oblique (-0.00085 / 0.105)
       const lowSunShadowT = 1.0 - smoothStep01((dayNight.keyLightDir.y - 0.14) / 0.34);
-      sunLight.shadow.bias = -0.00035 - lowSunShadowT * 0.00060;
-      sunLight.shadow.normalBias = 0.045 + lowSunShadowT * 0.095;
+      sunLight.shadow.bias = -0.00035 - lowSunShadowT * 0.00050;
+      sunLight.shadow.normalBias = 0.040 + lowSunShadowT * 0.065;
 
       renderer.toneMappingExposure = dayNight.exposure;
       if (scene.background instanceof THREE.Color) {
@@ -11787,6 +14152,14 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
         birchTrunkMat1.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
         birchTrunkMat1.uniforms.uCycleHemiSky.value.copy(trunkMat0.uniforms.uCycleHemiSky.value);
       }
+      if (palmTrunkMat0) {
+        palmTrunkMat0.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+        palmTrunkMat0.uniforms.uCycleHemiSky.value.copy(trunkMat0.uniforms.uCycleHemiSky.value);
+      }
+      if (palmTrunkMat1) {
+        palmTrunkMat1.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+        palmTrunkMat1.uniforms.uCycleHemiSky.value.copy(trunkMat0.uniforms.uCycleHemiSky.value);
+      }
       bambooCulmMat0.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
       bambooCulmMat0.uniforms.uCycleHemiSky.value.copy(trunkMat0.uniforms.uCycleHemiSky.value);
       bambooCulmMat1.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
@@ -11817,7 +14190,10 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       if (deadTreeImpostorMat) deadTreeImpostorMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
       rockMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
       seaStackMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
-      shrubMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+      bushCoreMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+      bushCoreMat.uniforms.uHemiColor.value.setRGB(dayNight.hemiSky.r, dayNight.hemiSky.g, dayNight.hemiSky.b);
+      bushCardsMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
+      bushCardsMat.uniforms.uHemiColor.value.setRGB(dayNight.hemiSky.r, dayNight.hemiSky.g, dayNight.hemiSky.b);
       lowGrassMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
       tallGrassMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
       flowerMat.uniforms.uSunDir.value.copy(trunkMat0.uniforms.uSunDir.value);
@@ -11967,7 +14343,7 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       currentDayHour = normalizeHour24(hour24);
       evaluateDayNightCycle(currentDayHour, dayNight);
       syncSunUniforms();
-      snapShadowCamera(sim.x, sim.groundY, sim.z);
+      snapShadowCamera(sim.x, sim.groundY, sim.z, -Math.sin(camYaw), -Math.cos(camYaw));
       syncSkyAndSun(sim.x, sim.z, 0.016, true);
       occlDirty = true;
     };
@@ -12287,6 +14663,41 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
     let jumpQueued = false;
     let crouchQueued = false;
     let lastGaitStep = 0;
+
+    // Zero-GC elastic grass impulse state (landing / SLIDE / low-altitude Geppo)
+    let grassImpPeak = 0;
+    let grassImpStrength = 0;
+    let grassImpTimer = 0;
+    let grassImpDur = 0.34;
+    let grassImpRadius = 1.0;
+    let grassImpX = 0;
+    let grassImpY = -100;
+    let grassImpZ = 0;
+    let grassImpDirX = 0;
+    let grassImpDirZ = 0;
+    let lastSlideImpTime = -10;
+    const triggerGrassImpulse = (
+      x: number,
+      y: number,
+      z: number,
+      radius: number,
+      peak: number,
+      duration: number,
+      dirX = 0,
+      dirZ = 0,
+    ) => {
+      if (peak < grassImpStrength * 0.85) return;
+      grassImpX = x;
+      grassImpY = y;
+      grassImpZ = z;
+      grassImpRadius = radius;
+      grassImpPeak = peak;
+      grassImpStrength = peak;
+      grassImpDur = duration;
+      grassImpTimer = 0;
+      grassImpDirX = dirX;
+      grassImpDirZ = dirZ;
+    };
 
     // Adaptive DPR + FPS guard + zero-setState perf monitor (updates every 500 ms via ref.textContent)
     let fpsAccumTime = 0;
@@ -12769,19 +15180,46 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
         oceanMat.uniforms.uTime.value = simTime;
         riverMat.uniforms.uTime.value = simTime;
         seaStackMat.uniforms.uTime.value = simTime;
+        updateWindGusts(dt);
+        // Gentle clamp so continuous livelier breeze keeps swaying without flattening the grass
+        const windShaderMult = Math.min(1.88, 1.06 + windStrength * 0.80);
         lowGrassMat.uniforms.uTime.value = simTime;
+        lowGrassMat.uniforms.uWindStrength.value = windShaderMult;
         tallGrassMat.uniforms.uTime.value = simTime;
         flowerMat.uniforms.uTime.value = simTime;
         broadCanopyMat0.uniforms.uTime.value = simTime;
+        broadCanopyMat0.uniforms.uWindStrength.value = windShaderMult;
         broadCanopyMat1.uniforms.uTime.value = simTime;
         heroCanopyMat.uniforms.uTime.value = simTime;
+        heroCanopyMat.uniforms.uWindStrength.value = windShaderMult;
         bambooCanopyMat0.uniforms.uTime.value = simTime;
+        bambooCanopyMat0.uniforms.uWindStrength.value = windShaderMult;
         bambooCanopyMat1.uniforms.uTime.value = simTime;
-        if (palmCanopyMat0) palmCanopyMat0.uniforms.uTime.value = simTime;
+        if (palmCanopyMat0) {
+          palmCanopyMat0.uniforms.uTime.value = simTime;
+          palmCanopyMat0.uniforms.uWindStrength.value = windShaderMult;
+        }
         if (palmCanopyMat1) palmCanopyMat1.uniforms.uTime.value = simTime;
-        if (pineCanopyMat0) pineCanopyMat0.uniforms.uTime.value = simTime;
+        if (pineCanopyMat0) {
+          pineCanopyMat0.uniforms.uTime.value = simTime;
+          pineCanopyMat0.uniforms.uWindStrength.value = windShaderMult;
+        }
         if (pineCanopyMat1) pineCanopyMat1.uniforms.uTime.value = simTime;
-        shrubMat.uniforms.uTime.value = simTime;
+        bushCoreMat.uniforms.uTime.value = simTime;
+        bushCoreMat.uniforms.uWindStrength.value = windShaderMult;
+        bushCardsMat.uniforms.uTime.value = simTime;
+        bushCardsMat.uniforms.uWindStrength.value = windShaderMult;
+
+        const ffAlpha = computeFireflyAlpha(currentDayHour);
+        fireflyPoints.visible = ffAlpha > 0.005;
+        if (fireflyPoints.visible) {
+          fireflyMat.uniforms.uTime.value = simTime;
+          fireflyMat.uniforms.uAlpha.value = ffAlpha;
+          fireflyMat.uniforms.uWindStrength.value = windShaderMult;
+          fireflyMat.uniforms.uPixelRatio.value = Math.min(2, currentDpr);
+          updateFireflyWrap(sim.x, sim.z);
+        }
+        updateWindVisuals(dt, sim.x, sim.y, sim.z, flightModeRef.current, -Math.sin(camYaw), -Math.cos(camYaw));
 
         if (!isSoftwareGl) {
           fpsAccumTime += rawDt;
@@ -13102,14 +15540,24 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
           }
           groundBelowY = getExactRenderSurfaceHeight(sim.x, sim.z);
 
-          if (sim.jumpEvent) audio.playJump();
-          if (sim.landEvent > 0) audio.playLand(sim.landEvent);
+          if (sim.jumpEvent) dawnAudio.triggerJump();
+          if (sim.landEvent > 0) {
+            dawnAudio.triggerLand(sim.landEvent, detectSurfaceType(sim.x, sim.z, sim.y));
+            const landAmt = Math.min(sim.landEvent, 1.0);
+            triggerGrassImpulse(sim.x, sim.y, sim.z, 1.35 + landAmt * 0.65, 0.55 + landAmt * 0.40, 0.36);
+          }
           if (sim.fallDeathEvent) deaths += 1;
           if (sim.grounded && sim.horizontalSpeed > 0.6 && sim.slideTimer <= 0) {
             const stepIdx = Math.floor(sim.gaitPhase / Math.PI);
             if (stepIdx !== lastGaitStep) {
               lastGaitStep = stepIdx;
-              audio.playFootstep(sim.speedNorm, stepIdx % 2 === 0 ? 1 : -1);
+              const stepMode = sim.crouching ? 'crouch' : sim.speedNorm > 0.62 ? 'run' : 'walk';
+              dawnAudio.triggerFootstep(
+                detectSurfaceType(sim.x, sim.z, sim.y),
+                stepMode,
+                sim.speedNorm,
+                stepIdx % 2 === 0 ? 1 : -1,
+              );
             }
           }
         }
@@ -13164,6 +15612,19 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
               geppoLastMovingHoriz,
               geppoLastSpeedRatio,
             );
+            dawnAudio.triggerGeppo(geppoLastSpeedRatio);
+            if (sim.y - groundBelowY < 3.6) {
+              triggerGrassImpulse(
+                sim.x,
+                groundBelowY,
+                sim.z,
+                2.2,
+                0.90,
+                0.38,
+                -geppoLastMoveDirX,
+                -geppoLastMoveDirZ,
+              );
+            }
             geppoTriggerLeft = false;
           }
           if (geppoTriggerRight) {
@@ -13174,18 +15635,53 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
               geppoLastMovingHoriz,
               geppoLastSpeedRatio,
             );
+            dawnAudio.triggerGeppo(geppoLastSpeedRatio);
+            if (sim.y - groundBelowY < 3.6) {
+              triggerGrassImpulse(
+                sim.x,
+                groundBelowY,
+                sim.z,
+                2.2,
+                0.90,
+                0.38,
+                -geppoLastMoveDirX,
+                -geppoLastMoveDirZ,
+              );
+            }
             geppoTriggerRight = false;
           }
         }
         updateGeppoRings(dt);
 
+        // Brief grass ruffle during active ground SLIDE (0 GC)
+        const slidingGrass = !flightModeRef.current && sim.grounded && (sim.state === 'SLIDE' || sim.slideTimer > 0);
+        if (slidingGrass && simTime - lastSlideImpTime >= 0.18) {
+          lastSlideImpTime = simTime;
+          const vLen = Math.hypot(sim.vx, sim.vz);
+          const sdx = vLen > 0.2 ? sim.vx / vLen : 0;
+          const sdz = vLen > 0.2 ? sim.vz / vLen : 0;
+          triggerGrassImpulse(sim.x, sim.y, sim.z, 1.15, 0.62, 0.28, sdx, sdz);
+        }
+        if (grassImpStrength > 0.001) {
+          grassImpTimer += dt;
+          const iu = Math.min(1, grassImpTimer / Math.max(0.05, grassImpDur));
+          grassImpStrength = grassImpPeak * (1 - iu) * (1 - iu);
+        } else {
+          grassImpStrength = 0;
+        }
+
         lowGrassMat.uniforms.uPlayerPos.value.set(sim.x, sim.y, sim.z);
+        lowGrassMat.uniforms.uPlayerVelXZ.value.set(flightModeRef.current ? 0 : sim.vx, flightModeRef.current ? 0 : sim.vz);
+        lowGrassMat.uniforms.uImpulsePos.value.set(grassImpX, grassImpY, grassImpZ);
+        lowGrassMat.uniforms.uImpulseRadius.value = grassImpRadius;
+        lowGrassMat.uniforms.uImpulseStrength.value = grassImpStrength;
+        lowGrassMat.uniforms.uImpulseDirXZ.value.set(grassImpDirX, grassImpDirZ);
         tallGrassMat.uniforms.uPlayerPos.value.set(sim.x, sim.y, sim.z);
         flowerMat.uniforms.uPlayerPos.value.set(sim.x, sim.y, sim.z);
 
         updateContactShadow(sim.x, sim.y, sim.z);
-        // Keep directional shadow frustum anchored to real ground below player while flying!
-        snapShadowCamera(sim.x, groundBelowY, sim.z);
+        // Keep directional shadow frustum anchored to real ground below player & gently led forward
+        snapShadowCamera(sim.x, groundBelowY, sim.z, -Math.sin(camYaw), -Math.cos(camYaw));
         refreshTerrainChunkLods(sim.x, sim.z, false);
         refreshPropLods(sim.x, sim.z, camYaw, false);
         rebuildGrassRings(sim.x, sim.z, false);
@@ -13221,6 +15717,28 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
 
         emitHud(false);
       }
+
+      // Sync continuous ambient & movement audio (runs even when paused so gain fades cleanly to 0)
+      const isFlyNow = flightModeRef.current;
+      const isSlidingNow = !isFlyNow && sim.grounded && (sim.state === 'SLIDE' || sim.slideTimer > 0);
+      // Remap livelier base wind (0.42..0.58) so calm breeze stays gentle in dawnAudio.ts while gusts peak at 1.0
+      _audioInput.windStrength = Math.pow(clamp(windStrength, 0, 1), 1.45);
+      _audioInput.gustIntensity = windGustIntensity;
+      _audioInput.coastDist = Math.max(0, -getDawnCoastSignedDistance(sim.x, sim.z));
+      _audioInput.altitude = Math.max(0, sim.y - DAWN_SEA_LEVEL);
+      _audioInput.nightFactor = computeFireflyAlpha(currentDayHour);
+      _audioInput.isFlying = isFlyNow;
+      _audioInput.flySpeed3D = isFlyNow
+        ? Math.hypot(sim.vx, geppoLastVertDir * FLIGHT_VERT_SPEED, sim.vz)
+        : 0;
+      _audioInput.isSliding = isSlidingNow;
+      _audioInput.slideSpeedNorm = isSlidingNow ? sim.speedNorm : 0;
+      _audioInput.slideSurface = isSlidingNow ? detectSurfaceType(sim.x, sim.z, sim.y) : 'grass';
+      _audioInput.paused = pausedRef.current;
+      dawnAudio.update(dt, _audioInput);
+
+      // Dedicated crisp 512x512 mannequin shadow pass right before main render (zero tree shadow cost)
+      updateHeroShadowPass(sim.x, sim.y, sim.z);
 
       // Capped 0.20x occlusion pass + main scene render (+ desktop HDR EffectComposer w/ God Rays inside chain)
       if (composer && godRayComposerPass) {
@@ -13332,6 +15850,7 @@ export const DawnIslandScene: React.FC<DawnIslandSceneProps> = ({
       };
 
       rig.dispose();
+      dawnAudio.dispose();
       audio.dispose();
       disposables.forEach((d) => d.dispose());
       renderer.dispose();
